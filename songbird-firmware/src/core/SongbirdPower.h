@@ -100,4 +100,43 @@ bool powerCheckAndHandleBootLoop(void);
  */
 bool powerIsVddBelowPvd(void);
 
+// =============================================================================
+// Independent Watchdog (IWDG)
+// =============================================================================
+
+/**
+ * @brief Start the independent watchdog (IWDG)
+ *
+ * Once started the IWDG cannot be stopped and MUST be refreshed at least once
+ * every WATCHDOG_TIMEOUT_MS or the MCU is reset (reported afterwards as
+ * BOOT_CAUSE_WATCHDOG via RCC_CSR_IWDGRSTF). This recovers an unattended
+ * battery device from a hung task (I2C lockup, stuck mutex, deadlock).
+ *
+ * The IWDG clock is the LSI (~32 kHz), independent of the main clock, so it
+ * keeps running even if the core clock stalls. Call once from MainTask after
+ * initialization completes, then refresh from the MainTask loop.
+ *
+ * Does NOT require the I2C mutex (no Notecard access).
+ *
+ * Compiled in only for builds that pass -DSONGBIRD_IWDG (the Cygnet envs).
+ * Other builds, including Rev A, get a no-op so their Stop 2 path is unchanged.
+ *
+ * On STM32L4 the counter keeps running in Stop and Standby unless option
+ * bytes IWDG_STOP and IWDG_STDBY freeze it. This driver does not program
+ * those bits. Do not enter Stop or Standby for longer than
+ * WATCHDOG_TIMEOUT_MS while the watchdog is running. Songbird's long sleep
+ * is Notecard ATTN power-gating (host VDD removed), which stops the IWDG
+ * with the core; it is not an MCU Stop.
+ */
+void powerWatchdogInit(void);
+
+/**
+ * @brief Refresh (kick) the independent watchdog
+ *
+ * No-op if powerWatchdogInit() has not been called or the watchdog was not
+ * compiled in. Safe to call from any task context; touches only the IWDG
+ * key register.
+ */
+void powerWatchdogRefresh(void);
+
 #endif // SONGBIRD_POWER_H

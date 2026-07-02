@@ -400,9 +400,12 @@ static void pvdSafeShutdown(void) {
     }
 
     // If Notecard sleep didn't cut power (e.g. no ATTN/EN wired), spin and
-    // wait for BOR to reset the MCU.
+    // wait for BOR to reset the MCU. Kick the IWDG so this intentional wait
+    // is not cut short at WATCHDOG_TIMEOUT_MS; the host is still powered and
+    // is not in Stop or Standby.
     DEBUG_SERIAL.println("[Power] Waiting for power loss...");
     while (1) {
+        powerWatchdogRefresh();
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
@@ -654,6 +657,12 @@ void MainTask(void* pvParameters) {
     // Signal system ready
     g_systemReady = true;
 
+    // Start the independent watchdog now that initialization (which contains
+    // legitimately long blocking ops like notecardWaitConnection up to 30s) is
+    // complete. From here the MainTask loop must refresh it within
+    // WATCHDOG_TIMEOUT_MS or the MCU resets — recovering from a hung task.
+    powerWatchdogInit();
+
     #ifdef DEBUG_MODE
     DEBUG_SERIAL.println("[MainTask] Initialization complete");
     envLogConfig(&s_currentConfig);
@@ -661,6 +670,11 @@ void MainTask(void* pvParameters) {
 
     // Main loop
     for (;;) {
+        // Refresh the watchdog every loop iteration (~100ms). If MainTask ever
+        // stops looping — or blocks longer than WATCHDOG_TIMEOUT_MS on a hung
+        // Notecard/I2C operation — the IWDG resets the MCU.
+        powerWatchdogRefresh();
+
         // Check for PVD low-voltage shutdown request (highest priority)
         // Flag is set by PVD ISR in SongbirdPower.cpp — handle before anything else
         if (g_pvdShutdownRequested) {
