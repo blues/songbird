@@ -96,6 +96,14 @@ static const uint32_t TRIPLE_CLICK_TIMEOUT_MS = 1000; // Total window for triple
 // MainTask and SensorTask.
 static VoltageSampleState s_voltageState;
 
+#ifdef SONGBIRD_REVA
+// Cell voltage from the most recent charger conversion, in millivolts.
+// Written by sampleHostVoltage() under the I2C mutex; kept for the debug log.
+static uint16_t s_lastChargerMv = 0;
+// The instant card.voltage reading taken alongside it, before any decision.
+static float s_lastCardVolts = 0.0f;
+#endif
+
 /**
  * @brief Sample the pack voltage used for alerts and health notes
  *
@@ -113,7 +121,20 @@ static float sampleHostVoltage(bool* usbPowered, bool* usbKnown) {
     float cardVolts = 0.0f;
     bool usb = false;
     bool cardOk = notecardReadInstantVoltage(&cardVolts, &usb);
+
+    #ifdef SONGBIRD_REVA
+    // Rev A has no Mojo. Its second sample is the charger's own conversion of
+    // the cell voltage. It reads the cell directly, which card.voltage does
+    // not while USB is holding up the system rail. 0 means no conversion
+    // completed and is treated as "no sample".
+    s_lastChargerMv = chargerReadBatteryMv();
+    s_lastCardVolts = cardOk ? cardVolts : 0.0f;
+    float powerLogVolts = (float)s_lastChargerMv / 1000.0f;
+    bool powerVerified = (s_lastChargerMv > 0);
+    #else
     float powerLogVolts = notecardGetPowerLogVoltage();
+    bool powerVerified = false;
+    #endif
 
     if (cardOk) {
         if (usbPowered) {
@@ -128,6 +149,7 @@ static float sampleHostVoltage(bool* usbPowered, bool* usbKnown) {
     obs.cardVolts = cardOk ? cardVolts : 0.0f;
     obs.cardInstant = cardOk;
     obs.powerLogVolts = powerLogVolts;
+    obs.powerSampleVerified = powerVerified;
     obs.nowMs = millis();
 
     VoltageDecision decision = voltageDecide(&s_voltageState, &obs);
@@ -964,8 +986,10 @@ void SensorTask(void* pvParameters) {
             data.voltage = sampleHostVoltage(&usbPowered, &usbKnown);
 
             #ifdef SONGBIRD_REVA
-            // Rev A: the Notecard is fed from the charger's system rail and
-            // never sees VBUS, so USB presence comes from the BQ25628E.
+            // Rev A: take USB presence from the BQ25628E, the part that
+            // switches the power path. card.voltage reports it too (the
+            // Notecard's VUSB pin is on VBUS); the charger still answers
+            // when that request fails.
             ChargerStatus chg;
             if (chargerRead(&chg)) {
                 usbPowered = chg.vbusPresent;
@@ -978,8 +1002,10 @@ void SensorTask(void* pvParameters) {
                 DEBUG_SERIAL.print(chg.vbusPresent ? "USB, " : "battery, ");
                 DEBUG_SERIAL.print(chargerStateName(chg.chargeState));
                 DEBUG_SERIAL.print(", VBAT ");
-                DEBUG_SERIAL.print(chargerReadBatteryMv());
+                DEBUG_SERIAL.print(s_lastChargerMv);
                 DEBUG_SERIAL.print(" mV, card.voltage ");
+                DEBUG_SERIAL.print(s_lastCardVolts, 3);
+                DEBUG_SERIAL.print(" V, used ");
                 DEBUG_SERIAL.print(data.voltage, 3);
                 DEBUG_SERIAL.print(" V, status 0x");
                 DEBUG_SERIAL.print(chg.status0, HEX);

@@ -48,6 +48,9 @@ VoltageDecision voltageDecide(VoltageSampleState* state,
 
     bool cardStale = trackerNote(&state->card, obs->cardVolts, obs->nowMs);
     bool powerStale = trackerNote(&state->power, obs->powerLogVolts, obs->nowMs);
+    if (obs->powerSampleVerified) {
+        powerStale = false;
+    }
 
     // A non-instant card.voltage is the 15-minute average. Do not treat it
     // as a fresh pack reading.

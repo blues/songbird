@@ -21,7 +21,16 @@ static VoltageObservation obs(float cardVolts, bool instant, float powerLogVolts
     o.cardVolts = cardVolts;
     o.cardInstant = instant;
     o.powerLogVolts = powerLogVolts;
+    o.powerSampleVerified = false;
     o.nowMs = nowMs;
+    return o;
+}
+
+// Rev A: the second sample is a charger ADC conversion known to be new.
+static VoltageObservation obsVerified(float cardVolts, float chargerVolts,
+                                      uint32_t nowMs) {
+    VoltageObservation o = obs(cardVolts, true, chargerVolts, nowMs);
+    o.powerSampleVerified = true;
     return o;
 }
 
@@ -194,6 +203,68 @@ void test_low_battery_boundary_matches_default_threshold(void) {
     TEST_ASSERT_FALSE(voltageIsLowBattery(0.0f, DEFAULT_VOLTAGE_ALERT_LOW));
 }
 
+// --- Rev A: charger conversion as the second sample -------------------------
+
+// A resting cell read through the charger's coarse ADC returns the same code
+// for hours (board 1 logged 4238 mV on every read). That must not be mistaken
+// for a stuck sample: when card.voltage is the one that froze, the charger
+// reading has to carry the decision.
+void test_reva_flat_verified_charger_sample_survives_stale_window(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation first = obsVerified(3.808f, 3.800f, 0);
+    voltageDecide(&state, &first);
+
+    // 40 minutes on, both readings unchanged: card.voltage is stale, the
+    // charger sample is not.
+    VoltageObservation later = obsVerified(3.808f, 3.800f, 2UL * VOLTAGE_SAMPLE_STALE_MS);
+    VoltageDecision d = voltageDecide(&state, &later);
+    TEST_ASSERT_TRUE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.800f, d.volts);
+}
+
+// Same inputs without the verified mark behave as before: both flat, no
+// usable sample. Guards the Cygnet path against the Rev A change.
+void test_flat_unverified_second_sample_still_goes_stale(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation first = obs(3.808f, true, 3.800f, 0);
+    voltageDecide(&state, &first);
+
+    VoltageObservation later = obs(3.808f, true, 3.800f, 2UL * VOLTAGE_SAMPLE_STALE_MS);
+    VoltageDecision d = voltageDecide(&state, &later);
+    TEST_ASSERT_FALSE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, d.volts);
+}
+
+// On USB the Notecard measures the charger's system rail, which stays up
+// while the cell is low. The cell reading is the lower one and must win.
+void test_reva_low_cell_on_usb_beats_system_rail(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation o = obsVerified(3.650f, 3.250f, 0);
+    VoltageDecision d = voltageDecide(&state, &o);
+    TEST_ASSERT_TRUE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.250f, d.volts);
+    TEST_ASSERT_TRUE(voltageIsLowBattery(d.volts, DEFAULT_VOLTAGE_ALERT_LOW));
+}
+
+// The charger returns 0 when no conversion completed (below 3.2 V on battery
+// alone). That is "no sample", and card.voltage decides alone as before.
+void test_reva_missing_charger_sample_falls_back_to_card(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation o = obs(3.150f, true, 0.0f, 0);
+    VoltageDecision d = voltageDecide(&state, &o);
+    TEST_ASSERT_TRUE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.150f, d.volts);
+    TEST_ASSERT_TRUE(voltageIsLowBattery(d.volts, DEFAULT_VOLTAGE_ALERT_LOW));
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -211,5 +282,9 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pvd_failed_sample_reports_rail_not_stale_high);
     RUN_TEST(test_pvd_suppresses_when_rail_recovered);
     RUN_TEST(test_low_battery_boundary_matches_default_threshold);
+    RUN_TEST(test_reva_flat_verified_charger_sample_survives_stale_window);
+    RUN_TEST(test_flat_unverified_second_sample_still_goes_stale);
+    RUN_TEST(test_reva_low_cell_on_usb_beats_system_rail);
+    RUN_TEST(test_reva_missing_charger_sample_falls_back_to_card);
     return UNITY_END();
 }

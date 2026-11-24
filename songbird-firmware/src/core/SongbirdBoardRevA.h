@@ -87,10 +87,16 @@ static inline void boardRevAConsoleSwap(void) {
 // They are inferred from field incidence, not from a discharge curve measured
 // on this board, and are due for checking against one (open question Q17).
 //
-// The "usb" threshold stays in the string because the syntax expects it, but
-// on Rev A the Notecard's supply is the charger's system rail, which does not
-// rise to 4.6 V. USB presence is read from the charger (SongbirdCharger.h).
+// The "usb" threshold stays in the string because the syntax expects it. The
+// Notecard's supply on Rev A is the charger's system rail, which never rises
+// to 4.6 V, so that threshold is not what marks USB power here. The Notecard
+// detects USB through its VUSB pin, which is wired to VBUS.
 #define BOARD_VOLTAGE_MODE      "usb:4.6;high:4.0;normal:3.7;low:3.4;dead:0"
+
+// The offset the Notecard adds to its V+ reading on battery, for the series
+// diode on Blues carriers. Rev A wires V+ straight to the charger's system
+// rail, so the allowance is zero. See notecardClearVoltageCalibration().
+#define BOARD_VOLTAGE_CALIBRATION_V     0.0
 
 // --- SysTick priority before the scheduler starts ---------------------------
 // The STM32U5 HAL defaults the SysTick interrupt to the LOWEST priority (the

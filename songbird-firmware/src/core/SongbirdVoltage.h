@@ -57,6 +57,12 @@ typedef struct {
     float cardVolts;       // card.voltage value, or 0 if the request failed
     bool cardInstant;      // true only when the request used now:true and succeeded
     float powerLogVolts;   // card.power voltage (Mojo / _log.qo), or 0 if absent
+    // True when powerLogVolts is known to be a new measurement by how it was
+    // taken, so the flat-for-20-minutes test does not apply to it. Rev A sets
+    // this: its second sample is a charger ADC conversion that the firmware
+    // requested and saw complete, read through a coarse converter that
+    // returns the identical code for a resting cell. False for the Mojo.
+    bool powerSampleVerified;
     uint32_t nowMs;
 } VoltageObservation;
 

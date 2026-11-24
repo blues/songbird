@@ -759,10 +759,57 @@ float notecardGetPowerLogVoltage(void) {
     #endif // SONGBIRD_REVA
 }
 
+#ifdef SONGBIRD_REVA
+/**
+ * @brief Remove the Notecard's series-diode allowance from its V+ reading
+ *
+ * When it is not on USB the Notecard adds a calibration offset to the
+ * voltage it reports, to stand in for the diode that Blues carriers place
+ * between the battery and V+. Rev A has no such diode: V+ is the charger's
+ * system rail. Left alone, every battery-powered reading on board 1 was
+ * 0.19 V above the cell (4.397 V reported, 4.21 V measured), which moves
+ * every threshold by the same amount.
+ *
+ * Sent once per boot, as its own request in the form that was tried by hand.
+ * The setting persists in the Notecard, so repeating it is harmless, but it
+ * is not repeated on every mode change because the Notecard's voltage
+ * history appeared to restart when it was first applied.
+ */
+static void notecardClearVoltageCalibration(void) {
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+
+    J* req = s_notecard.newRequest("card.voltage");
+    JAddNumberToObject(req, "calibration", BOARD_VOLTAGE_CALIBRATION_V);
+    JAddBoolToObject(req, "set", true);
+
+    J* rsp = s_notecard.requestAndResponse(req);
+    if (rsp == NULL || s_notecard.responseError(rsp)) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[Notecard] card.voltage calibration set failed");
+        #endif
+        if (rsp) s_notecard.deleteResponse(rsp);
+        return;     // not counted as an error; tried again at the next configure
+    }
+    s_notecard.deleteResponse(rsp);
+    s_done = true;
+
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.println("[Notecard] Voltage calibration set to 0 V (no series diode on Rev A)");
+    #endif
+}
+#endif // SONGBIRD_REVA
+
 bool notecardConfigureVoltage(void) {
     if (!s_initialized) {
         return false;
     }
+
+    #ifdef SONGBIRD_REVA
+    notecardClearVoltageCalibration();
+    #endif
 
     // Configure voltage monitoring for LiPo battery
     // See: https://dev.blues.io/api-reference/notecard-api/card-requests/#card-voltage

@@ -3,14 +3,20 @@
  * @brief BQ25628E charger status for the Songbird Rev A carrier
  *
  * Rev A charges from USB through a BQ25628E (U2, I2C 0x6A) with an NVDC power
- * path. The Notecard sits on the charger's system rail, so it never sees VBUS
- * and cannot tell USB power from battery power. This module reads that from
- * the charger instead.
+ * path. This module reads the charger's own view of the power path: whether
+ * VBUS is present, the charge state, faults, and the cell voltage.
+ *
+ * The Notecard can also tell USB from battery, because its VUSB pin is wired
+ * to VBUS (field data from songbird-20 shows its USB power events tracking
+ * the cable). What it cannot do is measure the cell while USB is present:
+ * its supply is the charger's system rail, held 50 mV above the battery.
  *
  * It is a status reader. Charging is enabled in hardware (R23 holds CE low)
  * and every charge parameter stays at the value the charger's pins and reset
  * defaults give it. The only register written is ADC control, to request a
- * single battery-voltage conversion.
+ * single battery-voltage conversion. On Rev A that conversion is the second
+ * pack-voltage sample for low-battery decisions (SongbirdVoltage.h), in the
+ * place the Mojo holds on the Cygnet build.
  *
  * All functions that touch the bus must be called with the I2C mutex held
  * once the scheduler is running.
@@ -68,7 +74,12 @@ bool chargerRead(ChargerStatus* status);
  * Unlike card.voltage this is the cell itself, including while USB is
  * supplying the system rail. Blocks for the conversion, up to 150 ms.
  *
- * @return millivolts, or 0 if the conversion did not run
+ * A non-zero result is always from a conversion that ran and completed
+ * during this call. The charger will not run its ADC on battery alone below
+ * 3.2 V, and the result is then 0, never the previous reading. Reading the
+ * voltage clears the charger's latched event flags (REG0x20).
+ *
+ * @return millivolts, or 0 if no conversion completed
  */
 uint16_t chargerReadBatteryMv(void);
 
