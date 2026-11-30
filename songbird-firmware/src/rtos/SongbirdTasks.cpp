@@ -57,7 +57,23 @@ static const uint32_t BUTTON_MIN_PRESS_MS = 20;
 static const uint32_t BUTTON_MAX_PRESS_MS = 3000;
 static volatile uint32_t s_btnDownMs = 0;       // millis() at the falling edge
 static volatile bool     s_btnDown = false;     // falling edge seen, waiting for release
-static volatile uint8_t  s_btnPendingClicks = 0; // clicks not yet consumed by MainTask
+
+// Clicks are grouped into gestures here, in the interrupt, by their own
+// release times. MainTask can be away for seconds at a time (the connection
+// wait at start-up, a Notecard reconfigure after every lock toggle). If it
+// timed the clicks itself, as it once did, two single clicks made while it
+// was busy would arrive together and be read as a double-click.
+//
+// A gesture is the clicks released within BUTTON_GESTURE_WINDOW_MS of its
+// first click. A click after that closes the gesture and starts the next.
+// Closed gestures wait in a short FIFO; when it is full, further gestures
+// are dropped.
+static const uint32_t BUTTON_GESTURE_WINDOW_MS = 1000;
+#define BUTTON_GESTURE_QUEUE_LEN 4
+static volatile uint8_t  s_gestOpenClicks = 0;      // clicks in the gesture still open
+static volatile uint32_t s_gestOpenFirstMs = 0;     // release time of its first click
+static volatile uint8_t  s_gestQueue[BUTTON_GESTURE_QUEUE_LEN];  // closed gestures, oldest first
+static volatile uint8_t  s_gestQueueCount = 0;
 
 static void buttonEdgeIsr(void) {
     uint32_t nowMs = millis();
@@ -67,10 +83,53 @@ static void buttonEdgeIsr(void) {
     } else if (s_btnDown) {
         s_btnDown = false;
         uint32_t heldMs = nowMs - s_btnDownMs;
-        if (heldMs >= BUTTON_MIN_PRESS_MS && heldMs <= BUTTON_MAX_PRESS_MS && s_btnPendingClicks < 10) {
-            s_btnPendingClicks++;
+        if (heldMs >= BUTTON_MIN_PRESS_MS && heldMs <= BUTTON_MAX_PRESS_MS) {
+            if (s_gestOpenClicks > 0 &&
+                (nowMs - s_gestOpenFirstMs) >= BUTTON_GESTURE_WINDOW_MS) {
+                if (s_gestQueueCount < BUTTON_GESTURE_QUEUE_LEN) {
+                    s_gestQueue[s_gestQueueCount++] = s_gestOpenClicks;
+                }
+                s_gestOpenClicks = 0;
+            }
+            if (s_gestOpenClicks == 0) {
+                s_gestOpenFirstMs = nowMs;
+            }
+            if (s_gestOpenClicks < 10) {
+                s_gestOpenClicks++;
+            }
         }
     }
+}
+
+/**
+ * @brief Take one finished gesture, oldest first
+ *
+ * A gesture is finished when a later click closed it, when its window has
+ * run out, or as soon as it reaches three clicks (the mute gesture gives its
+ * feedback at once, as before).
+ *
+ * @return Number of clicks in the gesture, or 0 if none is ready
+ */
+static uint8_t buttonTakeGesture(void) {
+    uint8_t clicks = 0;
+    // The button interrupt runs below the FreeRTOS syscall priority, so it
+    // is held off here. millis() is read inside for the same reason: a time
+    // taken outside could be older than the one the interrupt just stored.
+    taskENTER_CRITICAL();
+    if (s_gestQueueCount > 0) {
+        clicks = s_gestQueue[0];
+        for (uint8_t i = 1; i < s_gestQueueCount; i++) {
+            s_gestQueue[i - 1] = s_gestQueue[i];
+        }
+        s_gestQueueCount--;
+    } else if (s_gestOpenClicks >= 3 ||
+               (s_gestOpenClicks > 0 &&
+                (millis() - s_gestOpenFirstMs) >= BUTTON_GESTURE_WINDOW_MS)) {
+        clicks = s_gestOpenClicks;
+        s_gestOpenClicks = 0;
+    }
+    taskEXIT_CRITICAL();
+    return clicks;
 }
 #else
 static bool s_lastButtonState = HIGH;       // Button is active-low with pull-up
@@ -86,6 +145,10 @@ static const uint8_t BUTTON_STABLE_SAMPLES = 3;
 static uint8_t s_clickCount = 0;            // Number of clicks in current window
 static uint32_t s_firstClickTime = 0;       // Time of first click
 static const uint32_t TRIPLE_CLICK_TIMEOUT_MS = 1000; // Total window for triple-click
+#ifdef SONGBIRD_REVA
+static_assert(BUTTON_GESTURE_WINDOW_MS == TRIPLE_CLICK_TIMEOUT_MS,
+              "the interrupt and MainTask must agree on the click window");
+#endif
 
 // =============================================================================
 // Host voltage sample
@@ -520,6 +583,17 @@ void MainTask(void* pvParameters) {
     } else {
         // Warm boot - restore mode from state
         s_currentConfig.mode = stateGet()->currentMode;
+
+        #ifdef SONGBIRD_REVA
+        // The voltage thresholds and the zero V+ calibration are facts about
+        // this board, not about the operating mode, so they are applied on
+        // every boot. A Notecard moved here from another carrier would
+        // otherwise keep that carrier's diode allowance.
+        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+            notecardConfigureVoltage();
+            syncReleaseI2C();
+        }
+        #endif
     }
 
     // Check PVD again before notecardWaitConnection() which can block up to 30s.
@@ -648,19 +722,19 @@ void MainTask(void* pvParameters) {
         // Cygnet onboard USER_BTN on PC13, which is noise-prone and has long-wire
         // susceptibility to cellular RF — included only in debug builds.
         #ifdef SONGBIRD_REVA
-        // Rev A: collect the clicks the edge interrupt has counted since the
-        // last pass (see buttonEdgeIsr above).
+        // Rev A: take one finished gesture from the edge interrupt, which
+        // has already timed and grouped the clicks (see buttonEdgeIsr above).
+        // One gesture per pass, so gestures made while this task was busy
+        // are acted on one at a time, in order.
         uint32_t now = millis();
-        uint8_t newClicks = 0;
-        taskENTER_CRITICAL();
-        newClicks = s_btnPendingClicks;
-        s_btnPendingClicks = 0;
-        taskEXIT_CRITICAL();
-        if (newClicks > 0) {
-            if (s_clickCount == 0) {
-                s_firstClickTime = now;
-            }
-            s_clickCount += newClicks;
+        uint8_t gestureClicks = buttonTakeGesture();
+        if (gestureClicks > 0) {
+            s_clickCount = gestureClicks;
+            // The gesture is complete, so the shared code below must act on
+            // it in this pass. That code decides by time since the first
+            // click: a triple while the window is open, a double or single
+            // once it has closed. Place the first-click time accordingly.
+            s_firstClickTime = (gestureClicks >= 3) ? now : (now - TRIPLE_CLICK_TIMEOUT_MS);
 
             #ifdef DEBUG_MODE
             DEBUG_SERIAL.print("[MainTask] Click count: ");

@@ -26,6 +26,11 @@
 
 #ifdef SONGBIRD_AUDIO_PWM
 static HardwareTimer* s_pwmTimer = NULL;
+// Owns TIM1 and the buzzer pin for the length of one note. The Qwiic backend
+// gets this for free from the I2C mutex; the PWM backend has no bus, and
+// both AudioTask and MainTask play tones.
+static SemaphoreHandle_t s_pwmMutex = NULL;
+#define PWM_MUTEX_TIMEOUT_MS 5000
 #else
 static QwiicBuzzer s_buzzer;
 #endif
@@ -148,6 +153,9 @@ bool audioInit(void) {
     if (s_pwmTimer == NULL) {
         s_pwmTimer = new HardwareTimer(TIM1);
     }
+    if (s_pwmMutex == NULL) {
+        s_pwmMutex = xSemaphoreCreateMutex();
+    }
     pwmSilence();
     s_initialized = (s_pwmTimer != NULL);
     #ifdef DEBUG_MODE
@@ -209,6 +217,17 @@ void audioPlayTone(uint16_t frequency, uint16_t durationMs, uint8_t volume) {
     // was not already in PWM mode, and pwmSilence() hands the pin back to GPIO
     // after each note, so from the second note on setPWM() would drive a
     // timer whose output is no longer connected to the pin.
+    //
+    // One task owns the timer from start to silence. Without that, a second
+    // caller reconfigures TIM1 under the first, and the first one's silence
+    // cuts the second note short and lifts its Stop 2 hold.
+    bool locked = false;
+    if (useRtos && s_pwmMutex != NULL) {
+        if (xSemaphoreTake(s_pwmMutex, pdMS_TO_TICKS(PWM_MUTEX_TIMEOUT_MS)) != pdTRUE) {
+            return;
+        }
+        locked = true;
+    }
     lowPowerSetAudioActive(true);           // TIM1 has no clock in Stop 2
     s_pwmTimer->setMode(1, TIMER_OUTPUT_COMPARE_PWM1, BOARD_BUZZER_PIN);
     s_pwmTimer->setOverflow(frequency, HERTZ_FORMAT);
@@ -220,6 +239,9 @@ void audioPlayTone(uint16_t frequency, uint16_t durationMs, uint8_t volume) {
         delay(durationMs);
     }
     pwmSilence();
+    if (locked) {
+        xSemaphoreGive(s_pwmMutex);
+    }
     return;
     #else
     uint8_t qwiicVolume = volumeToQwiic(volume);
@@ -254,7 +276,16 @@ void audioStop(void) {
     }
 
     #ifdef SONGBIRD_AUDIO_PWM
+    // Wait for the note in progress to hand the timer back, then silence.
+    // A stop therefore takes effect at the end of the current note.
+    bool locked = false;
+    if (useRtosPrimitives() && s_pwmMutex != NULL) {
+        locked = (xSemaphoreTake(s_pwmMutex, pdMS_TO_TICKS(PWM_MUTEX_TIMEOUT_MS)) == pdTRUE);
+    }
     pwmSilence();
+    if (locked) {
+        xSemaphoreGive(s_pwmMutex);
+    }
     #else
     bool useRtos = useRtosPrimitives();
 

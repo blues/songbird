@@ -265,6 +265,32 @@ void test_reva_missing_charger_sample_falls_back_to_card(void) {
     TEST_ASSERT_TRUE(voltageIsLowBattery(d.volts, DEFAULT_VOLTAGE_ALERT_LOW));
 }
 
+// A cell just under the alert threshold beneath a system rail just at it.
+// The two agree within the divergence band, and the rail must still not hide
+// the cell. (PR #62 review.)
+void test_reva_verified_cell_wins_inside_divergence_band(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation o = obsVerified(3.400f, 3.350f, 0);
+    VoltageDecision d = voltageDecide(&state, &o);
+    TEST_ASSERT_TRUE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.350f, d.volts);
+    TEST_ASSERT_TRUE(voltageIsLowBattery(d.volts, DEFAULT_VOLTAGE_ALERT_LOW));
+}
+
+// The same readings from a Mojo keep the existing policy: agreeing samples
+// use the instant card.voltage.
+void test_unverified_second_sample_inside_band_uses_card(void) {
+    VoltageSampleState state;
+    voltageSampleStateInit(&state);
+
+    VoltageObservation o = obs(3.400f, true, 3.350f, 0);
+    VoltageDecision d = voltageDecide(&state, &o);
+    TEST_ASSERT_TRUE(d.fresh);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.400f, d.volts);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -286,5 +312,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_flat_unverified_second_sample_still_goes_stale);
     RUN_TEST(test_reva_low_cell_on_usb_beats_system_rail);
     RUN_TEST(test_reva_missing_charger_sample_falls_back_to_card);
+    RUN_TEST(test_reva_verified_cell_wins_inside_divergence_band);
+    RUN_TEST(test_unverified_second_sample_inside_band_uses_card);
     return UNITY_END();
 }
