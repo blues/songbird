@@ -48,11 +48,27 @@ VoltageDecision voltageDecide(VoltageSampleState* state,
 
     bool cardStale = trackerNote(&state->card, obs->cardVolts, obs->nowMs);
     bool powerStale = trackerNote(&state->power, obs->powerLogVolts, obs->nowMs);
+    if (obs->powerSampleVerified) {
+        powerStale = false;
+    }
 
     // A non-instant card.voltage is the 15-minute average. Do not treat it
     // as a fresh pack reading.
     bool haveCard = obs->cardVolts > 0.0f && obs->cardInstant && !cardStale;
     bool havePower = obs->powerLogVolts > 0.0f && !powerStale;
+
+    // A verified second sample is a direct measurement of the cell, taken on
+    // request. On the board that provides one (Rev A), card.voltage is the
+    // charger's system rail, which sits above the cell while USB is present.
+    // Agreement within the divergence band is not a reason to prefer the
+    // rail: a cell at 3.35 V under a rail at 3.40 V is below a 3.4 V alert
+    // threshold. The cell measurement decides whenever there is one.
+    if (obs->powerSampleVerified && havePower) {
+        decision.volts = obs->powerLogVolts;
+        decision.fresh = true;
+        return decision;
+    }
+
     bool diverged = haveCard && havePower &&
         fabsf(obs->cardVolts - obs->powerLogVolts) >= VOLTAGE_SAMPLE_DIVERGENCE_V;
 

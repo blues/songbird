@@ -57,6 +57,13 @@ typedef struct {
     float cardVolts;       // card.voltage value, or 0 if the request failed
     bool cardInstant;      // true only when the request used now:true and succeeded
     float powerLogVolts;   // card.power voltage (Mojo / _log.qo), or 0 if absent
+    // True when powerLogVolts is a direct cell measurement known to be new
+    // by how it was taken. Rev A sets this: its second sample is a charger
+    // ADC conversion that the firmware requested and saw complete. Such a
+    // sample is exempt from the flat-for-20-minutes test (a coarse converter
+    // returns the identical code for a resting cell) and is used in
+    // preference to card.voltage. False for the Mojo.
+    bool powerSampleVerified;
     uint32_t nowMs;
 } VoltageObservation;
 
@@ -81,6 +88,10 @@ void voltageSampleStateInit(VoltageSampleState* state);
  * hide a live pack that is already under voltageAlertLow. When the only
  * sample has been millivolt-flat for VOLTAGE_SAMPLE_STALE_MS, the result
  * is a failure (0).
+ *
+ * A verified second sample (powerSampleVerified) takes precedence over all
+ * of that: it is returned whenever it is present. When it is absent, or the
+ * second sample is an unverified one, the rules above apply unchanged.
  */
 VoltageDecision voltageDecide(VoltageSampleState* state,
                               const VoltageObservation* obs);
