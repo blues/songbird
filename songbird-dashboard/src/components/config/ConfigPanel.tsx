@@ -15,7 +15,7 @@ import {
 import { useDeviceConfig, useUpdateDeviceConfig, useSetDeviceWifi } from '@/hooks/useConfig';
 import { useIsAdmin } from '@/hooks/useAuth';
 import { useUserProfile } from '@/hooks/useUserProfile';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import { formatMode } from '@/utils/formatters';
 import type { DeviceConfig, OperatingMode, MotionSensitivity } from '@/types';
 

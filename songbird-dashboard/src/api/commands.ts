@@ -5,12 +5,12 @@
 import { apiGet, apiPost, apiDelete } from './client';
 import type { Command, CommandResponse, CommandType } from '@/types';
 
-interface CommandsResponse {
+export interface CommandsResponse {
   device_uid: string;
   commands: Command[];
 }
 
-interface AllCommandsResponse {
+export interface AllCommandsResponse {
   commands: Command[];
   total: number;
 }
