@@ -3,7 +3,7 @@ import Map, { Source, Layer, Marker, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin } from 'lucide-react';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import type { LocationPoint } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 

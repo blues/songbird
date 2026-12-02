@@ -7,11 +7,11 @@
 import { apiGet, apiPost, apiPut, apiDelete } from './client';
 import type { UserInfo, UserGroup } from '@/types';
 
-interface UsersResponse {
+export interface UsersResponse {
   users: UserInfo[];
 }
 
-interface GroupsResponse {
+export interface GroupsResponse {
   groups: { name: string; description: string }[];
 }
 
@@ -60,7 +60,7 @@ interface UnassignedDevice {
   name?: string;
 }
 
-interface UnassignedDevicesResponse {
+export interface UnassignedDevicesResponse {
   devices: UnassignedDevice[];
 }
 
