@@ -80,27 +80,41 @@ void test_liveness_millis_wrap(void) {
                                               WATCHDOG_LIVENESS_PERIOD_MS));
 }
 
-void test_request_segment_fits_under_fast_lsi(void) {
-    uint32_t overrideSecs = NOTECARD_RESPONSE_TIMEOUT_MS / 1000u;
-    uint32_t segment = noteHostSegmentMs(overrideSecs);
+void test_default_segment_exceeds_window_kick_gap_does_not(void) {
     uint32_t reload = iwdgReloadForTimeoutMs(WATCHDOG_TIMEOUT_MS);
     uint32_t fastMs = iwdgTimeoutMsAtHz(reload, iwdgFastLsiHz());
 
-    // Default note-c wait is 30 s. The configured override is exactly 10 s
-    // because (secs - 1) * 1000 + 1000 collapses to secs * 1000.
+    // Library default is 30 s. (secs - 1) * 1000 + 1000 with secs = 30.
+    // That segment is longer than the ~24.8 s fast-LSI window, so the
+    // firmware keeps the default and depends on the delay hook.
     TEST_ASSERT_EQUAL_UINT32(30000u, noteHostSegmentMs(0));
-    TEST_ASSERT_EQUAL_UINT32(10000u, segment);
+    TEST_ASSERT_TRUE(noteHostSegmentMs(0) > fastMs);
+    TEST_ASSERT_TRUE(noteHostRequestWorstMs(0) > fastMs);
 
-    // +5% LSI shortens a 26 s nominal window to about 24.8 s, still above
-    // one segment and above the 50 ms I2C poll that kicks during a wait.
-    TEST_ASSERT_TRUE(segment < fastMs);
-    TEST_ASSERT_TRUE(NOTE_C_I2C_POLL_DELAY_MS < fastMs);
-    TEST_ASSERT_TRUE(WATCHDOG_LIVENESS_PERIOD_MS > segment);
-    TEST_ASSERT_TRUE(WATCHDOG_LIVENESS_PERIOD_MS < fastMs);
+    // Longest gap: 1000 ms NoteDelayMs plus one 100 ms Wire timeout.
+    TEST_ASSERT_EQUAL_UINT32(1100u, noteI2cWorstKickGapMs());
+    TEST_ASSERT_TRUE(noteI2cWorstKickGapMs() < fastMs);
+    TEST_ASSERT_TRUE(NOTE_C_I2C_POLL_DELAY_MS < noteI2cWorstKickGapMs());
+    TEST_ASSERT_TRUE(noteI2cWorstKickGapMs() <
+                     iwdgTimeoutMsAtHz(reload, iwdgU5FastLsiHz()));
+}
 
-    // Six timed-out attempts do NOT fit. The delay hook, not a longer
-    // watchdog, is what covers that sum.
-    TEST_ASSERT_TRUE(noteHostRequestWorstMs(overrideSecs) > fastMs);
+void test_pvd_spin_kick_follows_liveness(void) {
+    TaskLivenessState state;
+    taskLivenessStateReset(&state);
+    uint32_t now = 1000;
+
+    // The spin beats Main. That alone must not allow a kick.
+    taskLivenessStateBeat(&state, LIVENESS_MAIN, now);
+    TEST_ASSERT_FALSE(taskLivenessStateFresh(&state, now, WATCHDOG_LIVENESS_PERIOD_MS));
+
+    beatAll(&state, now);
+    TEST_ASSERT_TRUE(taskLivenessStateFresh(&state, now, WATCHDOG_LIVENESS_PERIOD_MS));
+
+    // Main keeps beating in the spin. A task that stopped does not.
+    uint32_t later = now + WATCHDOG_LIVENESS_PERIOD_MS + 1u;
+    taskLivenessStateBeat(&state, LIVENESS_MAIN, later);
+    TEST_ASSERT_FALSE(taskLivenessStateFresh(&state, later, WATCHDOG_LIVENESS_PERIOD_MS));
 }
 
 void test_reva_stop2_far_below_u5_fast_lsi(void) {
@@ -121,7 +135,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_liveness_requires_every_task);
     RUN_TEST(test_liveness_one_stale_task_blocks_the_kick);
     RUN_TEST(test_liveness_millis_wrap);
-    RUN_TEST(test_request_segment_fits_under_fast_lsi);
+    RUN_TEST(test_default_segment_exceeds_window_kick_gap_does_not);
+    RUN_TEST(test_pvd_spin_kick_follows_liveness);
     RUN_TEST(test_reva_stop2_far_below_u5_fast_lsi);
     return UNITY_END();
 }

@@ -448,15 +448,21 @@ static void pvdSafeShutdown(void) {
         syncReleaseI2C();
     }
 
-    // If Notecard sleep didn't cut power (e.g. no ATTN/EN wired), wait for
-    // BOR only while the supply is still in the shutdown band. A recovered
-    // rail, or a pack voltagePvdAction treats as a false trip, leaves the
-    // spin so a missing ATTN wire does not kick the watchdog forever.
+    // If Notecard sleep didn't cut power, this is the low-battery wait.
+    // On Rev A, notecardEnterSleep() is a short delay and the host stays
+    // powered, so this loop is the normal case. Kick only while every task
+    // has heartbeated within WATCHDOG_LIVENESS_PERIOD_MS, the same rule as
+    // the MainTask loop. Main beats itself here. A task that stops checking
+    // in stops the kick, and the IWDG then expires. Voltage thresholds are
+    // not involved in that decision. A recovered rail, or a pack
+    // voltagePvdAction treats as a false trip, still leaves the spin.
     DEBUG_SERIAL.println("[Power] Waiting for power loss...");
     uint32_t lastVoltageCheck = 0;
     while (1) {
-        powerWatchdogRefresh();
         tasksHeartbeatCurrent();
+        if (taskLivenessAllFresh(millis(), WATCHDOG_LIVENESS_PERIOD_MS)) {
+            powerWatchdogRefresh();
+        }
         vTaskDelay(pdMS_TO_TICKS(100));
 
         uint32_t now = millis();

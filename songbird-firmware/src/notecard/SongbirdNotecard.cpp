@@ -35,11 +35,18 @@ static void watchdogKickIfAlive(void) {
     }
 }
 
-// note-c polls the I2C bus through this delay (50 ms) for the whole
-// request, including retries and {heartbeat} waits. Kicking here keeps a
-// legitimate card.dfu / hub.sync / note.add from stacking up to a reset,
-// and stops if some other task has gone stale. Chaining to the original
-// delay preserves the library's timing.
+// note-c's I2C wait is _i2cNoteQueryLength, which calls NoteDelayMs(50)
+// between polls for the whole segment, including while a {heartbeat}
+// response is outstanding and again after that response restarts the
+// transaction. Retries call NoteDelayMs(500). The longest single delay on
+// this path is 1000 ms (receive retry / NACK wait). The hook runs at the
+// start of that delay, then one Wire transaction can take I2C_TIMEOUT_TICK
+// (100 ms) before the next delay. That gap is about 1.1 s, under the
+// ~24.8 s fast-LSI window, so the library's 30 s default timeout can stay.
+// The kick is suppressed when another task has gone stale.
+// Songbird's begin() is I2C. The serial transport is not used; its
+// non-turbo wait also delays (10 ms). cardTurboIO would busy-wait and is
+// left off.
 static void notecardDelayMs(uint32_t ms) {
     watchdogKickIfAlive();
     if (s_noteDelayMs != NULL) {
@@ -70,11 +77,9 @@ static J* notecardRequest(J* req) {
 bool notecardInit(void) {
     s_notecard.begin();
 
-    // note-c's default host wait is 30 s per segment, and a dead card is
-    // retried five more times. NOTECARD_RESPONSE_TIMEOUT_MS was never
-    // applied. 10 s makes one segment shorter than the fast-LSI watchdog
-    // window; the delay hook above covers the retry sum.
-    NoteSetRequestTimeout(NOTECARD_RESPONSE_TIMEOUT_MS / 1000);
+    // Leave note-c's request timeout at its default (30 s). Shortening it
+    // changed Notecard I/O on both boards. The delay hook above kicks during
+    // the wait, so a 30 s segment does not run the IWDG out.
 
     mallocFn mallocHook = NULL;
     freeFn freeHook = NULL;

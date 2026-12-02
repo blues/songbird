@@ -26,6 +26,13 @@
 #define NOTE_C_REQUEST_RETRIES       5u   // CARD_REQUEST_RETRIES_ALLOWED
 #define NOTE_C_RETRY_DELAY_MS        500u
 #define NOTE_C_I2C_POLL_DELAY_MS     50u
+// Longest single NoteDelayMs on the I2C request path: the Notecard
+// library's receive retry (NoteI2c_Arduino.cpp) and CARD_REQUEST_I2C_NACK_WAIT_MS.
+#define NOTE_C_I2C_LONGEST_DELAY_MS  1000u
+// STM32duino Wire waits at most I2C_TIMEOUT_TICK (100) HAL_GetTick ms
+// inside one endTransmission/requestFrom, and that call does not go
+// through NoteDelayMs.
+#define WIRE_I2C_TIMEOUT_MS          100u
 
 #define IWDG_LSI_NOMINAL_HZ          32000u
 #define IWDG_PRESCALER               256u
@@ -69,6 +76,12 @@ constexpr uint32_t iwdgFastLsiHz(void) {
 
 constexpr uint32_t iwdgU5FastLsiHz(void) {
     return IWDG_LSI_U5_FAST_HZ;
+}
+
+// Kick, then the delay runs, then one Wire transaction can finish before
+// the next NoteDelayMs. That is the longest gap on Songbird's I2C path.
+constexpr uint32_t noteI2cWorstKickGapMs(void) {
+    return NOTE_C_I2C_LONGEST_DELAY_MS + WIRE_I2C_TIMEOUT_MS;
 }
 
 #endif // SONGBIRD_WATCHDOG_BUDGET_H
