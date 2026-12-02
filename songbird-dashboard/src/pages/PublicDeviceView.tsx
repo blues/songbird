@@ -9,7 +9,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, Link, Navigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { z } from 'zod';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import {
   Thermometer,
@@ -39,6 +38,7 @@ import {
   truncateDeviceUid,
 } from '@/utils/formatters';
 import type { LocationSource } from '@/types';
+import { isValidSerialNumber } from '@/pages/serialNumber';
 
 // Location source display configuration
 function getLocationSourceInfo(source?: LocationSource | string) {
@@ -60,22 +60,6 @@ function getLocationSourceInfo(source?: LocationSource | string) {
 
 interface PublicDeviceViewProps {
   mapboxToken: string;
-}
-
-/**
- * Serial numbers come straight from the (unauthenticated) URL path, so they are
- * untrusted. Constrain to a conservative allowlist before we ever build a
- * request URL or enable the query — this prevents path injection and stops the
- * component from polling a 404 forever for garbage input.
- */
-export const serialNumberSchema = z
-  .string()
-  .min(1)
-  .max(64)
-  .regex(/^[A-Za-z0-9_-]+$/);
-
-export function isValidSerialNumber(value: string | undefined): value is string {
-  return serialNumberSchema.safeParse(value).success;
 }
 
 export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {

@@ -2,11 +2,8 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
-import {
-  PublicDeviceView,
-  isValidSerialNumber,
-  serialNumberSchema,
-} from './PublicDeviceView';
+import { PublicDeviceView } from './PublicDeviceView';
+import { isValidSerialNumber, serialNumberSchema } from './serialNumber';
 
 const mockGetPublicDevice = vi.fn();
 
