@@ -852,30 +852,43 @@ export class ApiConstruct extends Construct {
     // supports only REST APIs, CloudFront and ALB — so we defend the API at the
     // stage level using API Gateway's built-in token-bucket throttling.
     //
-    // - A fleet-wide default limit protects every route (including the
-    //   authenticated ones) from runaway or abusive traffic.
-    // - A tighter per-route override is applied to the unauthenticated public
-    //   device endpoint, which is the most exposed surface and the one an
-    //   attacker would use to serially enumerate device serial numbers.
+    // HTTP API stage throttles are per route. DefaultRouteSettings apply to
+    // each route that has no override; every route has its own token bucket,
+    // shared by all clients of that route. This is not a single cap summed
+    // across routes, and it is not per source IP.
+    //
+    // - Default (every route without an override): 100 rps / 200 burst.
+    // - GET /v1/public/devices/{serial_number}: 20 rps / 60 burst. The
+    //   unauthenticated share page fans out when a room opens one link; a
+    //   burst of 10 returns 429 and the UI renders "Device Not Found".
+    // - POST /v1/ingest: 100 rps / 1000 burst. Transit-mode devices flush
+    //   about 20 notes each on reconnect, and Notehub sends one POST per event.
     //
     // Throttling is applied via the default stage's underlying CfnStage
     // (the L2 HttpApi creates the default stage for us).
     const PUBLIC_DEVICE_ROUTE_KEY = `${apigateway.HttpMethod.GET} /v1/public/devices/{serial_number}`;
+    const INGEST_ROUTE_KEY = `${apigateway.HttpMethod.POST} /v1/ingest`;
     const defaultStage = this.api.defaultStage!;
     const cfnStage = defaultStage.node.defaultChild as apigateway.CfnStage;
     cfnStage.defaultRouteSettings = {
-      // Fleet-wide steady-state and burst caps across all routes.
+      // Per-route steady-state and burst for every route without an override.
       throttlingRateLimit: 100,
       throttlingBurstLimit: 200,
     };
     // `routeSettings` is an untyped (`any`) L1 property, so CDK does not map
     // camelCase to the CloudFormation PascalCase keys for us — use them directly.
     cfnStage.routeSettings = {
-      // Public, unauthenticated endpoint: much lower limits to blunt serial
-      // enumeration of device serial numbers.
+      // Public share link. Lower than the default to blunt serial enumeration,
+      // with enough burst for a room opening one link.
       [PUBLIC_DEVICE_ROUTE_KEY]: {
-        ThrottlingRateLimit: 5,
-        ThrottlingBurstLimit: 10,
+        ThrottlingRateLimit: 20,
+        ThrottlingBurstLimit: 60,
+      },
+      // Ingest. Steady rate matches the default; burst covers a fleet of
+      // transit devices flushing queued notes on reconnect.
+      [INGEST_ROUTE_KEY]: {
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 1000,
       },
     };
 

@@ -86,9 +86,9 @@ describe('ApiConstruct - M14 API Gateway throttling', () => {
     template.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
   });
 
-  // M14: API Gateway throttling to defend against abuse and public-endpoint
-  // serial enumeration (WAFv2 cannot attach to HTTP APIs).
-  it('applies fleet-wide default throttling on the API stage', () => {
+  // M14: API Gateway HTTP API throttles are per route. DefaultRouteSettings
+  // apply to each route without an override (WAFv2 cannot attach to HTTP APIs).
+  it('applies a per-route default throttle on the API stage', () => {
     template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
       DefaultRouteSettings: Match.objectLike({
         ThrottlingRateLimit: 100,
@@ -97,12 +97,16 @@ describe('ApiConstruct - M14 API Gateway throttling', () => {
     });
   });
 
-  it('applies a tighter per-route throttle on the public device endpoint', () => {
+  it('overrides throttles for the public device and ingest routes', () => {
     template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
       RouteSettings: Match.objectLike({
         'GET /v1/public/devices/{serial_number}': {
-          ThrottlingRateLimit: 5,
-          ThrottlingBurstLimit: 10,
+          ThrottlingRateLimit: 20,
+          ThrottlingBurstLimit: 60,
+        },
+        'POST /v1/ingest': {
+          ThrottlingRateLimit: 100,
+          ThrottlingBurstLimit: 1000,
         },
       }),
     });
