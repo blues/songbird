@@ -10,7 +10,7 @@ import {
   formatMode,
   formatRelativeTime,
 } from '@/utils/formatters';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import type { Device, LocationSource } from '@/types';
 
 // Location source display configuration

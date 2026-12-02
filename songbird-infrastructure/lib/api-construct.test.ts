@@ -1,5 +1,8 @@
 /**
  * Tests for the ApiConstruct (CDK synth-snapshot assertions)
+ *
+ * These tests synthesize the construct and assert on the generated
+ * CloudFormation template for security posture regressions.
  */
 
 import { describe, it, expect } from 'vitest';
@@ -39,10 +42,13 @@ function synthApiTemplate(overrides: Partial<ApiConstructProps> = {}): Template 
   return Template.fromStack(stack);
 }
 
+// Synthesizing ApiConstruct bundles every Lambda, which exceeds Vitest's
+// default 5s test timeout. Build the default template once and share it.
+const defaultTemplate = synthApiTemplate();
+
 describe('ApiConstruct - M9 CORS origins', () => {
   it('does not allow a wildcard CORS origin', () => {
-    const template = synthApiTemplate();
-    const apis = template.findResources('AWS::ApiGatewayV2::Api');
+    const apis = defaultTemplate.findResources('AWS::ApiGatewayV2::Api');
     for (const [, resource] of Object.entries(apis)) {
       const cors = (resource as any).Properties?.CorsConfiguration;
       if (cors && cors.AllowOrigins) {
@@ -52,10 +58,9 @@ describe('ApiConstruct - M9 CORS origins', () => {
   });
 
   it('restricts CORS to the dashboard domain by default', () => {
-    const template = synthApiTemplate();
-    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+    defaultTemplate.hasResourceProperties('AWS::ApiGatewayV2::Api', {
       CorsConfiguration: Match.objectLike({
-        AllowOrigins: Match.arrayWith(['https://songbird.live']),
+        AllowOrigins: Match.arrayWith(['https://songbird.live', 'https://www.songbird.live']),
       }),
     });
   });
@@ -68,6 +73,44 @@ describe('ApiConstruct - M9 CORS origins', () => {
       CorsConfiguration: Match.objectLike({
         AllowOrigins: ['https://staging.example.com'],
       }),
+    });
+  }, 60_000);
+});
+
+describe('ApiConstruct - H8 Mapbox token handling', () => {
+  const template = defaultTemplate;
+
+  it('does not expose the Mapbox token as a plaintext Lambda environment variable', () => {
+    // The Journeys function must receive only the secret ARN, never a resolved
+    // token value. Assert no Lambda env var references a MAPBOX_TOKEN key.
+    const functions = template.findResources('AWS::Lambda::Function');
+    for (const [, resource] of Object.entries(functions)) {
+      const env = (resource as any).Properties?.Environment?.Variables ?? {};
+      expect(env).not.toHaveProperty('MAPBOX_TOKEN');
+    }
+  });
+
+  it('passes the Mapbox secret ARN to the Journeys function via MAPBOX_SECRET_ARN', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          MAPBOX_SECRET_ARN: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  it('grants the Journeys function read access to the Mapbox secret', () => {
+    // secretsmanager:GetSecretValue must appear in an IAM policy so the
+    // function can fetch the token at runtime (grantRead).
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: Match.arrayWith(['secretsmanager:GetSecretValue']),
+          }),
+        ]),
+      },
     });
   });
 });
