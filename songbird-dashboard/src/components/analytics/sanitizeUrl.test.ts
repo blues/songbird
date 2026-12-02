@@ -15,6 +15,10 @@ describe('sanitizeUrl', () => {
     expect(sanitizeUrl('java\tscript:alert(1)')).toBe('');
     expect(sanitizeUrl('  javascript:alert(1)')).toBe('');
     expect(sanitizeUrl('java\nscript:alert(1)')).toBe('');
+    // NUL and DEL are controls, not whitespace; NBSP is whitespace outside C0.
+    expect(sanitizeUrl('java\u0000script:alert(1)')).toBe('');
+    expect(sanitizeUrl('java\u007Fscript:alert(1)')).toBe('');
+    expect(sanitizeUrl('java\u00A0script:alert(1)')).toBe('');
   });
 
   it('neutralizes other dangerous schemes', () => {
