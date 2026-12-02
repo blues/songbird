@@ -82,7 +82,7 @@ export const handler = async (event: SNSEvent): Promise<void> => {
 async function processAlertRecord(record: SNSEventRecord): Promise<void> {
   const message: AlertMessage = JSON.parse(record.Sns.Message);
 
-  console.log('Processing alert message:', message);
+  console.log('Processing alert message:', safeStringify(message));
 
   // Only process low_battery alerts
   if (message.alert_type !== 'low_battery') {

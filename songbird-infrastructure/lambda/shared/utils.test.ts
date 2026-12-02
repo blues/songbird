@@ -262,6 +262,165 @@ describe('redact', () => {
       else process.env.INGEST_SECRET_HEADER = prev;
     }
   });
+
+  it('fails closed on truncated JSON that only starts with a brace', () => {
+    const body = '{"password":"truncated-secret"';
+    const out = redact(body) as string;
+    expect(out).toBe('[REDACTED: unparseable]');
+    expect(out).not.toContain('truncated-secret');
+  });
+
+  it('fails closed on JSON with trailing garbage', () => {
+    const body = '{"password":"trail-secret"} extra';
+    const out = redact(body) as string;
+    expect(out).toBe('[REDACTED: unparseable]');
+    expect(out).not.toContain('trail-secret');
+    expect(out).not.toContain('extra');
+  });
+
+  it('fails closed when a bracketed string does not parse', () => {
+    const truncated = '["array-trunc-secret"';
+    const trailing = '["array-trail-secret"] extra';
+    expect(redact(truncated)).toBe('[REDACTED: unparseable]');
+    expect(redact(truncated)).not.toContain('array-trunc-secret');
+    expect(redact(trailing)).toBe('[REDACTED: unparseable]');
+    expect(redact(trailing)).not.toContain('array-trail-secret');
+  });
+
+  it('decodes isBase64Encoded bodies and never logs the raw base64', () => {
+    const secret = 'b64-body-secret';
+    const payload = JSON.stringify({
+      password: secret,
+      mode: 'demo',
+      sn: 'songbird01',
+      file: 'track.qo',
+    });
+    const encoded = Buffer.from(payload).toString('base64');
+    const s = safeStringify({
+      isBase64Encoded: true,
+      body: encoded,
+      path: '/ingest',
+      method: 'POST',
+    });
+    expect(s).not.toContain(secret);
+    expect(s).not.toContain(encoded);
+    expect(s).toContain('demo');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('track.qo');
+    expect(s).toContain('/ingest');
+    expect(s).toContain('POST');
+  });
+
+  it('treats Buffer and Uint8Array values as opaque binary', () => {
+    const buf = Buffer.from('buffer-secret-bytes');
+    const bytes = new Uint8Array([9, 8, 7, 6]);
+    expect(redact(buf)).toBe(`[REDACTED: binary ${buf.byteLength} bytes]`);
+    expect(redact(bytes)).toBe('[REDACTED: binary 4 bytes]');
+    const s = safeStringify({
+      sn: 'songbird01',
+      mode: 'demo',
+      firmware: buf,
+      samples: bytes,
+    });
+    expect(s).toContain(`[REDACTED: binary ${buf.byteLength} bytes]`);
+    expect(s).toContain('[REDACTED: binary 4 bytes]');
+    expect(s).not.toContain('buffer-secret-bytes');
+    expect(s).not.toContain('"0":9');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('demo');
+  });
+
+  it('masks Mapbox-style tokens in any string and keys containing token', () => {
+    const pk = `pk.${'A'.repeat(22)}.${'B'.repeat(12)}`;
+    const sk = `sk.${'C'.repeat(24)}.${'D'.repeat(16)}`;
+    const tk = `tk.${'E'.repeat(20)}.${'F'.repeat(10)}`;
+    const event = {
+      mapboxToken: pk,
+      note: `style ${sk} ready`,
+      comment: `temp ${tk} end`,
+      mode: 'demo',
+      sn: 'songbird01',
+      path: '/match',
+      file: 'track.qo',
+    };
+    const s = safeStringify(event);
+    expect(s).not.toContain(pk);
+    expect(s).not.toContain(sk);
+    expect(s).not.toContain(tk);
+    expect(s).not.toContain('A'.repeat(22));
+    expect(s).not.toContain('C'.repeat(24));
+    expect(s).not.toContain('E'.repeat(20));
+    expect(s).toContain('ready');
+    expect(s).toContain('end');
+    expect(s).toContain('demo');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('/match');
+    expect(s).toContain('track.qo');
+  });
+
+  it('masks a two-string array after _wifi in free text', () => {
+    const adjacent = 'set _wifi ["HomeSSID","p@ssw0rd"] on songbird01 mode=demo';
+    const separated = 'invalid _wifi value ["CafeSSID", "hunter2"] file=track.qo';
+    const adjacentOut = redact(adjacent) as string;
+    expect(adjacentOut).not.toContain('HomeSSID');
+    expect(adjacentOut).not.toContain('p@ssw0rd');
+    expect(adjacentOut).toContain('_wifi');
+    expect(adjacentOut).toContain('songbird01');
+    expect(adjacentOut).toContain('demo');
+    const separatedOut = redact(separated) as string;
+    expect(separatedOut).not.toContain('CafeSSID');
+    expect(separatedOut).not.toContain('hunter2');
+    expect(separatedOut).toContain('track.qo');
+    expect(separatedOut).toContain('_wifi');
+  });
+
+  it('does not mask a two-string array that appears before _wifi', () => {
+    const text = 'points ["keep-a","keep-b"] then _wifi ["hide-a","hide-b"] sn=songbird01';
+    const out = redact(text) as string;
+    expect(out).toContain('keep-a');
+    expect(out).toContain('keep-b');
+    expect(out).not.toContain('hide-a');
+    expect(out).not.toContain('hide-b');
+    expect(out).toContain('songbird01');
+  });
+
+  it('masks a bare two-string JSON body that appears after _wifi in the value', () => {
+    const s = safeStringify({
+      note: 'apply _wifi',
+      body: '["HomeSSID","p@ssw0rd"]',
+      mode: 'demo',
+      sn: 'songbird01',
+      path: '/devices/songbird01-bds/wifi',
+      method: 'PUT',
+    });
+    expect(s).not.toContain('HomeSSID');
+    expect(s).not.toContain('p@ssw0rd');
+    expect(s).toContain('demo');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('PUT');
+
+    const asArray = safeStringify({
+      note: 'apply _wifi',
+      creds: ['HomeSSID', 'p@ssw0rd'],
+      mode: 'storage',
+      file: 'env.dbs',
+    });
+    expect(asArray).not.toContain('HomeSSID');
+    expect(asArray).not.toContain('p@ssw0rd');
+    expect(asArray).toContain('storage');
+    expect(asArray).toContain('env.dbs');
+  });
+
+  it('leaves a bare two-string array alone when _wifi is absent', () => {
+    const s = safeStringify({
+      body: '["songbird01","demo"]',
+      path: '/devices/songbird01-bds',
+      method: 'GET',
+    });
+    expect(s).toContain('songbird01');
+    expect(s).toContain('demo');
+    expect(s).toContain('GET');
+  });
 });
 
 describe('safeStringify', () => {

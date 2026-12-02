@@ -64,8 +64,6 @@ const JOURNEYS_TABLE = process.env.JOURNEYS_TABLE!;
 const LOCATIONS_TABLE = process.env.LOCATIONS_TABLE!;
 const DEVICES_TABLE = process.env.DEVICES_TABLE!;
 const TELEMETRY_TABLE = process.env.TELEMETRY_TABLE!;
-const MAPBOX_SECRET_ARN = process.env.MAPBOX_SECRET_ARN || '';
-
 const secretsClient = new SecretsManagerClient({});
 
 // Cache the token to avoid fetching on every request (warm invocations reuse it)
@@ -75,19 +73,23 @@ let cachedMapboxToken: string | null = null;
  * Fetch the Mapbox API token from Secrets Manager at runtime.
  * Returns null when the secret is not configured or the token is missing,
  * so callers can degrade gracefully (map matching becomes unavailable).
+ *
+ * The ARN is read on each call so a missing env var still fails closed even
+ * after an earlier invocation cached a token.
  */
 async function getMapboxToken(): Promise<string | null> {
+  const secretArn = process.env.MAPBOX_SECRET_ARN || '';
+  if (!secretArn) {
+    return null;
+  }
+
   if (cachedMapboxToken) {
     return cachedMapboxToken;
   }
 
-  if (!MAPBOX_SECRET_ARN) {
-    return null;
-  }
-
   try {
     const response = await secretsClient.send(
-      new GetSecretValueCommand({ SecretId: MAPBOX_SECRET_ARN })
+      new GetSecretValueCommand({ SecretId: secretArn })
     );
 
     if (!response.SecretString) {
@@ -461,7 +463,7 @@ async function matchJourney(
     const data = await response.json() as MapboxMatchResponse;
 
     if (data.code !== 'Ok' || !data.matchings || data.matchings.length === 0) {
-      console.error('Map matching failed:', data);
+      console.error('Map matching failed:', safeStringify(data));
       return {
         statusCode: 400,
         headers,

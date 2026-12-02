@@ -514,8 +514,7 @@ async function setDeviceWifi(
       };
     }
 
-    // Don't log password
-    console.log(`Wi-Fi credentials set for device ${serialNumber} (SSID: ${ssid})`);
+    console.log(`Wi-Fi credentials set for device ${serialNumber}`);
 
     return {
       statusCode: 200,

@@ -83,12 +83,67 @@ function isSensitiveKey(key: string): boolean {
   const lower = key.toLowerCase();
   if (SENSITIVE_HEADERS.has(lower) || SENSITIVE_FIELDS.has(lower)) return true;
   if (lower.includes('secret')) return true;
+  // mapboxToken, access-token, x-amz-security-token, and any other key
+  // whose name contains "token" (case-insensitive).
+  if (lower.includes('token')) return true;
   const ingest = configuredIngestHeader();
   return ingest !== null && lower === ingest;
 }
 
 function maskBearer(value: string): string {
   return value.replace(/(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi, `$1${REDACTED}`);
+}
+
+// Mapbox public/secret/temporary tokens. Masked in any string value, not
+// only under a sensitive key. pk.eyJ... style tokens are long enough that
+// the length bounds avoid ordinary dotted words.
+function maskMapboxTokens(value: string): string {
+  return value.replace(
+    /\b(?:pk|sk|tk)\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\b/g,
+    REDACTED
+  );
+}
+
+/**
+ * After the first `_wifi` in a string, mask every JSON array of exactly two
+ * strings. Notehub stores Wi-Fi credentials as a positional
+ * `["SSID","PASSWORD"]` value, and error text echoes that array after the
+ * key with arbitrary words in between (`invalid _wifi value ["s","p"]`).
+ * Arrays that appear before `_wifi` are left alone.
+ */
+function maskWifiPositional(value: string): string {
+  const marker = '_wifi';
+  const idx = value.indexOf(marker);
+  if (idx === -1) return value;
+  const splitAt = idx + marker.length;
+  const tail = value.slice(splitAt).replace(
+    /\[\s*"(?:[^"\\]|\\.)*"\s*,\s*"(?:[^"\\]|\\.)*"\s*\]/g,
+    REDACTED
+  );
+  return value.slice(0, splitAt) + tail;
+}
+
+interface WalkState {
+  seen: WeakSet<object>;
+  /** Set once `_wifi` has been seen earlier in document order. */
+  wifiSeen: boolean;
+}
+
+function markWifi(text: string, state: WalkState): void {
+  if (text.includes('_wifi')) state.wifiSeen = true;
+}
+
+function isTwoStringArray(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    typeof value[0] === 'string' &&
+    typeof value[1] === 'string'
+  );
+}
+
+function binaryLabel(byteLength: number): string {
+  return `[REDACTED: binary ${byteLength} bytes]`;
 }
 
 /**
@@ -122,33 +177,64 @@ function redactQueryParams(value: string): string {
 }
 
 /**
- * Mask bearer tokens and credential query params. JSON object/array strings
- * (API Gateway `event.body`, the `_wifi` positional array) are parsed and
- * redacted. A body that cannot be parsed or walked fails closed: the original
- * text is never returned.
+ * Mask bearer tokens, Mapbox tokens, credential query params, and `_wifi`
+ * positional arrays. JSON object/array strings (API Gateway `event.body`)
+ * are parsed and redacted.
+ *
+ * A string whose trimmed text starts with `{` or `[` is treated as JSON.
+ * Truncated (`{"password":"x"`) and trailing-garbage (`{...} extra`) input
+ * fails closed: the original text is never returned.
  */
-function redactString(value: string, depth: number, seen: WeakSet<object>): string {
+function redactString(value: string, depth: number, state: WalkState): string {
   let masked: string;
   try {
-    masked = maskBearer(value);
+    masked = maskMapboxTokens(maskBearer(value));
   } catch {
     return REDACTED_UNPARSEABLE;
   }
 
   const trimmed = masked.trim();
-  const looksLikeJson =
-    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']'));
+  const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
+
   if (!looksLikeJson) {
     try {
-      return redactQueryParams(masked);
+      const withWifi = maskWifiPositional(masked);
+      markWifi(value, state);
+      return redactQueryParams(withWifi);
+    } catch {
+      return REDACTED_UNPARSEABLE;
+    }
+  }
+
+  // A bare JSON array of exactly two strings is the `_wifi` positional
+  // value when it shows up after `_wifi` earlier in the document.
+  if (state.wifiSeen && trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (isTwoStringArray(parsed)) {
+        markWifi(value, state);
+        return REDACTED;
+      }
     } catch {
       return REDACTED_UNPARSEABLE;
     }
   }
 
   try {
-    return JSON.stringify(redact(JSON.parse(trimmed), depth + 1, seen));
+    return JSON.stringify(redactValue(JSON.parse(trimmed), depth + 1, state));
+  } catch {
+    return REDACTED_UNPARSEABLE;
+  }
+}
+
+/**
+ * API Gateway sets `isBase64Encoded` when `body` is base64. Decode it and
+ * redact the plaintext. The raw base64 string is never returned.
+ */
+function redactBase64Body(encoded: string, depth: number, state: WalkState): string {
+  try {
+    const decoded = Buffer.from(encoded, 'base64').toString('utf8');
+    return redactString(decoded, depth, state);
   } catch {
     return REDACTED_UNPARSEABLE;
   }
@@ -166,51 +252,77 @@ function redactString(value: string, depth: number, seen: WeakSet<object>): stri
  *   non-sensitive parameters and masks access_token-style ones. The same
  *   masking applies to URL strings.
  * - Any property whose (lower-cased) name is in {@link SENSITIVE_FIELDS}
- *   (including `_wifi`) is replaced with `[REDACTED]`.
- * - `Authorization`/`Bearer` tokens embedded in string values are masked.
+ *   (including `_wifi`) is replaced with `[REDACTED]`. Keys that contain
+ *   `token` (for example `mapboxToken`) are masked the same way.
+ * - `Authorization`/`Bearer` tokens and Mapbox-style `pk.`/`sk.`/`tk.`
+ *   tokens embedded in any string value are masked.
+ * - A `_wifi` positional `["SSID","PASSWORD"]` array is masked in free text
+ *   after `_wifi`, and a bare two-string JSON array/string is masked when it
+ *   appears after `_wifi` earlier in the value.
  * - JSON object/array strings (API Gateway `event.body`) are parsed and
- *   redacted. Parse or walk failures return `[REDACTED: unparseable]`
- *   instead of the original text.
+ *   redacted. A string that merely starts with `{` or `[` and does not parse
+ *   (truncated or trailing garbage) returns `[REDACTED: unparseable]`.
+ * - When `isBase64Encoded` is true, `body` is base64-decoded and redacted as
+ *   a body string. The raw base64 is never logged. `Buffer` and `Uint8Array`
+ *   values become `[REDACTED: binary N bytes]`.
  * - Nesting beyond {@link MAX_REDACT_DEPTH} becomes `[REDACTED: too deep]`.
  *   Circular references become `[Circular]` and do not throw.
  */
 export function redact(value: unknown, depth = 0, seen?: WeakSet<object>): unknown {
+  return redactValue(value, depth, {
+    seen: seen ?? new WeakSet<object>(),
+    wifiSeen: false,
+  });
+}
+
+function redactValue(value: unknown, depth: number, state: WalkState): unknown {
   if (depth > MAX_REDACT_DEPTH) return REDACTED_TOO_DEEP;
   if (value === null || value === undefined) return value;
 
-  const objects = seen ?? new WeakSet<object>();
-
   if (typeof value === 'string') {
-    return redactString(value, depth, objects);
+    return redactString(value, depth, state);
   }
 
   if (typeof value !== 'object') return value;
 
-  if (objects.has(value)) return CIRCULAR;
-  objects.add(value);
+  // Buffer is a Uint8Array. Do not walk bytes; that would log the payload
+  // as numeric indices.
+  if (value instanceof Uint8Array) {
+    return binaryLabel(value.byteLength);
+  }
+
+  if (state.seen.has(value)) return CIRCULAR;
+  state.seen.add(value);
 
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => redact(item, depth + 1, objects));
+      if (state.wifiSeen && isTwoStringArray(value)) return REDACTED;
+      return value.map((item) => redactValue(item, depth + 1, state));
     }
 
+    const record = value as Record<string, unknown>;
+    const decodeBody = record.isBase64Encoded === true;
     const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (key.toLowerCase() === 'rawquerystring' && typeof val === 'string') {
+    for (const [key, val] of Object.entries(record)) {
+      markWifi(key, state);
+      if (decodeBody && key === 'body' && typeof val === 'string') {
+        out[key] = redactBase64Body(val, depth, state);
+      } else if (key.toLowerCase() === 'rawquerystring' && typeof val === 'string') {
         try {
-          out[key] = redactQueryParams(maskBearer(val));
+          out[key] = redactQueryParams(maskWifiPositional(maskMapboxTokens(maskBearer(val))));
+          markWifi(val, state);
         } catch {
           out[key] = REDACTED_UNPARSEABLE;
         }
       } else if (isSensitiveKey(key)) {
         out[key] = REDACTED;
       } else {
-        out[key] = redact(val, depth + 1, objects);
+        out[key] = redactValue(val, depth + 1, state);
       }
     }
     return out;
   } finally {
-    objects.delete(value);
+    state.seen.delete(value);
   }
 }
 

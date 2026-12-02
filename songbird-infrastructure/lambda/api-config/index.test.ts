@@ -303,22 +303,36 @@ describe('Config API Lambda', () => {
         body: JSON.stringify({ ssid: 'MyNetwork', password: 'secret123' }),
       });
 
-      const result = await handler(event);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const result = await handler(event);
 
-      expect(result.statusCode).toBe(200);
-      const body = JSON.parse(result.body);
-      expect(body.success).toBe(true);
+        expect(result.statusCode).toBe(200);
+        const body = JSON.parse(result.body);
+        expect(body.success).toBe(true);
 
-      // Verify fetch was called with correct _wifi env var
-      expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('/environment_variables'),
-        expect.objectContaining({
-          method: 'PUT',
-          body: JSON.stringify({
-            environment_variables: { _wifi: '["MyNetwork","secret123"]' },
-          }),
-        })
-      );
+        // Verify fetch was called with correct _wifi env var
+        expect(mockFetch).toHaveBeenCalledWith(
+          expect.stringContaining('/environment_variables'),
+          expect.objectContaining({
+            method: 'PUT',
+            body: JSON.stringify({
+              environment_variables: { _wifi: '["MyNetwork","secret123"]' },
+            }),
+          })
+        );
+
+        const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+          .map((args) => args.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' '))
+          .join('\n');
+        expect(logged).not.toContain('MyNetwork');
+        expect(logged).not.toContain('secret123');
+        expect(logged).toContain('songbird01-bds');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
     });
 
     it('does not log Wi-Fi credentials when Notehub returns an error', async () => {

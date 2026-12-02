@@ -98,7 +98,7 @@ async function getProjectInfo(): Promise<NotehubProject> {
 async function getRoutes(): Promise<NotehubRoute[]> {
   // Notehub returns routes as a direct array, not wrapped in { routes: [...] }
   const routes = await fetchNotehubApi<NotehubRoute[]>(`/v1/projects/${NOTEHUB_PROJECT_UID}/routes`);
-  console.log('Notehub routes response:', JSON.stringify(routes, null, 2));
+  console.log('Notehub routes response:', safeStringify(routes, 2));
   return routes || [];
 }
 

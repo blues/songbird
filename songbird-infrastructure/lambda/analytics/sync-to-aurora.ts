@@ -7,6 +7,7 @@
 import { DynamoDBStreamEvent, DynamoDBRecord } from 'aws-lambda';
 import { RDSDataClient, ExecuteStatementCommand, BatchExecuteStatementCommand } from '@aws-sdk/client-rds-data';
 import { unmarshall } from '@aws-sdk/util-dynamodb';
+import { safeStringify } from '../shared/utils';
 
 const rds = new RDSDataClient({});
 
@@ -227,7 +228,7 @@ export const handler = async (event: DynamoDBStreamEvent): Promise<void> => {
         }
       } catch (error: any) {
         console.error('Error processing record:', error);
-        console.error('Record:', JSON.stringify(record, null, 2));
+        console.error('Record:', safeStringify(record, 2));
       }
     }
 

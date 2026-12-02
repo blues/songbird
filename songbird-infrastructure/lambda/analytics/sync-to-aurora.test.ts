@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
 import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
 import { handler } from './sync-to-aurora';
@@ -240,6 +240,44 @@ describe('sync-to-aurora handler', () => {
     await handler(event);
 
     expect(callCount).toBe(2);
+  });
+
+  it('redacts secrets when logging a stream record that failed to process', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const event = {
+        Records: [{
+          eventName: 'INSERT',
+          eventSourceARN: 'arn:aws:dynamodb:us-east-1:123:table/songbird-devices/stream/2024-01-01',
+          password: 'stream-secret-pw',
+          serial_number: 'sb-kept',
+          dynamodb: undefined,
+        }],
+      } as DynamoDBStreamEvent;
+
+      await handler(event);
+
+      const logged = errSpy.mock.calls
+        .map((args) =>
+          args
+            .map((part) => {
+              if (typeof part === 'string') return part;
+              if (part instanceof Error) return `${part.name}: ${part.message}`;
+              try {
+                return JSON.stringify(part);
+              } catch {
+                return String(part);
+              }
+            })
+            .join(' ')
+        )
+        .join('\n');
+      expect(logged).not.toContain('stream-secret-pw');
+      expect(logged).toContain('sb-kept');
+      expect(logged).toContain('songbird-devices');
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 
   it('escapes single quotes in string values', async () => {
