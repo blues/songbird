@@ -40,14 +40,14 @@ import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useNotehubFleets } from '@/hooks/useSettings';
 import { useIsAdmin } from '@/hooks/useAuth';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import {
   formatTemperature,
   formatBattery,
   formatMode,
   formatRelativeTime,
 } from '@/utils/formatters';
-import type { LocationSource } from '@/types';
+import type { Alert, Device, LocationSource, NotehubFleet } from '@/types';
 
 type SortField = 'name' | 'serial_number' | 'owner' | 'status' | 'temperature' | 'battery' | 'last_seen';
 type SortDirection = 'asc' | 'desc';
@@ -68,6 +68,10 @@ function getLocationSourceInfo(source?: LocationSource | string) {
       return null;
   }
 }
+
+const EMPTY_DEVICES: Device[] = [];
+const EMPTY_ALERTS: Alert[] = [];
+const EMPTY_NOTEHUB_FLEETS: NotehubFleet[] = [];
 
 export function Devices() {
   const navigate = useNavigate();
@@ -98,9 +102,9 @@ export function Devices() {
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
 
-  const devices = devicesData?.devices || [];
-  const activeAlerts = alertsData?.alerts || [];
-  const notehubFleets = notehubFleetsData || [];
+  const devices = devicesData?.devices ?? EMPTY_DEVICES;
+  const activeAlerts = alertsData?.alerts ?? EMPTY_ALERTS;
+  const notehubFleets = notehubFleetsData ?? EMPTY_NOTEHUB_FLEETS;
 
   // Build fleet list from Notehub API and device data
   const fleets = useMemo(() => {

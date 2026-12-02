@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { DeviceCard } from './DeviceCard';
 import type { Device } from '@/types';
 
-vi.mock('@/contexts/PreferencesContext', () => ({
+vi.mock('@/contexts/usePreferences', () => ({
   usePreferences: vi.fn(() => ({
     preferences: { temp_unit: 'celsius' },
     isLoading: false,

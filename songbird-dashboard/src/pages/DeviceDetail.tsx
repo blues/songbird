@@ -33,7 +33,7 @@ import { useCommands } from '@/hooks/useCommands';
 import { useDeviceAlerts, useAcknowledgeAlert, useBulkAcknowledgeAlerts } from '@/hooks/useAlerts';
 import { useIsAdmin, useCanSendCommands } from '@/hooks/useAuth';
 import { fetchAuthSession } from 'aws-amplify/auth';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import {
   formatBattery,
   formatMode,
@@ -43,7 +43,7 @@ import {
   getTemperatureUnit,
 } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
-import type { Alert, HealthPoint } from '@/types';
+import type { Alert, HealthPoint, Journey } from '@/types';
 
 const alertTypeLabels: Record<string, string> = {
   temp_high: 'High Temperature',
@@ -73,6 +73,9 @@ const healthMethodLabels: Record<string, string> = {
 interface DeviceDetailProps {
   mapboxToken: string;
 }
+
+// Stable while journeys are still loading so the clear-invalid-id effect does not re-run every render.
+const EMPTY_JOURNEYS: Journey[] = [];
 
 export function DeviceDetail({ mapboxToken }: DeviceDetailProps) {
   const { serialNumber } = useParams<{ serialNumber: string }>();
@@ -119,7 +122,7 @@ export function DeviceDetail({ mapboxToken }: DeviceDetailProps) {
 
   // Get journeys data first to calculate time range for journey viewing
   const { data: journeysData, isLoading: journeysLoading } = useJourneys(serialNumber!);
-  const journeys = journeysData?.journeys || [];
+  const journeys = journeysData?.journeys ?? EMPTY_JOURNEYS;
 
   // Find selected journey to calculate needed time range
   const selectedJourney = selectedJourneyId
