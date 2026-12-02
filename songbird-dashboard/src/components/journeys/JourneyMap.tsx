@@ -5,7 +5,7 @@ import { MapPin, Play, Pause, RotateCcw, FastForward, Navigation, Gauge, Target,
 import { Button } from '@/components/ui/button';
 import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import type { JourneyPoint, GeoJSONLineString, JourneyPower } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 

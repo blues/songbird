@@ -3,7 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { JourneySelector } from './JourneySelector';
 import type { Journey } from '@/types';
 
-vi.mock('@/contexts/PreferencesContext', () => ({
+vi.mock('@/contexts/usePreferences', () => ({
   usePreferences: vi.fn(() => ({
     preferences: { distance_unit: 'km' },
     isLoading: false,
