@@ -21,6 +21,7 @@ import { PreferencesProvider } from '@/contexts/PreferencesContext';
 import { initializeApi } from '@/api/client';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { usePostHogIdentify } from '@/hooks/useAuth';
+import { resolveNotehubProjectUID } from '@/lib/notehubProject';
 
 // Create a client
 const queryClient = new QueryClient({
@@ -204,10 +205,7 @@ function App() {
   }
 
   const mapboxToken = config.mapboxToken || import.meta.env.VITE_MAPBOX_TOKEN || '';
-  const notehubProjectUID =
-    config.notehubProjectUID ||
-    import.meta.env.VITE_NOTEHUB_PROJECT_UID ||
-    'app:b5b8fc4a-d8ca-4bd8-84ad-39563006635d';
+  const notehubProjectUID = resolveNotehubProjectUID(config, import.meta.env);
 
   return (
     <QueryClientProvider client={queryClient}>
