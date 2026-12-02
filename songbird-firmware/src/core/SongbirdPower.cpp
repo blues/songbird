@@ -8,6 +8,7 @@
 
 #include "SongbirdPower.h"
 #include "SongbirdState.h"
+#include "SongbirdWatchdogBudget.h"
 
 #include <Arduino.h>   // pulls in the HAL for the selected MCU family (L4 or U5)
 
@@ -208,16 +209,11 @@ bool powerCheckAndHandleBootLoop(void) {
 #if defined(SONGBIRD_IWDG)
 
 void powerWatchdogInit(void) {
-    // IWDG clock = LSI (~32 kHz). With prescaler /256 the counter ticks at
-    // ~125 Hz (8ms/tick). Reload = WATCHDOG_TIMEOUT_MS / 8ms, clamped to the
-    // 12-bit reload register max (0xFFF = 4095 → ~32.7s at this prescaler).
-    const uint32_t lsiHz          = 32000UL;
-    const uint32_t prescalerDiv   = 256UL;
-    const uint32_t ticksPerSecond = lsiHz / prescalerDiv;           // ~125 Hz
-    uint32_t reload = (WATCHDOG_TIMEOUT_MS * ticksPerSecond) / 1000UL;
-    if (reload > 0xFFF) {
-        reload = 0xFFF;
-    }
+    // Nominal programming assumes a 32 kHz LSI. The STM32L433 datasheet
+    // rates that oscillator at ±5%, so the fast end expires sooner. The
+    // reload itself is unchanged: one Notecard segment still fits under
+    // that shorter window (see SongbirdWatchdogBudget.h).
+    uint32_t reload = iwdgReloadForTimeoutMs(WATCHDOG_TIMEOUT_MS);
 
     s_iwdg.Instance       = IWDG;
     s_iwdg.Init.Prescaler = IWDG_PRESCALER_256;

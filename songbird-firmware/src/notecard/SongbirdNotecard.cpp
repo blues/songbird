@@ -8,6 +8,10 @@
 
 #include "SongbirdNotecard.h"
 #include "SongbirdState.h"
+#include "SongbirdPower.h"
+#include "SongbirdTasks.h"
+#include "SongbirdLiveness.h"
+#include "SongbirdSync.h"
 #include <Wire.h>
 #include <STM32FreeRTOS.h>
 
@@ -19,6 +23,39 @@ static Notecard s_notecard;
 static bool s_initialized = false;
 static uint32_t s_errorCount = 0;
 static uint32_t s_lastEnvModCount = 0;
+static delayMsFn s_noteDelayMs = NULL;
+
+// Beat the caller, then kick only when every task is inside its period.
+// Before the scheduler marks the system ready there is nothing to aggregate
+// and the watchdog is not armed yet.
+static void watchdogKickIfAlive(void) {
+    tasksHeartbeatCurrent();
+    if (!g_systemReady || taskLivenessAllFresh(millis(), WATCHDOG_LIVENESS_PERIOD_MS)) {
+        powerWatchdogRefresh();
+    }
+}
+
+// note-c polls the I2C bus through this delay (50 ms) for the whole
+// request, including retries and {heartbeat} waits. Kicking here keeps a
+// legitimate card.dfu / hub.sync / note.add from stacking up to a reset,
+// and stops if some other task has gone stale. Chaining to the original
+// delay preserves the library's timing.
+static void notecardDelayMs(uint32_t ms) {
+    watchdogKickIfAlive();
+    if (s_noteDelayMs != NULL) {
+        s_noteDelayMs(ms);
+    }
+}
+
+// Kick on both sides of every host request so notecardConfigure()'s eight
+// transactions, and queueImmediateTrackNote()'s card.voltage / card.motion,
+// cannot run as one un-kicked block after the watchdog is armed.
+static J* notecardRequest(J* req) {
+    watchdogKickIfAlive();
+    J* rsp = s_notecard.requestAndResponse(req);
+    watchdogKickIfAlive();
+    return rsp;
+}
 
 // =============================================================================
 // Helper Macros
@@ -33,9 +70,25 @@ static uint32_t s_lastEnvModCount = 0;
 bool notecardInit(void) {
     s_notecard.begin();
 
+    // note-c's default host wait is 30 s per segment, and a dead card is
+    // retried five more times. NOTECARD_RESPONSE_TIMEOUT_MS was never
+    // applied. 10 s makes one segment shorter than the fast-LSI watchdog
+    // window; the delay hook above covers the retry sum.
+    NoteSetRequestTimeout(NOTECARD_RESPONSE_TIMEOUT_MS / 1000);
+
+    mallocFn mallocHook = NULL;
+    freeFn freeHook = NULL;
+    delayMsFn delayHook = NULL;
+    getMsFn msHook = NULL;
+    NoteGetFn(&mallocHook, &freeHook, &delayHook, &msHook);
+    s_noteDelayMs = delayHook;
+    if (mallocHook != NULL && freeHook != NULL && msHook != NULL) {
+        NoteSetFn(mallocHook, freeHook, notecardDelayMs, msHook);
+    }
+
     // Verify Notecard is responding
     J* req = s_notecard.newRequest("card.version");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL) {
         #ifdef DEBUG_MODE
@@ -112,7 +165,7 @@ bool notecardConfigure(OperatingMode mode) {
             break;
     }
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] hub.set failed");
@@ -211,7 +264,7 @@ bool notecardSetupTemplates(void) {
         JAddBoolToObject(body, "demo_locked", TBOOL);
         JAddItemToObject(req, "body", body);
 
-        J* rsp = s_notecard.requestAndResponse(req);
+        J* rsp = notecardRequest(req);
         if (rsp == NULL || s_notecard.responseError(rsp)) {
             #ifdef DEBUG_MODE
             DEBUG_SERIAL.print("[Notecard] track.qo template failed: ");
@@ -244,7 +297,7 @@ bool notecardSetupTemplates(void) {
         JAddStringToObject(body, "message", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
         JAddItemToObject(req, "body", body);
 
-        J* rsp = s_notecard.requestAndResponse(req);
+        J* rsp = notecardRequest(req);
         if (rsp == NULL || s_notecard.responseError(rsp)) {
             #ifdef DEBUG_MODE
             DEBUG_SERIAL.print("[Notecard] alert.qo template failed: ");
@@ -278,7 +331,7 @@ bool notecardSetupTemplates(void) {
         JAddNumberToObject(body, "_time", TINT32);
         JAddItemToObject(req, "body", body);
 
-        J* rsp = s_notecard.requestAndResponse(req);
+        J* rsp = notecardRequest(req);
         if (rsp == NULL || s_notecard.responseError(rsp)) {
             #ifdef DEBUG_MODE
             DEBUG_SERIAL.print("[Notecard] command_ack.qo template failed: ");
@@ -312,7 +365,7 @@ bool notecardIsConnected(void) {
     }
 
     J* req = s_notecard.newRequest("hub.status");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL) {
         NC_ERROR();
@@ -344,7 +397,7 @@ bool notecardSync(void) {
     }
 
     J* req = s_notecard.newRequest("hub.sync");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
@@ -362,7 +415,7 @@ bool notecardIsSyncing(void) {
     }
 
     J* req = s_notecard.newRequest("hub.sync.status");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL) {
         return false;
@@ -415,7 +468,7 @@ bool notecardSendTrackNote(const SensorData* data, OperatingMode mode, bool forc
     }
     JAddItemToObject(req, "body", body);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -447,7 +500,7 @@ bool notecardSendAlertNote(const Alert* alert) {
     JAddStringToObject(body, "message", alert->message);
     JAddItemToObject(req, "body", body);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -499,7 +552,7 @@ bool notecardSendCommandAck(const CommandAck* ack) {
     JAddNumberToObject(body, "executed_at", ack->executedAt);
     JAddItemToObject(req, "body", body);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -527,7 +580,7 @@ bool notecardSendHealthNote(const HealthData* health) {
     JAddNumberToObject(body, "notecard_errors", health->notecardErrors);
     JAddItemToObject(req, "body", body);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -555,7 +608,7 @@ bool notecardSendShutdownNote(float voltage, const char* reason) {
     JAddNumberToObject(body, "uptime_sec", (uint32_t)(millis() / 1000));
     JAddItemToObject(req, "body", body);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -586,7 +639,7 @@ bool notecardGetCommand(Command* cmd) {
     JAddStringToObject(req, "file", NOTEFILE_COMMAND);
     JAddBoolToObject(req, "delete", true);  // Delete after reading
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL) {
         return false;
     }
@@ -702,7 +755,7 @@ bool notecardReadInstantVoltage(float* volts, bool* usbPowered) {
     J* req = s_notecard.newRequest("card.voltage");
     JAddBoolToObject(req, "now", true);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         if (usbPowered) *usbPowered = false;
@@ -747,7 +800,7 @@ float notecardGetPowerLogVoltage(void) {
     // Bare card.power returns the current Mojo reading (the _log.qo voltage),
     // not the card.voltage average. A missing Mojo is normal.
     J* req = s_notecard.newRequest("card.power");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         return 0.0f;
@@ -785,7 +838,7 @@ static void notecardClearVoltageCalibration(void) {
     JAddNumberToObject(req, "calibration", BOARD_VOLTAGE_CALIBRATION_V);
     JAddBoolToObject(req, "set", true);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.voltage calibration set failed");
@@ -836,7 +889,7 @@ bool notecardConfigureVoltage(void) {
     // This ensures low battery warnings reach the cloud right away
     JAddBoolToObject(req, "sync", true);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.voltage config failed");
@@ -894,7 +947,7 @@ bool notecardConfigureMojo(bool enabled, OperatingMode mode) {
         JAddNumberToObject(req, "minutes", 720);  // 12 hours for max reading time
     }
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.power config failed");
@@ -919,7 +972,7 @@ bool notecardGetMotion(void) {
     }
 
     J* req = s_notecard.newRequest("card.motion");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
@@ -954,7 +1007,7 @@ bool notecardSetMotionSensitivity(MotionSensitivity sensitivity) {
     }
     JAddNumberToObject(req, "sensitivity", threshold);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -971,7 +1024,7 @@ bool notecardGetSerial(char* buffer, size_t bufferSize) {
     }
 
     J* req = s_notecard.newRequest("card.version");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
@@ -1021,7 +1074,7 @@ bool notecardConfigureGPS(OperatingMode mode) {
             break;
     }
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -1058,7 +1111,7 @@ bool notecardConfigureTracking(OperatingMode mode) {
         JAddBoolToObject(req, "stop", true);
     }
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.location.track failed");
@@ -1095,7 +1148,7 @@ bool notecardConfigureTriangulation(void) {
     JAddBoolToObject(req, "set", true);
     JAddBoolToObject(req, "on", true);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.triangulate failed");
@@ -1120,7 +1173,7 @@ bool notecardGetGPSStatus(bool* hasLock, double* lat, double* lon, uint32_t* tim
     }
 
     J* req = s_notecard.newRequest("card.location");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
@@ -1167,7 +1220,7 @@ bool notecardDisableGPS(void) {
     J* req = s_notecard.newRequest("card.location.mode");
     JAddStringToObject(req, "mode", "off");
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] Failed to disable GPS");
@@ -1195,7 +1248,7 @@ bool notecardEnableTransitGPS(void) {
     JAddStringToObject(req, "mode", "periodic");
     JAddNumberToObject(req, "seconds", 60);  // 60-second interval for transit
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] Failed to enable transit GPS");
@@ -1226,7 +1279,7 @@ bool notecardEnvGet(const char* name, char* buffer, size_t bufferSize) {
     J* req = s_notecard.newRequest("env.get");
     JAddStringToObject(req, "name", name);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         return false;
@@ -1276,7 +1329,7 @@ bool notecardEnvModified(void) {
     }
 
     J* req = s_notecard.newRequest("env.modified");
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
 
     if (rsp == NULL) {
         return false;
@@ -1338,7 +1391,7 @@ bool notecardConfigureSleep(uint32_t sleepSeconds,
         JAddStringToObject(req, "payload", (const char*)payload);
     }
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         NC_ERROR();
@@ -1457,7 +1510,7 @@ bool notecardReportFirmwareVersion(void) {
     JAddBoolToObject(req, "on", true);
     JAddStringToObject(req, "version", versionJson);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] dfu.status failed");
@@ -1489,7 +1542,7 @@ bool notecardEnableODFU(void) {
     JAddStringToObject(req, "mode", DFU_MODE);
     JAddBoolToObject(req, "on", true);
 
-    J* rsp = s_notecard.requestAndResponse(req);
+    J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] card.dfu failed");

@@ -17,6 +17,7 @@
 #include "SongbirdState.h"
 #include "SongbirdPower.h"
 #include "SongbirdVoltage.h"
+#include "SongbirdLiveness.h"
 #ifdef SONGBIRD_REVA
 #include "SongbirdCharger.h"
 #endif
@@ -32,6 +33,50 @@ TaskHandle_t g_audioTaskHandle = NULL;
 TaskHandle_t g_commandTaskHandle = NULL;
 TaskHandle_t g_notecardTaskHandle = NULL;
 TaskHandle_t g_envTaskHandle = NULL;
+
+// =============================================================================
+// Watchdog liveness
+// =============================================================================
+
+void tasksHeartbeatCurrent(void) {
+    if (!g_systemReady) {
+        return;
+    }
+    if (xTaskGetSchedulerState() != taskSCHEDULER_RUNNING) {
+        return;
+    }
+    taskLivenessBeatHandle(xTaskGetCurrentTaskHandle(), millis());
+}
+
+// Heartbeat, then delay. Slices longer waits so a healthy task checks in
+// inside WATCHDOG_LIVENESS_PERIOD_MS without changing the total wait.
+static void beatDelay(uint32_t ms) {
+    const uint32_t slice = WATCHDOG_LIVENESS_SLICE_MS;
+    while (ms > 0) {
+        tasksHeartbeatCurrent();
+        uint32_t step = (ms > slice) ? slice : ms;
+        vTaskDelay(pdMS_TO_TICKS(step));
+        ms -= step;
+    }
+}
+
+// Same total wait as vTaskDelayUntil(lastWake, interval), with a heartbeat
+// on each slice. lastWake advances by one interval, including when the
+// work already ran long and there is nothing left to wait.
+static void beatDelayUntil(TickType_t* lastWake, uint32_t intervalMs) {
+    TickType_t interval = pdMS_TO_TICKS(intervalMs);
+    TickType_t slice = pdMS_TO_TICKS(WATCHDOG_LIVENESS_SLICE_MS);
+    if (slice == 0) {
+        slice = 1;
+    }
+    while ((TickType_t)(xTaskGetTickCount() - *lastWake) < interval) {
+        tasksHeartbeatCurrent();
+        TickType_t elapsed = xTaskGetTickCount() - *lastWake;
+        TickType_t remain = interval - elapsed;
+        vTaskDelay(remain > slice ? slice : remain);
+    }
+    *lastWake += interval;
+}
 
 // =============================================================================
 // Shared Configuration (protected by g_configMutex)
@@ -399,14 +444,34 @@ static void pvdSafeShutdown(void) {
         syncReleaseI2C();
     }
 
-    // If Notecard sleep didn't cut power (e.g. no ATTN/EN wired), spin and
-    // wait for BOR to reset the MCU. Kick the IWDG so this intentional wait
-    // is not cut short at WATCHDOG_TIMEOUT_MS; the host is still powered and
-    // is not in Stop or Standby.
+    // If Notecard sleep didn't cut power (e.g. no ATTN/EN wired), wait for
+    // BOR only while the supply is still in the shutdown band. A recovered
+    // rail, or a pack voltagePvdAction treats as a false trip, leaves the
+    // spin so a missing ATTN wire does not kick the watchdog forever.
     DEBUG_SERIAL.println("[Power] Waiting for power loss...");
+    uint32_t lastVoltageCheck = 0;
     while (1) {
         powerWatchdogRefresh();
+        tasksHeartbeatCurrent();
         vTaskDelay(pdMS_TO_TICKS(100));
+
+        uint32_t now = millis();
+        if ((uint32_t)(now - lastVoltageCheck) < 1000) {
+            continue;
+        }
+        lastVoltageCheck = now;
+
+        bool vddLow = powerIsVddBelowPvd();
+        float sampled = 0.0f;
+        if (syncAcquireI2C(400)) {
+            sampled = sampleHostVoltage(NULL, NULL);
+            syncReleaseI2C();
+        }
+        if (voltagePvdAction(sampled, vddLow, NULL) == PVD_ACTION_SUPPRESS) {
+            g_pvdShutdownRequested = false;
+            DEBUG_SERIAL.println("[Power] Supply recovered; leaving PVD wait");
+            return;
+        }
     }
 }
 
@@ -482,6 +547,14 @@ bool tasksCreate(void) {
         &g_envTaskHandle
     );
     if (result != pdPASS) return false;
+
+    taskLivenessReset();
+    taskLivenessBind(LIVENESS_MAIN, g_mainTaskHandle);
+    taskLivenessBind(LIVENESS_SENSOR, g_sensorTaskHandle);
+    taskLivenessBind(LIVENESS_AUDIO, g_audioTaskHandle);
+    taskLivenessBind(LIVENESS_COMMAND, g_commandTaskHandle);
+    taskLivenessBind(LIVENESS_NOTECARD, g_notecardTaskHandle);
+    taskLivenessBind(LIVENESS_ENV, g_envTaskHandle);
 
     #ifdef DEBUG_MODE
     DEBUG_SERIAL.println("[Tasks] All tasks created");
@@ -613,15 +686,17 @@ void MainTask(void* pvParameters) {
         // Play connected melody directly (not queued) to avoid mutex contention
         audioPlayEvent(AUDIO_EVENT_CONNECTED, s_currentConfig.audioVolume);
 
-        // If this was a brownout reset, log it to Notehub now that we're connected
-        if (powerWasBrownoutReset()) {
+        // Log brownout and watchdog resets the same way, once Notehub is up.
+        const char* resetReason = powerResetNoteReason(powerGetBootCause());
+        if (resetReason != NULL) {
             if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                 float voltage = sampleHostVoltage(NULL, NULL);
-                notecardSendShutdownNote(voltage, "brownout_reset");
+                notecardSendShutdownNote(voltage, resetReason);
                 syncReleaseI2C();
             }
             #ifdef DEBUG_MODE
-            DEBUG_SERIAL.println("[MainTask] Brownout reset logged to Notehub");
+            DEBUG_SERIAL.print("[MainTask] Reset logged to Notehub: ");
+            DEBUG_SERIAL.println(resetReason);
             #endif
         }
     }
@@ -670,10 +745,13 @@ void MainTask(void* pvParameters) {
 
     // Main loop
     for (;;) {
-        // Refresh the watchdog every loop iteration (~100ms). If MainTask ever
-        // stops looping — or blocks longer than WATCHDOG_TIMEOUT_MS on a hung
-        // Notecard/I2C operation — the IWDG resets the MCU.
-        powerWatchdogRefresh();
+        // Kick only when every task has checked in. A stuck NotecardTask or
+        // SensorTask stops the kick even though this loop is still running.
+        // A task inside a Notecard transaction is refreshed by the delay hook.
+        tasksHeartbeatCurrent();
+        if (taskLivenessAllFresh(millis(), WATCHDOG_LIVENESS_PERIOD_MS)) {
+            powerWatchdogRefresh();
+        }
 
         // Check for PVD low-voltage shutdown request (highest priority)
         // Flag is set by PVD ISR in SongbirdPower.cpp — handle before anything else
@@ -987,7 +1065,7 @@ void SensorTask(void* pvParameters) {
 
     // Wait for system ready
     while (!g_systemReady) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        beatDelay(100);
     }
 
     #ifdef DEBUG_MODE
@@ -1039,6 +1117,8 @@ void SensorTask(void* pvParameters) {
     static int8_t s_lastUsbPowered = -1;
 
     for (;;) {
+        tasksHeartbeatCurrent();
+
         // Check for sleep request
         if (g_sleepRequested) {
             syncSetSleepReady(SLEEP_BIT_SENSOR);
@@ -1054,7 +1134,7 @@ void SensorTask(void* pvParameters) {
         uint32_t interval = envGetSensorIntervalMs(&config);
         if (interval == 0) {
             // Sleep mode - sensors disabled, just wait
-            vTaskDelay(pdMS_TO_TICKS(SLEEP_MODE_SENSOR_WAIT_MS));
+            beatDelay(SLEEP_MODE_SENSOR_WAIT_MS);
             continue;
         }
 
@@ -1252,7 +1332,7 @@ void SensorTask(void* pvParameters) {
         }
 
         // Wait for next interval (interval guaranteed > 0 here due to check above)
-        vTaskDelayUntil(&lastWakeTime, pdMS_TO_TICKS(interval));
+        beatDelayUntil(&lastWakeTime, interval);
     }
 }
 
@@ -1279,8 +1359,12 @@ void AudioTask(void* pvParameters) {
             continue;
         }
 
-        // Determine wait time
-        TickType_t waitTime = locateActive ? pdMS_TO_TICKS(50) : portMAX_DELAY;
+        // Idle used to block forever on the queue, so this task never looked
+        // alive to the watchdog. A 1 s timeout still returns as soon as an
+        // event is queued.
+        tasksHeartbeatCurrent();
+        TickType_t waitTime = locateActive ? pdMS_TO_TICKS(50)
+                                           : pdMS_TO_TICKS(WATCHDOG_LIVENESS_SLICE_MS);
 
         // Check for audio events
         if (syncReceiveAudio(&item, waitTime)) {
@@ -1327,7 +1411,7 @@ void CommandTask(void* pvParameters) {
 
     // Wait for system ready
     while (!g_systemReady) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        beatDelay(100);
     }
 
     #ifdef DEBUG_MODE
@@ -1335,6 +1419,8 @@ void CommandTask(void* pvParameters) {
     #endif
 
     for (;;) {
+        tasksHeartbeatCurrent();
+
         // Check for sleep request
         if (g_sleepRequested) {
             syncSetSleepReady(SLEEP_BIT_COMMAND);
@@ -1371,11 +1457,7 @@ void CommandTask(void* pvParameters) {
 
         // Wait for next poll
         uint32_t interval = envGetCommandPollIntervalMs(&config);
-        if (interval > 0) {
-            vTaskDelay(pdMS_TO_TICKS(interval));
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(1000));
-        }
+        beatDelay(interval > 0 ? interval : 1000);
     }
 }
 
@@ -1388,7 +1470,7 @@ void NotecardTask(void* pvParameters) {
 
     // Wait for system ready
     while (!g_systemReady) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        beatDelay(100);
     }
 
     #ifdef DEBUG_MODE
@@ -1399,6 +1481,8 @@ void NotecardTask(void* pvParameters) {
     NoteQueueItem item;
 
     for (;;) {
+        tasksHeartbeatCurrent();
+
         // Check for sleep request
         if (g_sleepRequested) {
             syncSetSleepReady(SLEEP_BIT_NOTECARD);
@@ -1560,7 +1644,7 @@ void EnvTask(void* pvParameters) {
 
     // Wait for system ready
     while (!g_systemReady) {
-        vTaskDelay(pdMS_TO_TICKS(100));
+        beatDelay(100);
     }
 
     #ifdef DEBUG_MODE
@@ -1571,6 +1655,8 @@ void EnvTask(void* pvParameters) {
     tasksGetConfig(&lastConfig);
 
     for (;;) {
+        tasksHeartbeatCurrent();
+
         // Check for sleep request
         if (g_sleepRequested) {
             syncSetSleepReady(SLEEP_BIT_ENV);
@@ -1608,6 +1694,6 @@ void EnvTask(void* pvParameters) {
             }
         }
 
-        vTaskDelay(pdMS_TO_TICKS(ENV_POLL_INTERVAL_MS));
+        beatDelay(ENV_POLL_INTERVAL_MS);
     }
 }

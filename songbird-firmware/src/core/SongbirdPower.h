@@ -24,17 +24,7 @@
 
 #include <Arduino.h>
 #include "SongbirdConfig.h"
-
-// =============================================================================
-// Boot Cause
-// =============================================================================
-
-typedef enum {
-    BOOT_CAUSE_NORMAL = 0,  // Pin reset, power-on, or software reset
-    BOOT_CAUSE_BROWNOUT,    // BOR (Brown-Out Reset) detected
-    BOOT_CAUSE_WATCHDOG,    // Independent watchdog reset
-    BOOT_CAUSE_UNKNOWN      // Could not determine
-} BootCause;
+#include "SongbirdBootReason.h"
 
 // =============================================================================
 // Power Module Interface
