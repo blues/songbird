@@ -48,6 +48,11 @@ export default defineConfig({
     env: {
       ...process.env,
       VITE_E2E_AUTH: '1',
+      // Vite will not let .env files replace variables that are already set.
+      // A developer PostHog or Mapbox key would otherwise call out of the sandbox.
+      VITE_POSTHOG_KEY: '',
+      VITE_POSTHOG_HOST: '',
+      VITE_MAPBOX_TOKEN: '',
     },
   },
 });

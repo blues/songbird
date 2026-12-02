@@ -5,7 +5,7 @@
 import { apiGet, apiPost } from './client';
 import type { Alert } from '@/types';
 
-interface AlertsResponse {
+export interface AlertsResponse {
   alerts: Alert[];
   count: number;
   active_count: number;
