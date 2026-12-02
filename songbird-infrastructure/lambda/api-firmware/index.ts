@@ -7,6 +7,7 @@
 
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 
 const secretsClient = new SecretsManagerClient({});
 
@@ -148,8 +149,10 @@ async function fetchNotehubApi<T>(
   const response = await fetch(`https://api.notefile.net${path}`, options);
 
   if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Notehub API error: ${response.status} ${response.statusText} - ${errorText}`);
+    // Drain the body. Do not include it in the Error: the handler logs that
+    // Error, and Notehub error text can echo the request body.
+    await response.text();
+    throw new Error(`Notehub API error: ${response.status} ${response.statusText}`);
   }
 
   // Handle empty responses (some POST endpoints return empty body)
@@ -223,7 +226,7 @@ async function getDfuStatus(): Promise<DfuStatusResponse> {
 }
 
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
-  console.log('Event:', JSON.stringify(event, null, 2));
+  console.log('Event:', safeStringify(event, 2));
 
   const method = event.requestContext.http.method;
   const path = event.rawPath;

@@ -320,6 +320,45 @@ describe('Config API Lambda', () => {
         })
       );
     });
+
+    it('does not log Wi-Fi credentials when Notehub returns an error', async () => {
+      mockDeviceAlias('songbird01-bds', 'dev:1234');
+      const password = 'w1f1-password';
+      const ssid = 'HomeSSID';
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        json: async () => ({}),
+        text: async () => `invalid _wifi value ["${ssid}","${password}"]`,
+      });
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const event = makeEvent({
+          httpMethod: 'PUT',
+          path: '/devices/songbird01-bds/wifi',
+          headers: { Authorization: 'Bearer eyJwifi-handler.super-secret-jwt.sig' },
+          requestContext: { http: { method: 'PUT', path: '/devices/songbird01-bds/wifi' } } as any,
+          body: JSON.stringify({ ssid, password }),
+        });
+
+        const result = await handler(event);
+
+        expect(result.statusCode).toBe(502);
+        const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+          .map((args) => args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '))
+          .join('\n');
+        expect(logged).not.toContain(password);
+        expect(logged).not.toContain(ssid);
+        expect(logged).not.toContain('super-secret-jwt');
+        expect(logged).toContain('502');
+        expect(logged).toContain('/devices/songbird01-bds/wifi');
+        expect(logged).toContain('PUT');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
   });
 
   describe('PUT /fleets/{fleet_uid}/config', () => {

@@ -255,7 +255,7 @@ async function getDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: response.status === 404 ? 404 : 502,
@@ -331,7 +331,7 @@ async function updateDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -417,7 +417,7 @@ async function updateFleetConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -500,8 +500,12 @@ async function setDeviceWifi(
     );
 
     if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      // Drain the body so the connection can close, but do not log it.
+      // Notehub echoes the request, and `_wifi` is a positional
+      // ["SSID","PASSWORD"] string with no field name to redact inside the
+      // error text.
+      await response.text();
+      console.error('Notehub API error setting Wi-Fi credentials:', response.status);
 
       return {
         statusCode: 502,

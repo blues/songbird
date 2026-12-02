@@ -23,6 +23,7 @@ import {
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, UpdateCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 const dynamoClient = new DynamoDBClient({});
@@ -177,7 +178,7 @@ async function unassignDevicesFromUser(deviceUids: string[]): Promise<void> {
 }
 
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
-  console.log('Event:', JSON.stringify(event, null, 2));
+  console.log('Event:', safeStringify(event, 2));
 
   const method = event.requestContext.http.method;
   const path = event.rawPath;

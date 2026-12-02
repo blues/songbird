@@ -9,6 +9,7 @@
  */
 
 import { SNSEvent, SNSEventRecord } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, QueryCommand, PutCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
@@ -63,7 +64,7 @@ interface Device {
  * Main Lambda handler
  */
 export const handler = async (event: SNSEvent): Promise<void> => {
-  console.log('Received SNS event:', JSON.stringify(event, null, 2));
+  console.log('Received SNS event:', safeStringify(event, 2));
 
   for (const record of event.Records) {
     try {

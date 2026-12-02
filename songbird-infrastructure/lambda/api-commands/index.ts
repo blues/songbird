@@ -277,7 +277,7 @@ async function sendCommand(
 
     if (!notehubResponse.ok) {
       const errorText = await notehubResponse.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', notehubResponse.status, safeStringify(errorText));
 
       return {
         statusCode: 502,

@@ -16,7 +16,7 @@ import { DynamoDBDocumentClient, QueryCommand, UpdateCommand, DeleteCommand, Get
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { APIGatewayProxyEvent, APIGatewayProxyEventV2, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice } from '../shared/device-lookup';
-import { parseIntParam } from '../shared/utils';
+import { parseIntParam, safeStringify } from '../shared/utils';
 
 // Type for location point items from DynamoDB
 interface LocationPoint {
@@ -116,7 +116,7 @@ async function getMapboxToken(): Promise<string | null> {
 }
 
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-  console.log('Request:', JSON.stringify(event));
+  console.log('Request:', safeStringify(event));
 
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',

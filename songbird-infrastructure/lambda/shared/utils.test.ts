@@ -123,6 +123,145 @@ describe('redact', () => {
     redact(event);
     expect(event.headers.Authorization).toBe('Bearer secret.jwt.token');
   });
+
+  it('fails closed when a JSON body cannot be parsed', () => {
+    const body = '{"password":"hunter2-unparseable",}';
+    const out = redact(body) as string;
+    expect(out).toBe('[REDACTED: unparseable]');
+    expect(out).not.toContain('hunter2-unparseable');
+  });
+
+  it('fails closed on deeply nested JSON instead of returning the raw body', () => {
+    let node: unknown = { password: 'deep-secret-value', mode: 'buried' };
+    for (let i = 0; i < 24; i++) node = { child: node };
+    const event = {
+      sn: 'songbird01',
+      device: 'dev:abc',
+      file: 'track.qo',
+      mode: 'demo',
+      path: '/ingest',
+      method: 'POST',
+      body: JSON.stringify(node),
+    };
+    const s = safeStringify(event);
+    expect(s).not.toContain('deep-secret-value');
+    expect(s).not.toContain('buried');
+    expect(s).toContain('[REDACTED: too deep]');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('dev:abc');
+    expect(s).toContain('track.qo');
+    expect(s).toContain('demo');
+    expect(s).toContain('/ingest');
+    expect(s).toContain('POST');
+  });
+
+  it('handles circular references without throwing', () => {
+    const event: Record<string, unknown> = {
+      sn: 'songbird01',
+      device: 'dev:abc',
+      file: 'track.qo',
+      mode: 'transit',
+      password: 'hunter2-circular',
+    };
+    event.self = event;
+    expect(() => redact(event)).not.toThrow();
+    const s = safeStringify(event);
+    expect(() => JSON.parse(s)).not.toThrow();
+    expect(s).not.toContain('hunter2-circular');
+    expect(s).toContain('[Circular]');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('dev:abc');
+    expect(s).toContain('track.qo');
+    expect(s).toContain('transit');
+    expect(event.password).toBe('hunter2-circular');
+  });
+
+  it('redacts HTTP API cookies, rawQueryString secrets, and access_token URL params', () => {
+    const event = {
+      rawPath: '/devices/songbird01-bds',
+      rawQueryString: 'mode=demo&access_token=super-token-value&sn=songbird01&file=track.qo',
+      cookies: ['session=abc123secret', 'theme=dark'],
+      path: '/devices/songbird01-bds',
+      method: 'GET',
+      device: 'dev:abc',
+      note: 'see https://example.com/cb?access_token=url-token-value&file=track.qo&mode=storage',
+    };
+    const s = safeStringify(event);
+    expect(s).not.toContain('super-token-value');
+    expect(s).not.toContain('abc123secret');
+    expect(s).not.toContain('theme=dark');
+    expect(s).not.toContain('url-token-value');
+    expect(s).toContain('access_token=[REDACTED]');
+    expect(s).toContain('mode=demo');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('track.qo');
+    expect(s).toContain('storage');
+    expect(s).toContain('/devices/songbird01-bds');
+    expect(s).toContain('GET');
+    expect(s).toContain('dev:abc');
+  });
+
+  it('redacts the _wifi positional credential array', () => {
+    const positional = '["HomeSSID","p@ssw0rd"]';
+    const body = JSON.stringify({
+      environment_variables: { _wifi: positional, mode: 'demo' },
+      sn: 'songbird01',
+      device: 'dev:abc',
+      file: 'env.dbs',
+    });
+    const s = safeStringify({ body, path: '/devices/songbird01-bds/wifi', method: 'PUT' });
+    expect(s).not.toContain('HomeSSID');
+    expect(s).not.toContain('p@ssw0rd');
+    expect(s).toContain('demo');
+    expect(s).toContain('songbird01');
+    expect(s).toContain('dev:abc');
+    expect(s).toContain('env.dbs');
+    expect(s).toContain('PUT');
+
+    const asArray = redact({ _wifi: ['HomeSSID', 'p@ssw0rd'], mode: 'storage' }) as {
+      _wifi: string;
+      mode: string;
+    };
+    expect(asArray._wifi).toBe('[REDACTED]');
+    expect(asArray.mode).toBe('storage');
+  });
+
+  it('redacts whatever header name INGEST_SECRET_HEADER is set to', () => {
+    const prev = process.env.INGEST_SECRET_HEADER;
+    process.env.INGEST_SECRET_HEADER = 'x-notehub-route-key';
+    try {
+      const event = {
+        headers: {
+          'X-Notehub-Route-Key': 'route-key-value',
+          'content-type': 'application/json',
+        },
+        sn: 'songbird01',
+        device: 'dev:abc',
+        file: 'track.qo',
+        mode: 'demo',
+        path: '/ingest',
+        method: 'POST',
+      };
+      const out = redact(event) as {
+        headers: Record<string, string>;
+        sn: string;
+      };
+      expect(out.headers['X-Notehub-Route-Key']).toBe('[REDACTED]');
+      expect(out.headers['content-type']).toBe('application/json');
+      expect(out.sn).toBe('songbird01');
+      const s = safeStringify(event);
+      expect(s).not.toContain('route-key-value');
+      expect(s).toContain('songbird01');
+      expect(s).toContain('dev:abc');
+      expect(s).toContain('track.qo');
+      expect(s).toContain('demo');
+      expect(s).toContain('/ingest');
+      expect(s).toContain('POST');
+    } finally {
+      if (prev === undefined) delete process.env.INGEST_SECRET_HEADER;
+      else process.env.INGEST_SECRET_HEADER = prev;
+    }
+  });
 });
 
 describe('safeStringify', () => {
