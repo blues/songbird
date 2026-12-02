@@ -19,7 +19,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useNotehubFleets, useFleetDefaults, useUpdateFleetDefaults } from '@/hooks/useSettings';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import { celsiusToFahrenheit, fahrenheitToCelsius } from '@/utils/formatters';
 import type { FleetDefaults as FleetDefaultsType, OperatingMode, MotionSensitivity } from '@/types';
 
