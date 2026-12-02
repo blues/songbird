@@ -6,7 +6,7 @@ import { DeviceStatus } from '@/components/devices/DeviceStatus';
 import { formatRelativeTime } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import type { Device } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 
