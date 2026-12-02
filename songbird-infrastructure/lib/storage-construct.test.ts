@@ -100,6 +100,20 @@ describe('StorageConstruct', () => {
     });
   });
 
+  it('creates ingest idempotency table keyed by Notehub event id', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'songbird-ingest-idempotency',
+      KeySchema: [
+        { AttributeName: 'event_id', KeyType: 'HASH' },
+      ],
+      BillingMode: 'PAY_PER_REQUEST',
+      TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
+      PointInTimeRecoverySpecification: {
+        PointInTimeRecoveryEnabled: true,
+      },
+    });
+  });
+
   it('enables TTL on telemetry, alerts, journeys, locations, and audit tables', () => {
     const ttlSpec = { TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true } };
 
@@ -157,6 +171,43 @@ describe('StorageConstruct', () => {
         PointInTimeRecoveryEnabled: true,
       },
     });
+  });
+
+  it('enables PITR on all 9 stateful tables', () => {
+    template.resourcePropertiesCountIs(
+      'AWS::DynamoDB::Table',
+      {
+        PointInTimeRecoverySpecification: {
+          PointInTimeRecoveryEnabled: true,
+        },
+      },
+      9,
+    );
+  });
+
+  it('retains all tables by default (no demoMode) to survive stack deletion', () => {
+    const tables = template.findResources('AWS::DynamoDB::Table');
+    expect(Object.keys(tables)).toHaveLength(9);
+    for (const table of Object.values(tables)) {
+      expect(table.DeletionPolicy).toBe('Retain');
+      expect(table.UpdateReplacePolicy).toBe('Retain');
+    }
+  });
+
+  it('destroys tables when demoMode is enabled', () => {
+    const demoApp = new cdk.App();
+    const demoStack = new cdk.Stack(demoApp, 'DemoStack');
+    new StorageConstruct(demoStack, 'Storage', {
+      dynamoTableName: 'test-devices',
+      telemetryTableName: 'test-telemetry',
+      demoMode: true,
+    });
+    const demoTemplate = Template.fromStack(demoStack);
+    const tables = demoTemplate.findResources('AWS::DynamoDB::Table');
+    expect(Object.keys(tables)).toHaveLength(9);
+    for (const table of Object.values(tables)) {
+      expect(table.DeletionPolicy).toBe('Delete');
+    }
   });
 
   it('devices table has fleet-index and status-index GSIs', () => {
