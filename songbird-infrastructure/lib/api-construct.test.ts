@@ -1,26 +1,29 @@
+/**
+ * Tests for the ApiConstruct (CDK synth-snapshot assertions)
+ *
+ * These tests synthesize the construct and assert on the generated
+ * CloudFormation template for security posture regressions.
+ */
+
 import { describe, it, expect } from 'vitest';
 import * as cdk from 'aws-cdk-lib';
-import * as sns from 'aws-cdk-lib/aws-sns';
 import { Template, Match } from 'aws-cdk-lib/assertions';
-import { ApiConstruct } from './api-construct';
+import * as sns from 'aws-cdk-lib/aws-sns';
 import { StorageConstruct } from './storage-construct';
 import { AuthConstruct } from './auth-construct';
+import { ApiConstruct } from './api-construct';
 
-describe('ApiConstruct', () => {
+function synthApiTemplate(): Template {
   const app = new cdk.App();
-  const stack = new cdk.Stack(app, 'TestStack', {
+  const stack = new cdk.Stack(app, 'TestApiStack', {
     env: { account: '123456789012', region: 'us-east-1' },
   });
-
   const storage = new StorageConstruct(stack, 'Storage', {
     dynamoTableName: 'test-devices',
     telemetryTableName: 'test-telemetry',
   });
-  const auth = new AuthConstruct(stack, 'Auth', {
-    userPoolName: 'test-user-pool',
-  });
-  const alertTopic = new sns.Topic(stack, 'TestAlertTopic');
-
+  const auth = new AuthConstruct(stack, 'Auth', { userPoolName: 'test-users' });
+  const alertTopic = new sns.Topic(stack, 'AlertTopic');
   new ApiConstruct(stack, 'Api', {
     telemetryTable: storage.telemetryTable,
     devicesTable: storage.devicesTable,
@@ -35,9 +38,50 @@ describe('ApiConstruct', () => {
     notehubProjectUid: 'app:test-uid',
     alertTopic,
   });
+  return Template.fromStack(stack);
+}
 
-  const template = Template.fromStack(stack);
+// One synth shared by every assertion. ApiConstruct bundles a Lambda per route,
+// so synthesizing twice would dominate the infrastructure test run.
+const template = synthApiTemplate();
 
+describe('ApiConstruct - H8 Mapbox token handling', () => {
+  it('does not expose the Mapbox token as a plaintext Lambda environment variable', () => {
+    // The Journeys function must receive only the secret ARN, never a resolved
+    // token value. Assert no Lambda env var references a MAPBOX_TOKEN key.
+    const functions = template.findResources('AWS::Lambda::Function');
+    for (const [, resource] of Object.entries(functions)) {
+      const env = (resource as any).Properties?.Environment?.Variables ?? {};
+      expect(env).not.toHaveProperty('MAPBOX_TOKEN');
+    }
+  });
+
+  it('passes the Mapbox secret ARN to the Journeys function via MAPBOX_SECRET_ARN', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          MAPBOX_SECRET_ARN: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  it('grants the Journeys function read access to the Mapbox secret', () => {
+    // secretsmanager:GetSecretValue must appear in an IAM policy so the
+    // function can fetch the token at runtime (grantRead).
+    template.hasResourceProperties('AWS::IAM::Policy', {
+      PolicyDocument: {
+        Statement: Match.arrayWith([
+          Match.objectLike({
+            Action: Match.arrayWith(['secretsmanager:GetSecretValue']),
+          }),
+        ]),
+      },
+    });
+  });
+});
+
+describe('ApiConstruct - M14 API Gateway throttling', () => {
   it('creates an HTTP API', () => {
     template.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
   });
