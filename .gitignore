@@ -56,6 +56,11 @@ songbird-dashboard/*.local
 # Runtime config (contains secrets)
 songbird-dashboard/public/config.json
 
+# Playwright
+songbird-dashboard/playwright-report/
+songbird-dashboard/test-results/
+songbird-dashboard/blob-report/
+
 # =============================================================================
 # Environment and Secrets
 # =============================================================================
