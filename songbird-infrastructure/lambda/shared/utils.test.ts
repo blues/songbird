@@ -44,6 +44,35 @@ describe('redact', () => {
     expect(out.headers.authorization).toBe('[REDACTED]');
   });
 
+  it('redacts the Notehub ingest shared-secret header', () => {
+    const event = {
+      headers: {
+        'X-Songbird-Ingest-Secret': 'super-secret-value',
+        'content-type': 'application/json',
+      },
+    };
+    const out = redact(event) as any;
+    expect(out.headers['X-Songbird-Ingest-Secret']).toBe('[REDACTED]');
+    expect(out.headers['content-type']).toBe('application/json');
+    expect(safeStringify(event)).not.toContain('super-secret-value');
+  });
+
+  it('redacts a custom header whose name contains secret', () => {
+    const out = redact({ headers: { 'x-custom-ingest-secret': 'abc123' } }) as any;
+    expect(out.headers['x-custom-ingest-secret']).toBe('[REDACTED]');
+  });
+
+  it('redacts sensitive fields inside a JSON request-body string', () => {
+    const event = {
+      body: JSON.stringify({ ssid: 'HomeNetwork', password: 'hunter2', mode: 'demo' }),
+    };
+    const out = redact(event) as { body: string };
+    expect(out.body).not.toContain('HomeNetwork');
+    expect(out.body).not.toContain('hunter2');
+    expect(out.body).toContain('[REDACTED]');
+    expect(out.body).toContain('demo');
+  });
+
   it('redacts sensitive body fields', () => {
     const body = {
       ssid: 'HomeNetwork',
