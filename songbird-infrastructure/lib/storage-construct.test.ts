@@ -216,10 +216,15 @@ describe('StorageConstruct', () => {
         }),
         Match.objectLike({
           IndexName: 'assigned-to-index',
-          KeySchema: Match.arrayWith([
+          // Hash-only: no last_seen RANGE key, so items with assigned_to
+          // but no last_seen are still indexed. KEYS_ONLY projects the
+          // table key (device_uid), which is all the query reads.
+          KeySchema: [
             { AttributeName: 'assigned_to', KeyType: 'HASH' },
-            { AttributeName: 'last_seen', KeyType: 'RANGE' },
-          ]),
+          ],
+          Projection: {
+            ProjectionType: 'KEYS_ONLY',
+          },
         }),
       ]),
     });
