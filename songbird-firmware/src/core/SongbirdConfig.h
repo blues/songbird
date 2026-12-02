@@ -254,14 +254,17 @@ typedef enum {
 #define PVD_QUEUE_DRAIN_LIMIT        3      // Max queued notes to flush before forced sleep
 
 // Independent watchdog (IWDG) nominal timeout at 32 kHz LSI, prescaler 256.
-// The LSI is ±5% (STM32L433 datasheet), so the fast end is about 24.8 s.
-// One note-c segment at NOTECARD_RESPONSE_TIMEOUT_MS fits under that.
-// A full retry storm does not; the Notecard delay hook kicks during the
-// wait, so the gap between kicks is the 50 ms I2C poll, not the storm.
+// Both the STM32L433 (±5%) and the STM32U575 (DS13737 Table 84, undivided
+// LSI characterized up to 33.6 kHz) put the fast end near 24.8 s. One note-c
+// segment at NOTECARD_RESPONSE_TIMEOUT_MS fits under that. A full retry
+// storm does not; the Notecard delay hook kicks during the wait, so the gap
+// between kicks is the 50 ms I2C poll, not the storm.
 //
-// This window does NOT cover designed Notecard sleep (transit 5 min, storage
-// 60 min, sleep mode unbounded) and it does not freeze the counter in Stop
-// or Standby. Those sleeps are host power-off via ATTN, not MCU Stop.
+// Cygnet's long sleep is Notecard ATTN power-gating: host VDD is removed, so
+// the IWDG stops with the core. Rev A stays powered and idles in Stop 2 for
+// at most LP_MAX_STOP_TICKS (2 s). That slice is far under this window, and
+// the U5 factory option byte leaves the counter running in Stop. This
+// driver does not program option bytes.
 #define WATCHDOG_TIMEOUT_MS          26000  // ~26 seconds at nominal LSI
 
 // MainTask stops kicking when any task's last heartbeat is older than this.

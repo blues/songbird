@@ -235,6 +235,10 @@ static float sampleHostVoltage(bool* usbPowered, bool* usbKnown) {
     // the cell voltage. It reads the cell directly, which card.voltage does
     // not while USB is holding up the system rail. 0 means no conversion
     // completed and is treated as "no sample".
+    // Charger ADC is Rev A-only I2C and is not a note-c transaction, so the
+    // Notecard delay hook does not beat for it. Beat first; a hang inside
+    // the conversion then goes stale and MainTask stops kicking.
+    tasksHeartbeatCurrent();
     s_lastChargerMv = chargerReadBatteryMv();
     s_lastCardVolts = cardOk ? cardVolts : 0.0f;
     float powerLogVolts = (float)s_lastChargerMv / 1000.0f;
@@ -816,6 +820,8 @@ void MainTask(void* pvParameters) {
         #ifdef SONGBIRD_REVA
         // Rev A: take one finished gesture from the edge interrupt, which
         // has already timed and grouped the clicks (see buttonEdgeIsr above).
+        // The ISR only stores edges. This loop heartbeats before it gets
+        // here, so gesture handling is inside the liveness window.
         // One gesture per pass, so gestures made while this task was busy
         // are acted on one at a time, in order.
         uint32_t now = millis();
@@ -1159,6 +1165,7 @@ void SensorTask(void* pvParameters) {
             // Notecard's VUSB pin is on VBUS); the charger still answers
             // when that request fails.
             ChargerStatus chg;
+            tasksHeartbeatCurrent();
             if (chargerRead(&chg)) {
                 usbPowered = chg.vbusPresent;
                 usbKnown = true;

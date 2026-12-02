@@ -103,6 +103,15 @@ void test_request_segment_fits_under_fast_lsi(void) {
     TEST_ASSERT_TRUE(noteHostRequestWorstMs(overrideSecs) > fastMs);
 }
 
+void test_reva_stop2_far_below_u5_fast_lsi(void) {
+    // DS13737 Table 84 fast end is 33.6 kHz. Stop 2 is capped at 2000 ms.
+    uint32_t reload = iwdgReloadForTimeoutMs(WATCHDOG_TIMEOUT_MS);
+    uint32_t fastMs = iwdgTimeoutMsAtHz(reload, iwdgU5FastLsiHz());
+    TEST_ASSERT_EQUAL_UINT32(33600u, iwdgU5FastLsiHz());
+    TEST_ASSERT_EQUAL_UINT32(2000u, LP_MAX_STOP_TICKS);
+    TEST_ASSERT_TRUE(LP_MAX_STOP_TICKS * 4u < fastMs);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -113,5 +122,6 @@ int main(int argc, char** argv) {
     RUN_TEST(test_liveness_one_stale_task_blocks_the_kick);
     RUN_TEST(test_liveness_millis_wrap);
     RUN_TEST(test_request_segment_fits_under_fast_lsi);
+    RUN_TEST(test_reva_stop2_far_below_u5_fast_lsi);
     return UNITY_END();
 }

@@ -108,15 +108,16 @@ bool powerIsVddBelowPvd(void);
  *
  * Does NOT require the I2C mutex (no Notecard access).
  *
- * Compiled in only for builds that pass -DSONGBIRD_IWDG (the Cygnet envs).
- * Other builds, including Rev A, get a no-op so their Stop 2 path is unchanged.
+ * Compiled in for builds that pass -DSONGBIRD_IWDG (Cygnet and Rev A).
+ * Other builds get a no-op.
  *
- * On STM32L4 the counter keeps running in Stop and Standby unless option
- * bytes IWDG_STOP and IWDG_STDBY freeze it. This driver does not program
- * those bits. Do not enter Stop or Standby for longer than
- * WATCHDOG_TIMEOUT_MS while the watchdog is running. Songbird's long sleep
- * is Notecard ATTN power-gating (host VDD removed), which stops the IWDG
- * with the core; it is not an MCU Stop.
+ * Neither family programs option bytes. On STM32L4, IWDG_STOP and
+ * IWDG_STDBY factory-default to running. Cygnet's long sleep removes host
+ * VDD via Notecard ATTN, which stops the IWDG with the core; Cygnet does
+ * not enter Stop. On STM32U5, FLASH_OPTR IWDG_STOP factory-defaults to 1
+ * (counter keeps running in Stop 2). That is what Rev A wants: Stop 2
+ * slices are at most 2 s, and a hung idle must still be able to reset.
+ * If that bit is clear on Rev A, powerWatchdogInit does not arm.
  */
 void powerWatchdogInit(void);
 
