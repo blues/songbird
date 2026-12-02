@@ -5,6 +5,7 @@
  */
 
 import { RDSDataClient, ExecuteStatementCommand, BatchExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { ANALYTICS_SCHEMA_VERSION } from './schema-version';
 
 const rds = new RDSDataClient({});
 
@@ -203,18 +204,76 @@ LEFT JOIN analytics.telemetry t ON d.serial_number = t.serial_number
 LEFT JOIN analytics.alerts a ON d.serial_number = a.serial_number
   AND a.created_at > EXTRACT(EPOCH FROM NOW() - INTERVAL '30 days')
 GROUP BY d.serial_number, d.name, d.fleet_name, d.status, d.last_seen;
-
--- Grant permissions
-GRANT USAGE ON SCHEMA analytics TO PUBLIC;
-GRANT SELECT ON ALL TABLES IN SCHEMA analytics TO PUBLIC;
 `;
 
-export const handler = async (): Promise<any> => {
+// Tables the chat role may read. Partitions are intentionally not granted:
+// a query through the parent checks the parent privilege and the parent RLS
+// policy; naming a partition directly is permission denied.
+const CHAT_TABLES = ['devices', 'telemetry', 'locations', 'alerts', 'journeys'] as const;
+
+/**
+ * Least-privilege role and row-level security for LLM-generated SQL.
+ *
+ * Other analytics Lambdas (sync, backfill, RAG, feedback, seed) connect as the
+ * cluster master, which owns these objects. Owner rights survive REVOKE FROM
+ * PUBLIC, and RLS is not FORCEd, so those writers still see every row.
+ * Only sessions that SET ROLE chat_reader are restricted.
+ *
+ * The policy expression is the one the chat transaction sets via
+ * set_config('app.device_serials', ..., true). A missing setting yields NULL
+ * and matches no rows.
+ */
+const CHAT_READER_SQL = `
+CREATE ROLE chat_reader NOLOGIN;
+ALTER ROLE chat_reader NOLOGIN;
+GRANT chat_reader TO CURRENT_USER;
+REVOKE USAGE ON SCHEMA analytics FROM PUBLIC;
+REVOKE CREATE ON SCHEMA analytics FROM PUBLIC;
+REVOKE CREATE ON SCHEMA analytics FROM chat_reader;
+REVOKE SELECT ON ALL TABLES IN SCHEMA analytics FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA analytics REVOKE SELECT ON TABLES FROM PUBLIC;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM chat_reader;
+GRANT USAGE ON SCHEMA analytics TO chat_reader;
+GRANT SELECT ON TABLE ${CHAT_TABLES.map((table) => `analytics.${table}`).join(', ')} TO chat_reader;
+${CHAT_TABLES.map((table) => `
+ALTER TABLE analytics.${table} ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS chat_reader_device_scope ON analytics.${table};
+CREATE POLICY chat_reader_device_scope ON analytics.${table}
+  FOR SELECT TO chat_reader
+  USING (serial_number = ANY (string_to_array(current_setting('app.device_serials', true), ',')));
+`).join('\n')}
+`;
+
+const FULL_SCHEMA_SQL = SCHEMA_SQL + CHAT_READER_SQL;
+
+const PHYSICAL_RESOURCE_ID = 'songbird-analytics-schema';
+
+interface SchemaInitEvent {
+  RequestType?: 'Create' | 'Update' | 'Delete';
+  PhysicalResourceId?: string;
+  ResourceProperties?: { schemaVersion?: string };
+}
+
+export const handler = async (event: SchemaInitEvent = {}): Promise<any> => {
+  const physicalResourceId = event.PhysicalResourceId || PHYSICAL_RESOURCE_ID;
+
+  // Stack delete removes the cluster. Keep this handler from dropping data
+  // if CloudFormation deletes only the custom resource.
+  if (event.RequestType === 'Delete') {
+    return {
+      PhysicalResourceId: physicalResourceId,
+      statusCode: 200,
+      body: JSON.stringify({ message: 'Analytics schema retained' }),
+    };
+  }
+
   try {
-    console.log('Initializing Aurora analytics schema...');
+    const schemaVersion = event.ResourceProperties?.schemaVersion || ANALYTICS_SCHEMA_VERSION;
+    console.log('Initializing Aurora analytics schema...', schemaVersion);
 
     // Split SQL into individual statements and remove comment-only lines
-    const statements = SCHEMA_SQL
+    const statements = FULL_SCHEMA_SQL
       .split(';')
       .map(s => s.trim())
       .filter(s => s.length > 0)
@@ -249,9 +308,11 @@ export const handler = async (): Promise<any> => {
     console.log('Schema initialization complete');
 
     return {
+      PhysicalResourceId: physicalResourceId,
       statusCode: 200,
       body: JSON.stringify({
         message: 'Analytics schema initialized successfully',
+        schemaVersion,
       }),
     };
 

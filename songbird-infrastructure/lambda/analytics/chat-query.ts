@@ -13,9 +13,11 @@ initializeTracing('songbird-analytics-chat-query');
 
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient } from '@aws-sdk/client-rds-data';
+import { executeGuardedQuery, validateChatSQL } from './guarded-query';
+import { resolveAssignedSerials } from './device-scope';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 import { getPromptTemplate, renderTemplate, toBedrockModelId, type PromptConfig } from '../shared/phoenix-prompts';
 import { retrieveRelevantContext, formatRetrievedContext } from '../shared/rag-retrieval';
 
@@ -108,107 +110,8 @@ interface QueryResult {
   insights: string;
 }
 
-// Allow-list of tables the analytics chat is permitted to read. These are the
-// only base tables that exist in (or should be reachable through) the
-// `analytics` schema. Anything else — other schemas, system catalogs, or
-// invented tables — is rejected.
-const ALLOWED_TABLES = new Set(['devices', 'telemetry', 'locations', 'alerts', 'journeys']);
-
-// Dangerous keywords that must never appear in a read-only analytics query.
-// This is defense-in-depth on top of the SELECT/WITH + table allow-list; it is
-// intentionally broad (DDL, DML, procedural, and maintenance verbs).
-const DANGEROUS_KEYWORDS = [
-  'insert', 'update', 'delete', 'drop', 'truncate', 'alter',
-  'create', 'grant', 'revoke', 'exec', 'execute', 'merge',
-  'call', 'copy', 'vacuum', 'analyze', 'reindex', 'cluster',
-  'comment', 'lock', 'set', 'reset', 'do', 'listen', 'notify',
-];
-
-/**
- * Structural safety checks that must hold for BOTH the model-generated SQL and
- * the rewritten SQL that is actually sent to the database. These guard against
- * statement stacking and comment-based obfuscation regardless of the source of
- * the text, so we run them again after string rewriting in executeQuery().
- */
-function assertSafeStatement(sql: string): void {
-  const trimmed = sql.trim();
-  const lowerSQL = trimmed.toLowerCase();
-
-  // 1. Single statement only. A single trailing semicolon is tolerated; any
-  //    other semicolon indicates stacked/injected statements
-  //    (e.g. "...; DROP TABLE ...").
-  const withoutTrailingSemicolon = trimmed.replace(/;+\s*$/, '');
-  if (withoutTrailingSemicolon.includes(';')) {
-    throw new Error('Only a single SQL statement is allowed');
-  }
-
-  // 2. Reject SQL comments — a common vector for smuggling payloads past
-  //    keyword/allow-list checks (line comments "--", "#" and block comments).
-  if (/--|\/\*|\*\/|#/.test(sql)) {
-    throw new Error('SQL comments are not allowed');
-  }
-
-  // 3. Block dangerous keywords (defense in depth).
-  for (const keyword of DANGEROUS_KEYWORDS) {
-    if (new RegExp(`\\b${keyword}\\b`).test(lowerSQL)) {
-      throw new Error(`Keyword '${keyword}' is not allowed`);
-    }
-  }
-
-  // 4. Block access to system catalogs / metadata schemas. Only the analytics
-  //    schema is ever a legitimate target.
-  if (/\b(information_schema|pg_catalog|pg_[a-z_]+)\b/.test(lowerSQL)) {
-    throw new Error('Access to system catalogs is not allowed');
-  }
-}
-
 function validateSQL(sql: string): void {
-  const trimmed = sql.trim();
-  const lowerSQL = trimmed.toLowerCase();
-
-  // Structural guards (single statement, no comments, no dangerous verbs,
-  // no system catalogs).
-  assertSafeStatement(sql);
-
-  // Allow-listed leading keyword only.
-  if (!lowerSQL.startsWith('select') && !lowerSQL.startsWith('with')) {
-    throw new Error('Only SELECT queries are allowed');
-  }
-
-  // Table allow-list. Every table referenced after FROM/JOIN must be one of the
-  // known analytics tables (with or without the analytics. prefix, since the
-  // schema prefix is applied at execution time) or a CTE defined in this query.
-  // Collect CTE names first so WITH ... AS (...) queries are not rejected.
-  const cteNames = new Set<string>();
-  for (const m of lowerSQL.matchAll(/\b([a-z_][a-z0-9_]*)\s+as\s*\(/g)) {
-    cteNames.add(m[1]);
-  }
-
-  for (const match of lowerSQL.matchAll(/\b(?:from|join)\s+("?[a-z_][a-z0-9_."]*"?)/g)) {
-    const raw = match[1].replace(/"/g, '');
-    const parts = raw.split('.');
-    const table = parts[parts.length - 1];
-    const schema = parts.length > 1 ? parts[parts.length - 2] : 'analytics';
-
-    // CTE references are unqualified and were defined above.
-    if (parts.length === 1 && cteNames.has(table)) {
-      continue;
-    }
-
-    if (schema !== 'analytics') {
-      throw new Error(`Table schema '${schema}' is not allowed`);
-    }
-    if (!ALLOWED_TABLES.has(table)) {
-      throw new Error(`Table '${table}' is not in the allow-list`);
-    }
-  }
-
-  // Must include device filter — either the :deviceFilter placeholder or a
-  // literal serial_number filter (used when the model scopes to "my device").
-  const hasDeviceFilter = sql.includes(':deviceFilter') || /serial_number\s*=\s*'[^']+'/.test(sql);
-  if (!hasDeviceFilter) {
-    throw new Error('Query must include device filter (:deviceFilter)');
-  }
+  validateChatSQL(sql);
 }
 
 /**
@@ -371,79 +274,16 @@ async function generateSQL(question: string, assignedDevice?: string): Promise<{
 }
 
 async function executeQuery(sql: string, deviceSerialNumbers: string[]): Promise<any[]> {
-  // Defense in depth: the device scope must never be empty at execution time,
-  // otherwise the :deviceFilter placeholder would expand to an empty IN () list
-  // and silently widen access.
-  if (!deviceSerialNumbers.length) {
-    throw new Error('Device scope is required to execute a query');
-  }
-
-  // Replace device filter placeholder
-  const deviceList = deviceSerialNumbers.map(sn => `'${sn.replace(/'/g, "''")}'`).join(', ');
-  let finalSQL = sql.replaceAll(':deviceFilter', deviceList);
-
-  // Reject SQL containing $N positional parameters — RDS Data API treats these as
-  // prepared statement params and errors when none are supplied.
-  if (/\$\d+/.test(finalSQL)) {
-    throw new Error('Generated SQL contains unsupported positional parameters ($1, $2, ...). Please rephrase your question.');
-  }
-
-  // Auto-fix missing analytics. schema prefix for known tables
-  const knownTables = ['devices', 'telemetry', 'locations', 'alerts', 'journeys'];
-  for (const table of knownTables) {
-    // Match table name not already prefixed with analytics.
-    finalSQL = finalSQL.replace(
-      new RegExp(`(?<!analytics\\.)\\b(${table})\\b`, 'gi'),
-      'analytics.$1'
-    );
-  }
-
-  // Re-assert structural safety on the *rewritten* SQL. The device-list
-  // expansion and schema-prefix rewriting above operate on model-controlled
-  // text; running the structural guards again ensures no injected statement,
-  // comment, or dangerous verb slipped in via a malicious serial number or an
-  // unexpected rewrite. This is the last check before the string reaches the DB.
-  assertSafeStatement(finalSQL);
-
-  console.log('Executing SQL:', finalSQL);
-
-  const response = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql: finalSQL,
-    includeResultMetadata: true,
-  }));
-
-  if (!response.records) {
-    return [];
-  }
-
-  // Convert RDS Data API format to JSON
-  const columnMetadata = response.columnMetadata || [];
-  const records = response.records.map(record => {
-    const row: any = {};
-    record.forEach((field, index) => {
-      const columnName = columnMetadata[index]?.name || `column_${index}`;
-      // Check each field type explicitly to handle 0 and false values correctly
-      let value: any = null;
-      if (field.stringValue !== undefined) {
-        value = field.stringValue;
-      } else if (field.longValue !== undefined) {
-        value = field.longValue;
-      } else if (field.doubleValue !== undefined) {
-        value = field.doubleValue;
-      } else if (field.booleanValue !== undefined) {
-        value = field.booleanValue;
-      } else if (field.isNull) {
-        value = null;
-      }
-      row[columnName] = value;
-    });
-    return row;
-  });
-
-  return records;
+  return executeGuardedQuery(
+    rds,
+    {
+      resourceArn: CLUSTER_ARN,
+      secretArn: SECRET_ARN,
+      database: DATABASE_NAME,
+    },
+    sql,
+    deviceSerialNumbers,
+  );
 }
 
 async function generateInsights(question: string, sql: string, data: any[]): Promise<string> {
@@ -575,20 +415,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     // widen their access by supplying serials they are not assigned.
     let deviceSerialNumbers: string[] = [];
     try {
-      // Try exact match first, then case-insensitive
-      const assignedResult = await ddb.send(new ScanCommand({
-        TableName: DEVICES_TABLE,
-        FilterExpression: 'assigned_to = :email OR assigned_to = :emailLower OR assigned_to = :emailUpper',
-        ExpressionAttributeValues: {
-          ':email': userEmail,
-          ':emailLower': userEmail.toLowerCase(),
-          ':emailUpper': userEmail.toUpperCase(),
-        },
-        ProjectionExpression: 'serial_number',
-      }));
-      deviceSerialNumbers = (assignedResult.Items || [])
-        .map((item) => item.serial_number as string | undefined)
-        .filter((s): s is string => typeof s === 'string' && s.length > 0);
+      deviceSerialNumbers = await resolveAssignedSerials(ddb, DEVICES_TABLE, userEmail);
     } catch (error: any) {
       console.warn('Could not look up assigned devices:', error.message);
     }
@@ -717,5 +544,5 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   }
 };
 
-// Exported for unit testing of the SQL safety guards (M16 hardening).
-export { validateSQL, assertSafeStatement, ALLOWED_TABLES, DANGEROUS_KEYWORDS };
+// Re-exported for unit tests. The database role and RLS policy are the boundary.
+export { validateSQL };

@@ -17,8 +17,10 @@ import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import * as path from 'path';
+import { ANALYTICS_SCHEMA_VERSION } from '../lambda/analytics/schema-version';
 
 export interface AnalyticsConstructProps {
   devicesTable: dynamodb.Table;
@@ -135,7 +137,7 @@ export class AnalyticsConstruct extends Construct {
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'handler',
       entry: path.join(__dirname, '../lambda/analytics/init-schema.ts'),
-      timeout: cdk.Duration.seconds(60),
+      timeout: cdk.Duration.minutes(3),
       memorySize: 512,
       environment: {
         CLUSTER_ARN: this.cluster.clusterArn,
@@ -147,6 +149,19 @@ export class AnalyticsConstruct extends Construct {
     });
 
     this.cluster.grantDataApiAccess(initSchemaLambda);
+
+    // init-schema is idempotent. A property change re-invokes it on deploy so
+    // existing clusters pick up the chat_reader role and RLS policies.
+    const initSchemaProvider = new cr.Provider(this, 'InitSchemaProvider', {
+      onEventHandler: initSchemaLambda,
+    });
+
+    new cdk.CustomResource(this, 'InitSchema', {
+      serviceToken: initSchemaProvider.serviceToken,
+      properties: {
+        schemaVersion: ANALYTICS_SCHEMA_VERSION,
+      },
+    });
 
     // ==========================================================================
     // Lambda: DynamoDB → Aurora Sync
@@ -342,6 +357,7 @@ export class AnalyticsConstruct extends Construct {
         CLUSTER_ARN: this.cluster.clusterArn,
         SECRET_ARN: this.cluster.secret!.secretArn,
         DATABASE_NAME: 'songbird_analytics',
+        DEVICES_TABLE: props.devicesTable.tableName,
       },
       bundling: { minify: true, sourceMap: true },
       logRetention: logs.RetentionDays.TWO_WEEKS,
@@ -350,6 +366,7 @@ export class AnalyticsConstruct extends Construct {
     });
 
     this.cluster.grantDataApiAccess(this.rerunQueryLambda);
+    props.devicesTable.grantReadData(this.rerunQueryLambda);
 
     // ==========================================================================
     // Lambda: RAG Document Seeder (one-time / on-demand)

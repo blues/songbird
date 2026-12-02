@@ -129,4 +129,51 @@ describe('init-schema handler', () => {
     expect(sqlStatements.some(s => s.includes('create extension') && s.includes('vector'))).toBe(true);
     expect(sqlStatements.some(s => s.includes('analytics.rag_documents'))).toBe(true);
   });
+
+  it('creates chat_reader with SELECT only on the five chat tables and revokes PUBLIC', async () => {
+    rdsMock.on(ExecuteStatementCommand).resolves({});
+
+    await handler();
+
+    const sqlStatements = rdsMock.commandCalls(ExecuteStatementCommand)
+      .map(c => c.args[0].input.sql!.replace(/\s+/g, ' ').trim());
+    const lower = sqlStatements.map(s => s.toLowerCase());
+
+    expect(lower.some(s => s.includes('create role chat_reader nologin'))).toBe(true);
+    expect(lower.some(s => s.includes('grant chat_reader to current_user'))).toBe(true);
+    expect(lower.some(s => s.includes('grant usage on schema analytics to chat_reader'))).toBe(true);
+    expect(lower.some(s => s.includes('revoke select on all tables in schema analytics from public'))).toBe(true);
+    expect(lower.some(s => s.includes('revoke create on schema public from public'))).toBe(true);
+    expect(lower.some(s => s.includes('revoke all on schema public from chat_reader'))).toBe(true);
+
+    const grantSelect = lower.find(s => s.startsWith('grant select on table'));
+    expect(grantSelect).toBeDefined();
+    for (const table of ['devices', 'telemetry', 'locations', 'alerts', 'journeys']) {
+      expect(grantSelect).toContain(`analytics.${table}`);
+    }
+    expect(grantSelect).not.toContain('rag_documents');
+    expect(grantSelect).not.toContain('device_stats');
+    expect(lower.some(s => s.includes('grant select on all tables in schema analytics to public'))).toBe(false);
+
+    for (const table of ['devices', 'telemetry', 'locations', 'alerts', 'journeys']) {
+      expect(lower.some(s => s.includes(`alter table analytics.${table} enable row level security`))).toBe(true);
+      expect(lower.some(s =>
+        s.includes(`create policy chat_reader_device_scope on analytics.${table}`)
+        && s.includes('for select to chat_reader')
+        && s.includes("current_setting('app.device_serials', true)"),
+      )).toBe(true);
+    }
+    expect(lower.some(s => s.includes('force row level security'))).toBe(false);
+  });
+
+  it('retains the schema and does not call RDS on custom-resource delete', async () => {
+    const result = await handler({
+      RequestType: 'Delete',
+      PhysicalResourceId: 'songbird-analytics-schema',
+    });
+
+    expect(result.PhysicalResourceId).toBe('songbird-analytics-schema');
+    expect(JSON.parse(result.body).message).toBe('Analytics schema retained');
+    expect(rdsMock.commandCalls(ExecuteStatementCommand)).toHaveLength(0);
+  });
 });
