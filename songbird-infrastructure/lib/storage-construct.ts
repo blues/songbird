@@ -410,8 +410,14 @@ export class StorageConstruct extends Construct {
     // ==========================================================================
     // DynamoDB Table for Ingest Idempotency
     // ==========================================================================
-    // Stores the Notehub event id of every successfully-processed ingest event
-    // so duplicate deliveries (Notehub retries) are not double-written.
+    // One row per Notehub event id. Ingest puts status='pending' (claimedAt,
+    // epoch ms) before any data write and updates that row to status='complete'
+    // only after those writes succeed. A failed invocation deletes its own
+    // pending row; a pending row older than the ingest lease (Lambda timeout
+    // plus margin) can be claimed again. A crash after the claim therefore
+    // does not drop the event for the whole TTL window. `ttl` (epoch seconds,
+    // 7 days) expires both pending and complete rows after Notehub has stopped
+    // retrying.
     this.idempotencyTable = new dynamodb.Table(this, 'IdempotencyTable', {
       tableName: 'songbird-ingest-idempotency',
 

@@ -66,8 +66,11 @@ describe('ApiConstruct - H8 Mapbox token handling', () => {
   });
 
   it('wires ingest with the shared secret and the idempotency table', () => {
+    // Timeout is the floor for the ingest claim lease
+    // (INGEST_FUNCTION_TIMEOUT_MS in lambda/api-ingest/index.ts).
     template.hasResourceProperties('AWS::Lambda::Function', {
       FunctionName: 'songbird-api-ingest',
+      Timeout: 30,
       Environment: {
         Variables: Match.objectLike({
           IDEMPOTENCY_TABLE: Match.anyValue(),
