@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.10"
+#define FIRMWARE_VERSION "1.7.11"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -481,7 +481,6 @@ typedef struct {
     CommandType type;
     CommandStatus status;
     char message[64];
-    uint32_t executedAt;
 } CommandAck;
 
 // =============================================================================
