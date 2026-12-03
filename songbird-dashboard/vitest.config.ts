@@ -11,6 +11,7 @@ export default defineConfig({
     globals: true,
     environment: 'jsdom',
     include: ['src/**/*.test.ts', 'src/**/*.test.tsx'],
+    exclude: ['e2e/**', 'playwright.config.ts', 'node_modules/**', 'dist/**'],
     setupFiles: ['./test-setup.ts'],
   },
 });

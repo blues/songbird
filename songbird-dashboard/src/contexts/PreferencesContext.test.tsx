@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import { PreferencesProvider, usePreferences } from './PreferencesContext';
+import { PreferencesProvider } from './PreferencesContext';
+import { usePreferences } from './usePreferences';
 
 vi.mock('@/hooks/useUserProfile', () => ({
   useUserProfile: vi.fn(),

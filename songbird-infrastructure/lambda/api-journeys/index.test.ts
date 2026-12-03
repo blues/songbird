@@ -15,6 +15,7 @@ import {
   BatchWriteCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
+import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
 
 // Mock device-lookup module
@@ -30,9 +31,11 @@ import { handler } from './index';
 import { resolveDevice } from '../shared/device-lookup';
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
+const smMock = mockClient(SecretsManagerClient);
 
 beforeEach(() => {
   ddbMock.reset();
+  smMock.reset();
   vi.mocked(resolveDevice).mockReset();
   mockFetch.mockReset();
 });
@@ -438,6 +441,81 @@ describe('POST /devices/{serial_number}/journeys/{journey_id}/match', () => {
     expect(JSON.parse(result.body).error).toContain('not configured');
 
     if (originalToken) process.env.MAPBOX_TOKEN = originalToken;
+  });
+
+  it('redacts the Mapbox token when logging a failed map match', async () => {
+    const token = `pk.${'a'.repeat(24)}.${'b'.repeat(16)}`;
+    const prevArn = process.env.MAPBOX_SECRET_ARN;
+    process.env.MAPBOX_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123:secret:mapbox';
+    smMock.on(GetSecretValueCommand).resolves({
+      SecretString: JSON.stringify({ token }),
+    });
+
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    ddbMock.on(QueryCommand)
+      .resolvesOnce({ Items: [{ device_uid: 'dev:1234', journey_id: 1700000000 }] })
+      .resolvesOnce({
+        Items: [
+          makeLocationPoint(),
+          makeLocationPoint({ timestamp: 1700001000000, latitude: 37.78, longitude: -122.41 }),
+        ],
+      });
+
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        code: 'NoMatch',
+        message: `Mapbox rejected ${token} for this trace`,
+      }),
+    });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const event = makeEvent({
+        httpMethod: 'POST',
+        pathParameters: { serial_number: 'sb01', journey_id: '1700000000' },
+        path: '/devices/sb01/journeys/1700000000/match',
+        requestContext: {
+          http: { method: 'POST', path: '/devices/sb01/journeys/1700000000/match' },
+        } as any,
+      });
+
+      const result = await handler(event);
+      expect(result.statusCode).toBe(400);
+      expect(JSON.parse(result.body).code).toBe('NoMatch');
+
+      const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+        .map((args) =>
+          args
+            .map((part) => {
+              if (typeof part === 'string') return part;
+              if (part instanceof Error) return `${part.name}: ${part.message}`;
+              try {
+                return JSON.stringify(part);
+              } catch {
+                return String(part);
+              }
+            })
+            .join(' ')
+        )
+        .join('\n');
+      expect(logged).not.toContain(token);
+      expect(logged).not.toContain('a'.repeat(24));
+      expect(logged).toContain('NoMatch');
+      expect(logged).toContain('1700000000');
+      expect(logged).toContain('sb01');
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+      if (prevArn === undefined) delete process.env.MAPBOX_SECRET_ARN;
+      else process.env.MAPBOX_SECRET_ARN = prevArn;
+    }
   });
 });
 

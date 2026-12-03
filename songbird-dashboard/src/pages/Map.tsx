@@ -27,14 +27,14 @@ import { DeviceStatus } from '@/components/devices/DeviceStatus';
 import { useDevices } from '@/hooks/useDevices';
 import { useSendPing, useSendLocate } from '@/hooks/useCommands';
 import { useNotehubFleets } from '@/hooks/useSettings';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import {
   formatRelativeTime,
   formatTemperature,
   formatBattery,
   formatMode,
 } from '@/utils/formatters';
-import type { Device, LocationSource } from '@/types';
+import type { Device, LocationSource, NotehubFleet } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 
 // Map style URLs
@@ -66,6 +66,9 @@ interface MapProps {
   selectedFleet?: string;
 }
 
+const EMPTY_DEVICES: Device[] = [];
+const EMPTY_NOTEHUB_FLEETS: NotehubFleet[] = [];
+
 export function Map({ mapboxToken, selectedFleet }: MapProps) {
   const navigate = useNavigate();
   const { preferences } = usePreferences();
@@ -88,10 +91,10 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
   const sendLocateMutation = useSendLocate();
 
   // Get all devices
-  const allDevices = devicesData?.devices || [];
+  const allDevices = devicesData?.devices ?? EMPTY_DEVICES;
 
   // Get fleets from Notehub API (has proper names)
-  const notehubFleets = notehubFleetsData || [];
+  const notehubFleets = notehubFleetsData ?? EMPTY_NOTEHUB_FLEETS;
 
   // Build fleet lookup and list - prefer Notehub fleet names, fall back to device fleet IDs
   const fleets = useMemo(() => {

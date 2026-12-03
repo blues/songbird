@@ -7,7 +7,7 @@
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, ScanCommand } from '@aws-sdk/lib-dynamodb';
-import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient, ExecuteStatementCommand, type SqlParameter } from '@aws-sdk/client-rds-data';
 
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const rds = new RDSDataClient({});
@@ -109,34 +109,55 @@ const TABLES: BackfillConfig[] = [
   },
 ];
 
-function buildUpsertSQL(config: BackfillConfig, item: Record<string, unknown>): string | null {
+export interface BoundStatement {
+  sql: string;
+  parameters: SqlParameter[];
+}
+
+function bindBackfillValue(
+  name: string,
+  value: unknown,
+  asTimestamp: boolean,
+): { placeholder: string; parameter: SqlParameter } | null {
+  if (asTimestamp && typeof value === 'number' && Number.isFinite(value)) {
+    const seconds = value > 9999999999 ? value / 1000 : value;
+    return {
+      placeholder: `TO_TIMESTAMP(:${name})`,
+      parameter: { name, value: { doubleValue: seconds } },
+    };
+  }
+  if (typeof value === 'boolean') {
+    return { placeholder: `:${name}`, parameter: { name, value: { booleanValue: value } } };
+  }
+  if (typeof value === 'string') {
+    return { placeholder: `:${name}`, parameter: { name, value: { stringValue: value } } };
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) {
+      return { placeholder: `:${name}`, parameter: { name, value: { longValue: value } } };
+    }
+    return { placeholder: `:${name}`, parameter: { name, value: { doubleValue: value } } };
+  }
+  return null;
+}
+
+export function buildUpsertStatement(config: BackfillConfig, item: Record<string, unknown>): BoundStatement | null {
   const columns: string[] = [];
-  const values: string[] = [];
+  const placeholders: string[] = [];
+  const parameters: SqlParameter[] = [];
 
   for (const [sourceCol, targetCol] of Object.entries(config.columnMapping)) {
     const value = item[sourceCol];
-    if (value !== undefined && value !== null) {
-      columns.push(targetCol);
-
-      // Handle timestamps - convert to PostgreSQL timestamp if numeric
-      if (targetCol === 'time' && typeof value === 'number') {
-        // Convert milliseconds to seconds if needed
-        const seconds = value > 9999999999 ? value / 1000 : value;
-        values.push(`TO_TIMESTAMP(${seconds})`);
-      }
-      // Handle booleans
-      else if (typeof value === 'boolean') {
-        values.push(value ? 'TRUE' : 'FALSE');
-      }
-      // Handle strings
-      else if (typeof value === 'string') {
-        values.push(`'${value.replace(/'/g, "''")}'`);
-      }
-      // Handle numbers
-      else if (typeof value === 'number') {
-        values.push(String(value));
-      }
+    if (value === undefined || value === null) {
+      continue;
     }
+    const bound = bindBackfillValue(targetCol, value, targetCol === 'time');
+    if (!bound) {
+      continue;
+    }
+    columns.push(targetCol);
+    placeholders.push(bound.placeholder);
+    parameters.push(bound.parameter);
   }
 
   if (columns.length === 0) {
@@ -148,11 +169,14 @@ function buildUpsertSQL(config: BackfillConfig, item: Record<string, unknown>): 
     .map(col => `${col} = EXCLUDED.${col}`)
     .join(', ');
 
-  return `
+  return {
+    sql: `
     INSERT INTO ${config.auroraTable} (${columns.join(', ')})
-    VALUES (${values.join(', ')})
-    ON CONFLICT (${config.primaryKey.join(', ')}) DO UPDATE SET ${updateClauses}
-  `;
+    VALUES (${placeholders.join(', ')})
+    ${updateClauses ? `ON CONFLICT (${config.primaryKey.join(', ')}) DO UPDATE SET ${updateClauses}` : ''}
+  `,
+    parameters,
+  };
 }
 
 async function backfillTable(config: BackfillConfig): Promise<{ table: string; count: number; errors: number }> {
@@ -172,22 +196,23 @@ async function backfillTable(config: BackfillConfig): Promise<{ table: string; c
     const items = scanResult.Items || [];
 
     for (const item of items) {
-      const sql = buildUpsertSQL(config, item);
-      if (!sql) continue;
+      const statement = buildUpsertStatement(config, item);
+      if (!statement) continue;
 
       try {
         await rds.send(new ExecuteStatementCommand({
           resourceArn: CLUSTER_ARN,
           secretArn: SECRET_ARN,
           database: DATABASE_NAME,
-          sql,
+          sql: statement.sql,
+          parameters: statement.parameters,
         }));
         count++;
       } catch (error: unknown) {
         errors++;
         const errorMessage = error instanceof Error ? error.message : 'Unknown error';
         console.error(`Error inserting into ${config.auroraTable}:`, errorMessage);
-        console.error('SQL:', sql.substring(0, 200));
+        console.error('SQL:', statement.sql.substring(0, 200));
       }
     }
 

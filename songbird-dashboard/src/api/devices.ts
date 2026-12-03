@@ -20,10 +20,14 @@ interface MergeDevicesResponse {
 }
 
 /**
- * Get all devices
+ * Get devices, optionally limited to one fleet.
+ *
+ * `fleetUid` is a Notehub fleet UID (the header selector value). The devices
+ * API reads the query param `fleet` and matches it against the device `fleet`
+ * attribute, which ingest sets from the same Notehub fleet UID.
  */
 export async function getDevices(fleetUid?: string): Promise<DevicesResponse> {
-  const params = fleetUid ? { fleet_uid: fleetUid } : undefined;
+  const params = fleetUid ? { fleet: fleetUid } : undefined;
   return apiGet<DevicesResponse>('/v1/devices', params);
 }
 
