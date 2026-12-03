@@ -8,6 +8,7 @@ import '@aws-amplify/ui-react/styles.css';
 import { usePostHog } from 'posthog-js/react';
 
 import { Layout } from '@/components/layout/Layout';
+import { Toaster } from '@/components/ui/toaster';
 import { Dashboard } from '@/pages/Dashboard';
 import { Devices } from '@/pages/Devices';
 import { DeviceDetail } from '@/pages/DeviceDetail';
@@ -21,6 +22,7 @@ import { PreferencesProvider } from '@/contexts/PreferencesContext';
 import { initializeApi } from '@/api/client';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { usePostHogIdentify } from '@/hooks/useAuth';
+import { resolveNotehubProjectUID } from '@/lib/notehubProject';
 
 // Create a client
 const queryClient = new QueryClient({
@@ -38,6 +40,7 @@ interface AppConfig {
   userPoolId: string;
   userPoolClientId: string;
   mapboxToken?: string;
+  notehubProjectUID?: string;
 }
 
 // Custom Authenticator components for branding — defined at module scope so the
@@ -203,11 +206,13 @@ function App() {
   }
 
   const mapboxToken = config.mapboxToken || import.meta.env.VITE_MAPBOX_TOKEN || '';
+  const notehubProjectUID = resolveNotehubProjectUID(config, import.meta.env);
 
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
         <PageViewTracker />
+        <Toaster />
         <Routes>
           {/* Public routes - no authentication required */}
           <Route
@@ -248,7 +253,7 @@ function App() {
                         />
                         <Route
                           path="/devices/:serialNumber"
-                          element={<DeviceDetail mapboxToken={mapboxToken} />}
+                          element={<DeviceDetail mapboxToken={mapboxToken} notehubProjectUID={notehubProjectUID} />}
                         />
                         <Route
                           path="/map"
