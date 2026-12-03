@@ -44,6 +44,14 @@ describe('StatsCards', () => {
     expect(handleClick).toHaveBeenCalledWith('alerts');
   });
 
+  it('shows a placeholder instead of the number while a card is pending', () => {
+    render(<StatsCards stats={mockStats} pending={['alerts']} />);
+    const value = screen.getByText('Active Alerts').previousElementSibling;
+    expect(value).toHaveAttribute('data-pending', 'true');
+    expect(value).not.toHaveTextContent('2');
+    expect(screen.getByText('10')).toBeInTheDocument();
+  });
+
   it('does not add cursor-pointer class when onCardClick is not provided', () => {
     const { container } = render(<StatsCards stats={mockStats} />);
     const cards = container.querySelectorAll('[class*="cursor-pointer"]');

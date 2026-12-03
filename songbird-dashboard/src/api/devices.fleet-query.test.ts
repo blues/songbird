@@ -34,6 +34,7 @@ describe('getDevices request URL', () => {
     const url = new URL(vi.mocked(fetch).mock.calls[0][0] as string);
     expect(url.origin + url.pathname).toBe('https://api.test.com/v1/devices');
     expect(url.searchParams.get('fleet')).toBe('fleet:abc123');
+    expect(url.searchParams.get('limit')).toBe('500');
     expect(url.searchParams.has('fleet_uid')).toBe(false);
   });
 
@@ -43,6 +44,7 @@ describe('getDevices request URL', () => {
     const url = new URL(vi.mocked(fetch).mock.calls[0][0] as string);
     expect(url.pathname).toBe('/v1/devices');
     expect(url.searchParams.has('fleet')).toBe(false);
+    expect(url.searchParams.get('limit')).toBe('500');
     expect(url.searchParams.has('fleet_uid')).toBe(false);
   });
 });

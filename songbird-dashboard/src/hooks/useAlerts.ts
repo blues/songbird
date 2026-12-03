@@ -4,6 +4,7 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getAlerts, getAlert, acknowledgeAlert, acknowledgeAllAlerts } from '@/api/alerts';
+import { API_LIST_LIMIT_MAX } from '@/lib/apiListLimits';
 import { isEnabled, type QueryEnabledOptions } from '@/lib/queryEnabled';
 
 /**
@@ -26,8 +27,8 @@ export function useAlerts(params?: {
  */
 export function useActiveAlerts() {
   return useQuery({
-    queryKey: ['alerts', { acknowledged: false }],
-    queryFn: () => getAlerts({ acknowledged: false }),
+    queryKey: ['alerts', { acknowledged: false, limit: API_LIST_LIMIT_MAX }],
+    queryFn: () => getAlerts({ acknowledged: false, limit: API_LIST_LIMIT_MAX }),
     refetchInterval: 30_000,
   });
 }
