@@ -265,6 +265,35 @@ async function getRecipients(deviceUid: string): Promise<string[]> {
 // Admin users do not receive low battery alerts
 
 /**
+ * Voltage shown in a low-battery email.
+ *
+ * A finite number renders as "2.80V". Missing, non-numeric, and non-finite
+ * values render as "voltage unknown". The label already stands alone, so
+ * callers must not append another "V" ("unknownV", "undefinedV", "NaNV").
+ */
+export function formatLowBatteryVoltage(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return `${value.toFixed(2)}V`;
+  }
+  return 'voltage unknown';
+}
+
+/**
+ * Restart vs shutdown, taken from the alert's own message.
+ *
+ * Ingest (`lowBatteryAlertMessage`) writes "Device shut down due to low
+ * battery (...)" for an app health.qo brownout and "Device restarted due to
+ * low battery (...)" for a _health.qo restart. Any other copy stays a
+ * restart, which is the only wording those alerts had before brownouts.
+ */
+export function lowBatteryCondition(message: string | undefined): 'restarted' | 'shut down' {
+  if (typeof message === 'string' && /\bshut[\s-]*down\b/i.test(message)) {
+    return 'shut down';
+  }
+  return 'restarted';
+}
+
+/**
  * Send low battery alert email
  */
 async function sendLowBatteryEmail(
@@ -273,7 +302,8 @@ async function sendLowBatteryEmail(
   recipients: string[]
 ): Promise<void> {
   const deviceName = device?.name || device?.serial_number || alert.serial_number || alert.device_uid;
-  const voltage = alert.value?.toFixed(2) || 'unknown';
+  const voltageLabel = formatLowBatteryVoltage(alert.value);
+  const condition = lowBatteryCondition(alert.message);
   const timestamp = new Date(alert.timestamp * 1000).toLocaleString('en-US', {
     timeZone: 'UTC',
     dateStyle: 'medium',
@@ -282,10 +312,10 @@ async function sendLowBatteryEmail(
 
   const deviceUrl = `${DASHBOARD_URL}/devices/${alert.serial_number || alert.device_uid}`;
 
-  const subject = `🔋 Low Battery Alert: ${deviceName} (${voltage}V)`;
+  const subject = `🔋 Low Battery Alert: ${deviceName} has ${condition} (${voltageLabel})`;
 
-  const htmlBody = generateLowBatteryHtmlEmail(deviceName, voltage, timestamp, deviceUrl, alert);
-  const textBody = generateLowBatteryTextEmail(deviceName, voltage, timestamp, deviceUrl, alert);
+  const htmlBody = generateLowBatteryHtmlEmail(deviceName, voltageLabel, condition, timestamp, deviceUrl, alert);
+  const textBody = generateLowBatteryTextEmail(deviceName, voltageLabel, condition, timestamp, deviceUrl, alert);
 
   try {
     const result = await sesClient.send(new SendEmailCommand({
@@ -480,7 +510,8 @@ async function clearEmailSentRecord(deviceUid: string, alertType: string): Promi
  */
 function generateLowBatteryHtmlEmail(
   deviceName: string,
-  voltage: string,
+  voltageLabel: string,
+  condition: 'restarted' | 'shut down',
   timestamp: string,
   deviceUrl: string,
   alert: AlertMessage
@@ -507,7 +538,7 @@ function generateLowBatteryHtmlEmail(
   </div>
 
   <div style="background: #ffffff; padding: 30px; border: 1px solid #e5e7eb; border-top: none; border-radius: 0 0 8px 8px;">
-    <p style="font-size: 16px; margin-top: 0;">A Songbird device has detected a low battery condition and has restarted.</p>
+    <p style="font-size: 16px; margin-top: 0;">A Songbird device has detected a low battery condition and has ${condition}.</p>
 
     <div style="background: #fef3c7; border-left: 4px solid #f59e0b; padding: 15px; margin: 20px 0; border-radius: 4px;">
       <p style="margin: 0; font-weight: 600;">⚠️ Action Required</p>
@@ -523,7 +554,7 @@ function generateLowBatteryHtmlEmail(
       </tr>
       <tr style="border-bottom: 1px solid #e5e7eb;">
         <td style="padding: 10px 0; font-weight: 600; color: #6b7280;">Battery Voltage:</td>
-        <td style="padding: 10px 0; color: #dc2626; font-weight: 600;">${voltage}V</td>
+        <td style="padding: 10px 0; color: #dc2626; font-weight: 600;">${voltageLabel}</td>
       </tr>
       <tr style="border-bottom: 1px solid #e5e7eb;">
         <td style="padding: 10px 0; font-weight: 600; color: #6b7280;">Time:</td>
@@ -554,7 +585,8 @@ function generateLowBatteryHtmlEmail(
  */
 function generateLowBatteryTextEmail(
   deviceName: string,
-  voltage: string,
+  voltageLabel: string,
+  condition: 'restarted' | 'shut down',
   timestamp: string,
   deviceUrl: string,
   alert: AlertMessage
@@ -567,14 +599,14 @@ function generateLowBatteryTextEmail(
 LOW BATTERY ALERT
 =================
 
-A Songbird device has detected a low battery condition and has restarted.
+A Songbird device has detected a low battery condition and has ${condition}.
 
 ⚠️ ACTION REQUIRED: Please charge this device soon to prevent service interruption.
 
 Device Details
 --------------
 Device: ${deviceName}
-Battery Voltage: ${voltage}V
+Battery Voltage: ${voltageLabel}
 Time: ${timestamp} UTC
 ${location}
 View Device: ${deviceUrl}

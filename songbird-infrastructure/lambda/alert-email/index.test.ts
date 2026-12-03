@@ -17,7 +17,7 @@ import {
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import type { SNSEvent } from 'aws-lambda';
 
-import { handler } from './index';
+import { handler, formatLowBatteryVoltage, lowBatteryCondition } from './index';
 
 const ddbMock = mockClient(DynamoDBDocumentClient);
 const sesMock = mockClient(SESClient);
@@ -246,6 +246,149 @@ describe('email sending', () => {
     expect(emailInput.Source).toBe(process.env.SENDER_EMAIL);
     expect(emailInput.Destination?.ToAddresses).toContain('owner@example.com');
     expect(emailInput.Message?.Subject?.Data).toContain('Low Battery');
+  });
+});
+
+describe('low battery email wording', () => {
+  function arrangeSendableDevice() {
+    ddbMock.on(GetCommand).resolves({
+      Item: {
+        device_uid: 'dev:1234',
+        serial_number: 'sb01',
+        name: 'My Songbird',
+        voltage: 2.8,
+        assigned_to: 'owner@example.com',
+      },
+    });
+    ddbMock.on(GetCommand, {
+      TableName: process.env.ALERTS_TABLE,
+    }).resolves({ Item: undefined });
+    ddbMock.on(PutCommand).resolves({});
+  }
+
+  function sentMail() {
+    const calls = sesMock.commandCalls(SendEmailCommand);
+    expect(calls).toHaveLength(1);
+    const message = calls[0].args[0].input.Message;
+    return {
+      subject: message?.Subject?.Data ?? '',
+      html: message?.Body?.Html?.Data ?? '',
+      text: message?.Body?.Text?.Data ?? '',
+    };
+  }
+
+  function expectVoltageLabel(mail: { subject: string; html: string; text: string }, label: string) {
+    expect(mail.subject).toContain(`(${label})`);
+    expect(mail.html).toContain(`>${label}</td>`);
+    expect(mail.text).toContain(`Battery Voltage: ${label}`);
+    const combined = `${mail.subject}\n${mail.html}\n${mail.text}`;
+    expect(combined).not.toContain('unknownV');
+    expect(combined).not.toContain('undefinedV');
+    expect(combined).not.toContain('NaNV');
+  }
+
+  it('words a restart with voltage in the subject, HTML, and plain text', async () => {
+    arrangeSendableDevice();
+
+    await handler(makeSNSEvent(makeAlertMessage({
+      value: 2.8,
+      message: 'Device restarted due to low battery (2.80V)',
+    })));
+
+    const mail = sentMail();
+    expect(mail.subject).toBe('🔋 Low Battery Alert: My Songbird has restarted (2.80V)');
+    expect(mail.html).toContain('has restarted.');
+    expect(mail.text).toContain('has restarted.');
+    expect(mail.html).not.toContain('shut down');
+    expect(mail.text).not.toContain('shut down');
+    expectVoltageLabel(mail, '2.80V');
+  });
+
+  it('words a shutdown with voltage in the subject, HTML, and plain text', async () => {
+    arrangeSendableDevice();
+
+    await handler(makeSNSEvent(makeAlertMessage({
+      value: 2.85,
+      message: 'Device shut down due to low battery (2.85V)',
+    })));
+
+    const mail = sentMail();
+    expect(mail.subject).toBe('🔋 Low Battery Alert: My Songbird has shut down (2.85V)');
+    expect(mail.html).toContain('has shut down.');
+    expect(mail.text).toContain('has shut down.');
+    expect(mail.html).not.toContain('restarted');
+    expect(mail.text).not.toContain('restarted');
+    expectVoltageLabel(mail, '2.85V');
+  });
+
+  it('words a shutdown without voltage as voltage unknown', async () => {
+    arrangeSendableDevice();
+
+    await handler(makeSNSEvent(makeAlertMessage({
+      value: undefined,
+      message: 'Device shut down due to low battery (voltage unknown)',
+    })));
+
+    const mail = sentMail();
+    expect(mail.subject).toBe('🔋 Low Battery Alert: My Songbird has shut down (voltage unknown)');
+    expect(mail.html).toContain('has shut down.');
+    expect(mail.text).toContain('has shut down.');
+    expect(mail.html).not.toContain('restarted');
+    expect(mail.text).not.toContain('restarted');
+    expectVoltageLabel(mail, 'voltage unknown');
+  });
+
+  it('formats non-numeric and non-finite voltages as voltage unknown', async () => {
+    expect(formatLowBatteryVoltage(2.8)).toBe('2.80V');
+    expect(formatLowBatteryVoltage(2.85)).toBe('2.85V');
+    expect(formatLowBatteryVoltage(undefined)).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage(null)).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage(Number.NaN)).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage(Number.POSITIVE_INFINITY)).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage(Number.NEGATIVE_INFINITY)).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage('unknown')).toBe('voltage unknown');
+    expect(formatLowBatteryVoltage('undefined')).toBe('voltage unknown');
+    expect(lowBatteryCondition('Device restarted due to low battery (2.80V)')).toBe('restarted');
+    expect(lowBatteryCondition('Device shut down due to low battery (voltage unknown)')).toBe('shut down');
+    expect(lowBatteryCondition('Device shutdown due to low battery')).toBe('shut down');
+    expect(lowBatteryCondition('Low battery detected')).toBe('restarted');
+
+    const values: unknown[] = [
+      null,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      'unknown',
+      'undefined',
+    ];
+
+    for (const value of values) {
+      ddbMock.reset();
+      sesMock.reset();
+      sesMock.on(SendEmailCommand).resolves({ MessageId: 'test-message-id' });
+      arrangeSendableDevice();
+
+      await handler(makeSNSEvent(makeAlertMessage({
+        value,
+        message: 'Device shut down due to low battery (voltage unknown)',
+      })));
+
+      expectVoltageLabel(sentMail(), 'voltage unknown');
+    }
+  });
+
+  it('leaves a non-low_battery alert unchanged', async () => {
+    const event = makeSNSEvent(makeAlertMessage({
+      alert_type: 'temp_high',
+      value: Number.NaN,
+      message: 'Device shut down due to low battery (voltage unknown)',
+    }));
+
+    await handler(event);
+
+    expect(ddbMock.commandCalls(GetCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(sesMock.commandCalls(SendEmailCommand)).toHaveLength(0);
   });
 });
 
