@@ -15,6 +15,7 @@ import {
   deleteCommand,
 } from '@/api/commands';
 import type { UnlockType } from '@/api/commands';
+import { isEnabled, type QueryEnabledOptions } from '@/lib/queryEnabled';
 
 /**
  * Hook to fetch all commands across devices (optionally filtered by device)
@@ -31,13 +32,13 @@ export function useAllCommands(deviceUid?: string) {
 /**
  * Hook to fetch command history for a specific device
  */
-export function useCommands(serialNumber: string) {
+export function useCommands(serialNumber: string, options?: QueryEnabledOptions) {
   return useQuery({
     queryKey: ['commands', serialNumber],
     queryFn: () => getCommands(serialNumber),
     refetchInterval: 10_000, // Poll frequently for command updates
     staleTime: 5_000,
-    enabled: !!serialNumber,
+    enabled: isEnabled(!!serialNumber, options),
   });
 }
 

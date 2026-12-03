@@ -4,6 +4,7 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getAlerts, getAlert, acknowledgeAlert, acknowledgeAllAlerts } from '@/api/alerts';
+import { isEnabled, type QueryEnabledOptions } from '@/lib/queryEnabled';
 
 /**
  * Hook to fetch all alerts
@@ -34,11 +35,11 @@ export function useActiveAlerts() {
 /**
  * Hook to fetch alerts for a specific device
  */
-export function useDeviceAlerts(serialNumber: string) {
+export function useDeviceAlerts(serialNumber: string, options?: QueryEnabledOptions) {
   return useQuery({
     queryKey: ['alerts', { serial_number: serialNumber }],
     queryFn: () => getAlerts({ serial_number: serialNumber }),
-    enabled: !!serialNumber,
+    enabled: isEnabled(!!serialNumber, options),
     refetchInterval: 30_000,
   });
 }
