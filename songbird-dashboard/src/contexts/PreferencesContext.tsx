@@ -4,20 +4,10 @@
  * Provides user display preferences throughout the app.
  */
 
-import { createContext, useContext, ReactNode } from 'react';
+import { ReactNode } from 'react';
 import { useUserProfile } from '@/hooks/useUserProfile';
 import { DEFAULT_PREFERENCES } from '@/config/preferences';
-import type { DisplayPreferences } from '@/types';
-
-interface PreferencesContextValue {
-  preferences: DisplayPreferences;
-  isLoading: boolean;
-}
-
-const PreferencesContext = createContext<PreferencesContextValue>({
-  preferences: DEFAULT_PREFERENCES,
-  isLoading: true,
-});
+import { PreferencesContext } from '@/contexts/usePreferences';
 
 export function PreferencesProvider({ children }: { children: ReactNode }) {
   const { data: profile, isLoading } = useUserProfile();
@@ -29,8 +19,4 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
       {children}
     </PreferencesContext.Provider>
   );
-}
-
-export function usePreferences() {
-  return useContext(PreferencesContext);
 }
