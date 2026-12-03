@@ -81,7 +81,7 @@ describe('ActivityFeedItem', () => {
       />,
     );
 
-    expect(screen.getByText('Pressure 892.89 hPa changed by 10 hPa')).toBeInTheDocument();
+    expect(screen.getByText('Pressure 892.89 hPa changed by more than 10 hPa')).toBeInTheDocument();
     expect(screen.queryByText('Pressure change alert: 892.9')).not.toBeInTheDocument();
   });
 

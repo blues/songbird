@@ -205,8 +205,9 @@ function formatPressureDelta(value: number): string {
 }
 
 /**
- * `value` is the current pressure and `threshold` is how far it moved.
- * Comparing them as a level ("892.89 hPa exceeds 10 hPa") would be wrong.
+ * `value` is the current pressure. `threshold` is the configured trip delta
+ * (pressureAlertDelta), not the measured change, which the note does not carry.
+ * Firmware fires on a strict greater-than, so the sentence says "more than".
  */
 function formatPressureChange(alert: AlertMessageInput, stored: string): FormattedAlert {
   const value = alert.value;
@@ -221,7 +222,7 @@ function formatPressureChange(alert: AlertMessageInput, stored: string): Formatt
   const missingUnit = !/\bhPa\b/.test(stored);
   let message = stored;
   if (hasValue && hasThreshold && (genericActivity || missingUnit)) {
-    message = `Pressure ${valueLabel} changed by ${deltaText} hPa`;
+    message = `Pressure ${valueLabel} changed by more than ${deltaText} hPa`;
   } else if (hasValue && (genericActivity || stored.length === 0)) {
     message = `Pressure ${valueLabel}`;
   }

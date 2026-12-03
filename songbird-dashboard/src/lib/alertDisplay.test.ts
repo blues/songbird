@@ -137,7 +137,7 @@ describe('formatAlertMessage', () => {
         },
         'F',
       ),
-    ).toBe('Pressure 892.89 hPa changed by 10 hPa');
+    ).toBe('Pressure 892.89 hPa changed by more than 10 hPa');
   });
 
   it('keeps an ingest battery message that has a voltage but no threshold', () => {
