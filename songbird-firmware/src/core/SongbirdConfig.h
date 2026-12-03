@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.15"
+#define FIRMWARE_VERSION "1.7.16"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -198,6 +198,10 @@ typedef enum {
 #define NOTEFILE_COMMAND    "command.qi"    // Inbound commands
 #define NOTEFILE_CMD_ACK    "command_ack.qo" // Outbound command acknowledgments
 #define NOTEFILE_HEALTH     "health.qo"     // Outbound device health
+// Local-only Notecard database. Not synced to Notehub. One note holds the
+// lock/mode record so a host reset can read it back.
+#define NOTEFILE_LOCK_STATE "lock.dbx"
+#define NOTE_LOCK_STATE_ID  "state"
 
 // =============================================================================
 // Default Configuration Values
@@ -353,6 +357,12 @@ typedef enum {
 
 // Main task loop interval
 #define MAIN_LOOP_INTERVAL_MS           100     // 100ms
+
+// A restored lock/mode record older than this (card.time epoch seconds) is
+// a cold boot. Override with -D LOCK_PERSIST_MAX_AGE_SEC=...
+#ifndef LOCK_PERSIST_MAX_AGE_SEC
+#define LOCK_PERSIST_MAX_AGE_SEC        (7UL * 24UL * 60UL * 60UL)
+#endif
 
 // Periodic health check interval (MainTask)
 #define HEALTH_CHECK_INTERVAL_MS        60000   // Health check every 1 minute

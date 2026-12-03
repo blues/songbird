@@ -8,6 +8,7 @@
 
 #include "SongbirdState.h"
 #include "SongbirdNotecard.h"
+#include "SongbirdLockPersist.h"
 #include <string.h>
 #include <STM32FreeRTOS.h>
 
@@ -17,7 +18,16 @@
 
 static SongbirdState s_state;
 static bool s_warmBoot = false;
+static bool s_locksRestored = false;
+static bool s_lockPersistDirty = false;
+static uint32_t s_lockPersistGen = 0;
 static uint32_t s_bootStartTime = 0;
+
+// Called with the critical section already held.
+static void lockPersistMarkDirty(void) {
+    s_lockPersistDirty = true;
+    s_lockPersistGen++;
+}
 
 // =============================================================================
 // CRC32 Implementation (simple polynomial)
@@ -77,6 +87,9 @@ void stateInit(void) {
 
     s_bootStartTime = millis();
     s_warmBoot = false;
+    s_locksRestored = false;
+    s_lockPersistDirty = false;
+    s_lockPersistGen = 0;
 
     #ifdef DEBUG_MODE
     DEBUG_SERIAL.println("[State] Initialized with defaults");
@@ -92,99 +105,153 @@ SongbirdState* stateGet(void) {
 // =============================================================================
 
 bool stateRestore(void) {
-    // Get payload from Notecard (saved before last sleep)
-    uint8_t buffer[sizeof(SongbirdState)];
-    size_t size = notecardGetSleepPayload(buffer, sizeof(buffer));
+    uint8_t buffer[sizeof(LockPersistRecord)];
+    size_t size = notecardLoadLockRecord(buffer, sizeof(buffer));
 
-    if (size != sizeof(SongbirdState)) {
+    LockPersistRecord restored;
+    if (!lockPersistDecode(buffer, size, &restored)) {
         #ifdef DEBUG_MODE
-        DEBUG_SERIAL.print("[State] Payload size mismatch: ");
-        DEBUG_SERIAL.print(size);
-        DEBUG_SERIAL.print(" vs ");
-        DEBUG_SERIAL.println(sizeof(SongbirdState));
+        DEBUG_SERIAL.println("[State] No valid lock record");
         #endif
+        s_locksRestored = false;
         return false;
     }
 
-    // Copy to temporary for validation
-    SongbirdState restored;
-    memcpy(&restored, buffer, sizeof(restored));
-
-    // Validate magic number
-    if (restored.magic != STATE_MAGIC) {
+    uint32_t nowEpoch = 0;
+    if (!notecardGetEpoch(&nowEpoch) ||
+        lockPersistIsStale(restored.savedAtEpoch, nowEpoch, LOCK_PERSIST_MAX_AGE_SEC)) {
         #ifdef DEBUG_MODE
-        DEBUG_SERIAL.println("[State] Invalid magic number");
+        DEBUG_SERIAL.println("[State] Lock record stale");
         #endif
+        s_locksRestored = false;
         return false;
     }
 
-    // Validate version
-    if (restored.version != STATE_VERSION) {
-        #ifdef DEBUG_MODE
-        DEBUG_SERIAL.print("[State] Version mismatch: ");
-        DEBUG_SERIAL.println(restored.version);
-        #endif
-        return false;
-    }
+    taskENTER_CRITICAL();
+    s_state.currentMode = (OperatingMode)restored.mode;
+    s_state.transitLocked = restored.transitLocked != 0;
+    s_state.demoLocked = restored.demoLocked != 0;
+    s_state.preTransitMode = (OperatingMode)restored.preTransitMode;
+    s_state.preDemoMode = (OperatingMode)restored.preDemoMode;
+    s_locksRestored = true;
+    // Not a warm boot. MainTask still runs notecardConfigure() and templates.
+    s_warmBoot = false;
+    taskEXIT_CRITICAL();
 
-    // Validate checksum
-    if (!stateValidateChecksum(&restored)) {
-        #ifdef DEBUG_MODE
-        DEBUG_SERIAL.println("[State] Checksum invalid");
-        #endif
-        return false;
-    }
-
-    // Restore state
-    memcpy(&s_state, &restored, sizeof(s_state));
-
-    // Increment boot count
-    s_state.bootCount++;
-
-    // Update uptime accounting
-    s_bootStartTime = millis();
-
-    s_warmBoot = true;
-
-    // Restore lock LED state
     stateUpdateLockLED();
 
     #ifdef DEBUG_MODE
-    DEBUG_SERIAL.print("[State] Restored (boot #");
-    DEBUG_SERIAL.print(s_state.bootCount);
-    DEBUG_SERIAL.println(")");
+    DEBUG_SERIAL.print("[State] Restored lock/mode ");
+    DEBUG_SERIAL.print((int)s_state.currentMode);
+    DEBUG_SERIAL.print(" transit=");
+    DEBUG_SERIAL.print(s_state.transitLocked ? "1" : "0");
+    DEBUG_SERIAL.print(" demo=");
+    DEBUG_SERIAL.println(s_state.demoLocked ? "1" : "0");
     #endif
 
     return true;
 }
 
+bool statePersistLocks(void) {
+    taskENTER_CRITICAL();
+    if (!s_lockPersistDirty) {
+        taskEXIT_CRITICAL();
+        return true;
+    }
+    uint32_t gen = s_lockPersistGen;
+    taskEXIT_CRITICAL();
+
+    LockPersistRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = LOCK_PERSIST_MAGIC;
+    rec.version = LOCK_PERSIST_VERSION;
+
+    uint32_t nowEpoch = 0;
+    if (!notecardGetEpoch(&nowEpoch) || nowEpoch == 0) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[State] Lock save deferred; card.time unavailable");
+        #endif
+        return false;
+    }
+
+    // Another task may have changed lock or mode while card.time was in
+    // flight. Don't write this snapshot over the newer one.
+    taskENTER_CRITICAL();
+    if (!s_lockPersistDirty || s_lockPersistGen != gen) {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    rec.mode = (uint8_t)s_state.currentMode;
+    rec.transitLocked = s_state.transitLocked ? 1 : 0;
+    rec.demoLocked = s_state.demoLocked ? 1 : 0;
+    rec.preTransitMode = (uint8_t)s_state.preTransitMode;
+    rec.preDemoMode = (uint8_t)s_state.preDemoMode;
+    rec.savedAtEpoch = nowEpoch;
+    taskEXIT_CRITICAL();
+
+    uint8_t raw[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(raw, sizeof(raw), &rec);
+    if (n == 0 || !notecardSaveLockRecord(raw, n)) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[State] Lock save failed");
+        #endif
+        return false;
+    }
+
+    taskENTER_CRITICAL();
+    // A lock or mode change during the Notecard write stays pending.
+    if (s_lockPersistGen == gen) {
+        s_lockPersistDirty = false;
+    }
+    taskEXIT_CRITICAL();
+
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.println("[State] Lock record saved");
+    #endif
+    return true;
+}
+
+bool stateLockPersistPending(void) {
+    taskENTER_CRITICAL();
+    bool pending = s_lockPersistDirty;
+    taskEXIT_CRITICAL();
+    return pending;
+}
+
+bool stateLocksRestored(void) {
+    taskENTER_CRITICAL();
+    bool restored = s_locksRestored;
+    taskEXIT_CRITICAL();
+    return restored;
+}
+
 bool stateSave(void) {
-    // Prepare for sleep
+    // Uptime accounting for this wake. The counters themselves are not
+    // written to the Notecard; only lock and mode are.
     statePrepareForSleep();
 
-    // Calculate checksum
-    s_state.checksum = stateCalculateChecksum(&s_state);
+    bool persisted = statePersistLocks();
 
-    // Save to Notecard payload
-    // Note: This is a simplified version - actual implementation would
-    // use notecardConfigureSleep with the payload
-    bool success = notecardConfigureSleep(
+    // Arm ATTN sleep without attaching the state struct. The previous
+    // payload was the raw struct passed as a C string, which truncated
+    // at the first zero byte.
+    bool armed = notecardConfigureSleep(
         0,      // Sleep duration handled elsewhere
         false,  // Motion wake handled elsewhere
         false,  // Command wake handled elsewhere
-        (const uint8_t*)&s_state,
-        sizeof(s_state)
+        NULL,
+        0
     );
 
     #ifdef DEBUG_MODE
-    if (success) {
-        DEBUG_SERIAL.println("[State] Saved to Notecard payload");
+    if (armed) {
+        DEBUG_SERIAL.println("[State] Sleep armed");
     } else {
-        DEBUG_SERIAL.println("[State] Failed to save");
+        DEBUG_SERIAL.println("[State] Failed to arm sleep");
     }
     #endif
 
-    return success;
+    return persisted && armed;
 }
 
 bool stateIsWarmBoot(void) {
@@ -221,7 +288,10 @@ void stateUpdateLastPressure(float pressure) {
 
 void stateSetMode(OperatingMode mode) {
     taskENTER_CRITICAL();
-    s_state.currentMode = mode;
+    if (s_state.currentMode != mode) {
+        s_state.currentMode = mode;
+        lockPersistMarkDirty();
+    }
     taskEXIT_CRITICAL();
 }
 
@@ -297,9 +367,14 @@ float stateGetLastPressure(void) {
 
 void stateSetTransitLock(bool locked, OperatingMode previousMode) {
     taskENTER_CRITICAL();
+    bool changed = (s_state.transitLocked != locked);
     s_state.transitLocked = locked;
-    if (locked) {
+    if (locked && s_state.preTransitMode != previousMode) {
         s_state.preTransitMode = previousMode;
+        changed = true;
+    }
+    if (changed) {
+        lockPersistMarkDirty();
     }
     taskEXIT_CRITICAL();
 }
@@ -320,9 +395,14 @@ OperatingMode stateGetPreTransitMode(void) {
 
 void stateSetDemoLock(bool locked, OperatingMode previousMode) {
     taskENTER_CRITICAL();
+    bool changed = (s_state.demoLocked != locked);
     s_state.demoLocked = locked;
-    if (locked) {
+    if (locked && s_state.preDemoMode != previousMode) {
         s_state.preDemoMode = previousMode;
+        changed = true;
+    }
+    if (changed) {
+        lockPersistMarkDirty();
     }
     taskEXIT_CRITICAL();
 }

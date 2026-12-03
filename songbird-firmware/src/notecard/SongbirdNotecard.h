@@ -471,6 +471,37 @@ void notecardGetWakeReason(bool* timer, bool* motion, bool* command);
  */
 size_t notecardGetSleepPayload(uint8_t* buffer, size_t bufferSize);
 
+/**
+ * @brief Read the Notecard clock (card.time)
+ *
+ * Caller must hold I2C mutex.
+ *
+ * @param epochOut Receives UNIX seconds, or 0 if the Notecard has no time
+ * @return true if the request succeeded (epochOut may still be 0)
+ */
+bool notecardGetEpoch(uint32_t* epochOut);
+
+/**
+ * @brief Overwrite the single lock.dbx note with a lock/mode record
+ *
+ * Caller must hold I2C mutex. Uses notecardRequest().
+ *
+ * @param data Encoded record from lockPersistEncode()
+ * @param len Length of data
+ * @return true if the note was written
+ */
+bool notecardSaveLockRecord(const uint8_t* data, size_t len);
+
+/**
+ * @brief Read the lock.dbx note into buffer
+ *
+ * Copies at most bufferSize decoded bytes. Does not delete the note.
+ * Caller must hold I2C mutex.
+ *
+ * @return Decoded byte count, or 0 if there is no usable note
+ */
+size_t notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize);
+
 // =============================================================================
 // Error Handling
 // =============================================================================

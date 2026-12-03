@@ -1,0 +1,149 @@
+/**
+ * @file SongbirdLockPersist.cpp
+ * @brief Encode, decode, and staleness for the lock/mode record
+ *
+ * Songbird - Blues Sales Demo Device
+ * Copyright (c) 2025 Blues Inc.
+ */
+
+#include "SongbirdConfig.h"
+#include "SongbirdLockPersist.h"
+
+#include <string.h>
+
+static_assert(sizeof(LockPersistRecord) == 16, "lock record layout changed");
+static_assert(offsetof(LockPersistRecord, magic) == 0, "magic moved");
+static_assert(offsetof(LockPersistRecord, savedAtEpoch) == 4, "savedAt moved");
+static_assert(offsetof(LockPersistRecord, version) == 8, "version moved");
+
+static bool modeInRange(uint8_t mode) {
+    return mode <= (uint8_t)MODE_SLEEP;
+}
+
+size_t lockPersistEncode(uint8_t* dst, size_t dstSize, const LockPersistRecord* rec) {
+    if (dst == NULL || rec == NULL) {
+        return 0;
+    }
+    if (dstSize < sizeof(LockPersistRecord)) {
+        return 0;
+    }
+    if (rec->magic != LOCK_PERSIST_MAGIC || rec->version != LOCK_PERSIST_VERSION) {
+        return 0;
+    }
+    if (!modeInRange(rec->mode) ||
+        !modeInRange(rec->preTransitMode) ||
+        !modeInRange(rec->preDemoMode)) {
+        return 0;
+    }
+    if (rec->transitLocked > 1 || rec->demoLocked > 1) {
+        return 0;
+    }
+
+    LockPersistRecord tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.magic = LOCK_PERSIST_MAGIC;
+    tmp.version = LOCK_PERSIST_VERSION;
+    tmp.mode = rec->mode;
+    tmp.transitLocked = rec->transitLocked;
+    tmp.demoLocked = rec->demoLocked;
+    tmp.preTransitMode = rec->preTransitMode;
+    tmp.preDemoMode = rec->preDemoMode;
+    tmp.savedAtEpoch = rec->savedAtEpoch;
+    memcpy(dst, &tmp, sizeof(tmp));
+    return sizeof(tmp);
+}
+
+bool lockPersistDecode(const uint8_t* src, size_t srcLen, LockPersistRecord* out) {
+    if (src == NULL || out == NULL) {
+        return false;
+    }
+    // Truncated: do not read past src and do not touch out.
+    if (srcLen < sizeof(LockPersistRecord)) {
+        return false;
+    }
+
+    // Bounded copy. A longer buffer (a future note, or trailing junk) cannot
+    // write past this record.
+    LockPersistRecord rec;
+    memcpy(&rec, src, sizeof(rec));
+
+    if (rec.magic != LOCK_PERSIST_MAGIC) {
+        return false;
+    }
+    if (rec.version != LOCK_PERSIST_VERSION) {
+        return false;
+    }
+    if (!modeInRange(rec.mode) ||
+        !modeInRange(rec.preTransitMode) ||
+        !modeInRange(rec.preDemoMode)) {
+        return false;
+    }
+    if (rec.transitLocked > 1 || rec.demoLocked > 1) {
+        return false;
+    }
+
+    *out = rec;
+    return true;
+}
+
+bool lockPersistIsStale(uint32_t savedAtEpoch, uint32_t nowEpoch, uint32_t maxAgeSec) {
+    if (savedAtEpoch == 0 || nowEpoch == 0) {
+        return true;
+    }
+    if (nowEpoch < savedAtEpoch) {
+        return false;
+    }
+    return (nowEpoch - savedAtEpoch) > maxAgeSec;
+}
+
+size_t lockPersistHexEncode(const uint8_t* src, size_t srcLen, char* dst, size_t dstSize) {
+    static const char kHex[] = "0123456789abcdef";
+    if (src == NULL || dst == NULL) {
+        return 0;
+    }
+    if (dstSize == 0 || srcLen > (dstSize - 1) / 2) {
+        return 0;
+    }
+    for (size_t i = 0; i < srcLen; i++) {
+        dst[i * 2] = kHex[src[i] >> 4];
+        dst[i * 2 + 1] = kHex[src[i] & 0x0f];
+    }
+    dst[srcLen * 2] = '\0';
+    return srcLen * 2;
+}
+
+static int hexNibble(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+size_t lockPersistHexDecode(const char* hex, uint8_t* dst, size_t dstSize) {
+    if (hex == NULL || dst == NULL) {
+        return 0;
+    }
+    size_t hexLen = strlen(hex);
+    if (hexLen == 0 || (hexLen & 1u)) {
+        return 0;
+    }
+    size_t n = hexLen / 2;
+    if (n > dstSize) {
+        return 0;
+    }
+    for (size_t i = 0; i < n; i++) {
+        int hi = hexNibble(hex[i * 2]);
+        int lo = hexNibble(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return 0;
+        }
+        dst[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return n;
+}
