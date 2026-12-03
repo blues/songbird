@@ -59,6 +59,8 @@ export interface Device {
   humidity?: number;
   pressure?: number;
   voltage?: number;
+  // Unix seconds when the latest temperature/humidity/pressure sample was captured
+  telemetry_at?: number;
   // Latest location
   latitude?: number;
   longitude?: number;
