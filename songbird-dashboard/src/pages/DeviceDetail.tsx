@@ -45,6 +45,7 @@ import {
   getTemperatureUnit,
 } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
+import { FirmwareMessage, FirmwareVersionLabel } from '@/components/firmware/FirmwareVersionLabel';
 import type { Alert, HealthPoint, Journey, PowerPoint, TelemetryPoint } from '@/types';
 
 const alertTypeLabels: Record<string, string> = {
@@ -714,7 +715,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                             </div>
                             {event.text && (
                               <p className="text-sm mt-1 break-words text-muted-foreground">
-                                {event.text}
+                                <FirmwareMessage text={event.text} />
                               </p>
                             )}
                             <div className="flex items-center gap-3 mt-1 text-xs text-muted-foreground">
@@ -888,12 +889,22 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Firmware</dt>
-                  <dd>{device.firmware_version || '--'}</dd>
+                  <dd>
+                    {device.firmware_version ? (
+                      <FirmwareVersionLabel value={device.firmware_version} />
+                    ) : (
+                      '--'
+                    )}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Notecard</dt>
                   <dd>
-                    {device.notecard_version || '--'}
+                    {device.notecard_version ? (
+                      <FirmwareVersionLabel value={device.notecard_version} noun="Notecard" />
+                    ) : (
+                      '--'
+                    )}
                     {device.notecard_sku && <span className="text-muted-foreground ml-1">({device.notecard_sku})</span>}
                   </dd>
                 </div>
