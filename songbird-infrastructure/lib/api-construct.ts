@@ -31,6 +31,7 @@ export interface ApiConstructProps {
   locationsTable: dynamodb.Table;
   deviceAliasesTable: dynamodb.Table;
   auditTable: dynamodb.Table;
+  idempotencyTable: dynamodb.Table;
   userPool: cognito.UserPool;
   userPoolClient: cognito.UserPoolClient;
   notehubProjectUid: string;
@@ -345,6 +346,7 @@ export class ApiConstruct extends Construct {
         JOURNEYS_TABLE: props.journeysTable.tableName,
         LOCATIONS_TABLE: props.locationsTable.tableName,
         DEVICE_ALIASES_TABLE: props.deviceAliasesTable.tableName,
+        IDEMPOTENCY_TABLE: props.idempotencyTable.tableName,
         INGEST_SECRET_ARN: ingestSecret.secretArn,
         INGEST_SECRET_HEADER: 'x-songbird-ingest-secret',
       },
@@ -359,6 +361,7 @@ export class ApiConstruct extends Construct {
     props.journeysTable.grantReadWriteData(ingestFunction);
     props.locationsTable.grantReadWriteData(ingestFunction);
     props.deviceAliasesTable.grantReadWriteData(ingestFunction);
+    props.idempotencyTable.grantReadWriteData(ingestFunction);
     ingestSecret.grantRead(ingestFunction);
 
     // Mapbox API Token Secret (for map matching)

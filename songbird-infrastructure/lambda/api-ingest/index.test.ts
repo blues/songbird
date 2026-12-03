@@ -8,7 +8,7 @@
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
-import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEvent } from 'aws-lambda';
@@ -33,12 +33,14 @@ beforeEach(() => {
   ddbMock.reset();
   snsMock.reset();
   secretsMock.reset();
+  vi.mocked(handleDeviceAlias).mockReset();
   vi.mocked(handleDeviceAlias).mockResolvedValue({ isNewDevice: false, isSwap: false });
   // Default: no existing device state, no unacknowledged alerts
   ddbMock.on(GetCommand).resolves({ Item: undefined });
   ddbMock.on(QueryCommand).resolves({ Items: [] });
   ddbMock.on(PutCommand).resolves({});
   ddbMock.on(UpdateCommand).resolves({});
+  ddbMock.on(DeleteCommand).resolves({});
   snsMock.on(PublishCommand).resolves({});
   // Secrets Manager returns the expected ingest shared secret.
   secretsMock.on(GetSecretValueCommand).resolves({ SecretString: INGEST_SECRET });
@@ -99,6 +101,8 @@ describe('handler - shared-secret authentication (C2)', () => {
     // No DynamoDB writes should have occurred.
     expect(ddbMock.commandCalls(PutCommand).length).toBe(0);
     expect(ddbMock.commandCalls(UpdateCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(DeleteCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(GetCommand).length).toBe(0);
     expect(vi.mocked(handleDeviceAlias)).not.toHaveBeenCalled();
   });
 
@@ -109,6 +113,9 @@ describe('handler - shared-secret authentication (C2)', () => {
 
     expect(result.statusCode).toBe(401);
     expect(ddbMock.commandCalls(PutCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(UpdateCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(DeleteCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(GetCommand).length).toBe(0);
     expect(vi.mocked(handleDeviceAlias)).not.toHaveBeenCalled();
   });
 
@@ -160,6 +167,298 @@ describe('handler - request validation', () => {
     const result = await handler(event);
     expect(result.statusCode).toBe(200);
     expect(JSON.parse(result.body).status).toBe('ok');
+  });
+});
+
+// IngestFunction timeout is 30s (lib/api-construct.ts). The claim lease is that
+// timeout plus a 30s margin. Tests assert the handler uses this value rather
+// than importing it, so a silent lease change fails here.
+const EXPECTED_CLAIM_LEASE_MS = 30_000 + 30_000;
+const IDEMPOTENCY_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+function conditionalCheckFailed(): Error {
+  const error: any = new Error('The conditional request failed');
+  error.name = 'ConditionalCheckFailedException';
+  return error;
+}
+
+function dataPuts() {
+  return ddbMock.commandCalls(PutCommand).filter(
+    c => c.args[0].input.TableName !== process.env.IDEMPOTENCY_TABLE
+  );
+}
+
+/**
+ * In-memory idempotency table. The conditional put matches the handler:
+ * succeed when the id is absent, or when the row is pending and claimedAt is
+ * older than :staleCutoff. Complete and fresh-pending rows reject the put.
+ */
+function installIdempotencyStore(options?: {
+  initial?: Record<string, any> | null;
+  failComplete?: boolean;
+  failDelete?: boolean;
+}) {
+  const items = new Map<string, Record<string, any>>();
+  if (options?.initial?.event_id) {
+    items.set(options.initial.event_id, { ...options.initial });
+  }
+
+  ddbMock.on(PutCommand).callsFake((input: any) => {
+    if (input.TableName !== process.env.IDEMPOTENCY_TABLE) {
+      return Promise.resolve({});
+    }
+    const existing = items.get(input.Item.event_id);
+    const values = input.ExpressionAttributeValues ?? {};
+    const allowed =
+      !existing ||
+      (existing.status === values[':pending'] && existing.claimedAt < values[':staleCutoff']);
+    if (!allowed) {
+      return Promise.reject(conditionalCheckFailed());
+    }
+    items.set(input.Item.event_id, { ...input.Item });
+    return Promise.resolve({});
+  });
+
+  ddbMock.on(GetCommand).callsFake((input: any) => {
+    if (input.TableName === process.env.IDEMPOTENCY_TABLE) {
+      const item = items.get(input.Key.event_id);
+      return Promise.resolve({ Item: item ? { ...item } : undefined });
+    }
+    return Promise.resolve({ Item: undefined });
+  });
+
+  ddbMock.on(UpdateCommand).callsFake((input: any) => {
+    if (input.TableName !== process.env.IDEMPOTENCY_TABLE) {
+      return Promise.resolve({});
+    }
+    if (options?.failComplete) {
+      return Promise.reject(new Error('complete failed'));
+    }
+    const existing = items.get(input.Key.event_id);
+    const values = input.ExpressionAttributeValues ?? {};
+    if (
+      !existing ||
+      existing.status !== values[':pending'] ||
+      existing.claimedAt !== values[':claimedAt']
+    ) {
+      return Promise.reject(conditionalCheckFailed());
+    }
+    existing.status = values[':complete'];
+    existing.completedAt = values[':now'];
+    return Promise.resolve({});
+  });
+
+  ddbMock.on(DeleteCommand).callsFake((input: any) => {
+    if (input.TableName !== process.env.IDEMPOTENCY_TABLE) {
+      return Promise.resolve({});
+    }
+    if (options?.failDelete) {
+      return Promise.reject(new Error('delete failed'));
+    }
+    const existing = items.get(input.Key.event_id);
+    const values = input.ExpressionAttributeValues ?? {};
+    if (
+      !existing ||
+      existing.status !== values[':pending'] ||
+      existing.claimedAt !== values[':claimedAt']
+    ) {
+      return Promise.reject(conditionalCheckFailed());
+    }
+    items.delete(input.Key.event_id);
+    return Promise.resolve({});
+  });
+
+  return items;
+}
+
+describe('handler - idempotency (H9)', () => {
+  it('claims the Notehub event id as pending with a lease the timeout cannot outlive', async () => {
+    const event = makeEvent(makeNotehubEvent({ event: 'dev:1234#track.qo#42' }));
+    const result = await handler(event);
+
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ok');
+
+    const claim = ddbMock.commandCalls(PutCommand).find(
+      c => c.args[0].input.TableName === process.env.IDEMPOTENCY_TABLE
+    );
+    expect(claim).toBeDefined();
+    const item = claim!.args[0].input.Item!;
+    expect(item.event_id).toBe('dev:1234#track.qo#42');
+    expect(item.status).toBe('pending');
+    expect(item.ttl).toBe(Math.floor(item.claimedAt / 1000) + IDEMPOTENCY_TTL_SECONDS);
+    expect(claim!.args[0].input.ConditionExpression).toBe(
+      'attribute_not_exists(event_id) OR (#status = :pending AND claimedAt < :staleCutoff)'
+    );
+    expect(claim!.args[0].input.ExpressionAttributeNames).toEqual({ '#status': 'status' });
+    expect(claim!.args[0].input.ExpressionAttributeValues[':pending']).toBe('pending');
+    expect(item.claimedAt - claim!.args[0].input.ExpressionAttributeValues[':staleCutoff'])
+      .toBe(EXPECTED_CLAIM_LEASE_MS);
+
+    const complete = ddbMock.commandCalls(UpdateCommand).find(
+      c => c.args[0].input.TableName === process.env.IDEMPOTENCY_TABLE
+    );
+    expect(complete).toBeDefined();
+    expect(complete!.args[0].input.UpdateExpression).toContain('#status = :complete');
+    expect(complete!.args[0].input.ExpressionAttributeValues[':complete']).toBe('complete');
+    expect(complete!.args[0].input.ExpressionAttributeValues[':claimedAt']).toBe(item.claimedAt);
+    expect(complete!.args[0].input.ConditionExpression).toContain('#status = :pending');
+    expect(complete!.args[0].input.ConditionExpression).toContain('claimedAt = :claimedAt');
+  });
+
+  it('returns 500 when a write fails after the claim, then reprocesses on retry', async () => {
+    const items = installIdempotencyStore();
+    vi.mocked(handleDeviceAlias).mockRejectedValueOnce(new Error('alias failed'));
+
+    const event = makeEvent(makeNotehubEvent({ event: 'dev:1234#track.qo#fail' }));
+    const first = await handler(event);
+
+    expect(first.statusCode).toBe(500);
+    expect(dataPuts()).toHaveLength(0);
+    expect(items.has('dev:1234#track.qo#fail')).toBe(false);
+
+    const release = ddbMock.commandCalls(DeleteCommand).find(
+      c => c.args[0].input.TableName === process.env.IDEMPOTENCY_TABLE
+    );
+    expect(release).toBeDefined();
+    expect(release!.args[0].input.ConditionExpression).toBe(
+      '#status = :pending AND claimedAt = :claimedAt'
+    );
+    expect(release!.args[0].input.ExpressionAttributeValues[':pending']).toBe('pending');
+    expect(release!.args[0].input.Key).toEqual({ event_id: 'dev:1234#track.qo#fail' });
+
+    const second = await handler(event);
+    expect(second.statusCode).toBe(200);
+    expect(JSON.parse(second.body).status).toBe('ok');
+    expect(dataPuts().length).toBeGreaterThan(0);
+    expect(items.get('dev:1234#track.qo#fail')?.status).toBe('complete');
+  });
+
+  it('still returns 500 when releasing the pending claim fails', async () => {
+    const items = installIdempotencyStore({ failDelete: true });
+    vi.mocked(handleDeviceAlias).mockRejectedValueOnce(new Error('alias failed'));
+
+    const event = makeEvent(makeNotehubEvent({ event: 'dev:1234#track.qo#release-fail' }));
+    const result = await handler(event);
+
+    expect(result.statusCode).toBe(500);
+    expect(JSON.parse(result.body).error).toBe('Internal server error');
+    expect(items.get('dev:1234#track.qo#release-fail')?.status).toBe('pending');
+    expect(dataPuts()).toHaveLength(0);
+  });
+
+  it('acks a completed duplicate with 200 and does not write', async () => {
+    const eventId = 'dev:1234#track.qo#done';
+    installIdempotencyStore({
+      initial: {
+        event_id: eventId,
+        status: 'complete',
+        claimedAt: Date.now() - 10_000,
+        ttl: Math.floor(Date.now() / 1000) + IDEMPOTENCY_TTL_SECONDS,
+      },
+    });
+
+    const result = await handler(makeEvent(makeNotehubEvent({ event: eventId })));
+
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body)).toEqual({ status: 'duplicate', event: eventId });
+    expect(dataPuts()).toHaveLength(0);
+    expect(vi.mocked(handleDeviceAlias)).not.toHaveBeenCalled();
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+
+  it('returns 409 for a fresh pending claim and does not write', async () => {
+    const eventId = 'dev:1234#track.qo#inflight';
+    installIdempotencyStore({
+      initial: {
+        event_id: eventId,
+        status: 'pending',
+        claimedAt: Date.now(),
+        ttl: Math.floor(Date.now() / 1000) + IDEMPOTENCY_TTL_SECONDS,
+      },
+    });
+
+    const result = await handler(makeEvent(makeNotehubEvent({ event: eventId })));
+
+    expect(result.statusCode).toBe(409);
+    expect(result.statusCode).toBeGreaterThanOrEqual(400);
+    expect(JSON.parse(result.body)).toEqual({ status: 'in_flight', event: eventId });
+    expect(dataPuts()).toHaveLength(0);
+    expect(vi.mocked(handleDeviceAlias)).not.toHaveBeenCalled();
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+
+  it('does not ack 200 when the conditional check fails and the row is gone', async () => {
+    ddbMock.on(PutCommand).callsFake((input: any) => {
+      if (input.TableName === process.env.IDEMPOTENCY_TABLE) {
+        return Promise.reject(conditionalCheckFailed());
+      }
+      return Promise.resolve({});
+    });
+
+    const result = await handler(makeEvent(makeNotehubEvent({ event: 'dev:1234#track.qo#missing' })));
+
+    expect(result.statusCode).toBe(409);
+    expect(JSON.parse(result.body).status).toBe('in_flight');
+    expect(dataPuts()).toHaveLength(0);
+    expect(vi.mocked(handleDeviceAlias)).not.toHaveBeenCalled();
+  });
+
+  it('reprocesses a stale pending claim', async () => {
+    const eventId = 'dev:1234#track.qo#stale';
+    const items = installIdempotencyStore({
+      initial: {
+        event_id: eventId,
+        status: 'pending',
+        claimedAt: Date.now() - EXPECTED_CLAIM_LEASE_MS - 5_000,
+        ttl: Math.floor(Date.now() / 1000) + IDEMPOTENCY_TTL_SECONDS,
+      },
+    });
+
+    const result = await handler(makeEvent(makeNotehubEvent({ event: eventId })));
+
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ok');
+    expect(dataPuts().length).toBeGreaterThan(0);
+    expect(vi.mocked(handleDeviceAlias)).toHaveBeenCalled();
+    expect(items.get(eventId)?.status).toBe('complete');
+    expect(items.get(eventId)?.claimedAt).toBeGreaterThan(Date.now() - EXPECTED_CLAIM_LEASE_MS);
+  });
+
+  it('still returns 200 when marking the claim complete fails', async () => {
+    const eventId = 'dev:1234#track.qo#complete-fail';
+    const items = installIdempotencyStore({ failComplete: true });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const result = await handler(makeEvent(makeNotehubEvent({ event: eventId })));
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body).status).toBe('ok');
+      expect(dataPuts().length).toBeGreaterThan(0);
+      expect(items.get(eventId)?.status).toBe('pending');
+      expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+      expect(errSpy.mock.calls.some(call => String(call[0]).includes('not marked complete'))).toBe(true);
+
+      const writesAfterFirst = dataPuts().length;
+      const retry = await handler(makeEvent(makeNotehubEvent({ event: eventId })));
+      expect(retry.statusCode).toBe(409);
+      expect(JSON.parse(retry.body).status).toBe('in_flight');
+      expect(dataPuts()).toHaveLength(writesAfterFirst);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('returns 200 (ignored) for permanently-malformed JSON input', async () => {
+    const event = makeEvent(null);
+    event.body = '{ not valid json';
+
+    const result = await handler(event);
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ignored');
+    expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
+    expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
   });
 });
 
@@ -715,11 +1014,14 @@ describe('handler - mode change tracking', () => {
 });
 
 describe('handler - error handling', () => {
-  it('returns 500 on unexpected errors', async () => {
+  it('returns 200 (ignored) for permanently-malformed JSON body (H9)', async () => {
+    // Malformed JSON can never succeed on retry, so acknowledge with 200 so
+    // Notehub stops redelivering it.
     const event = makeEvent('invalid json{{{');
     event.body = 'invalid json{{{';
 
     const result = await handler(event);
-    expect(result.statusCode).toBe(500);
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ignored');
   });
 });

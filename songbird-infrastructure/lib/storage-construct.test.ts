@@ -12,8 +12,8 @@ describe('StorageConstruct', () => {
   });
   const template = Template.fromStack(stack);
 
-  it('creates exactly 8 DynamoDB tables', () => {
-    template.resourceCountIs('AWS::DynamoDB::Table', 8);
+  it('creates exactly 9 DynamoDB tables', () => {
+    template.resourceCountIs('AWS::DynamoDB::Table', 9);
   });
 
   it('creates devices table with correct key schema and billing mode', () => {
@@ -100,6 +100,20 @@ describe('StorageConstruct', () => {
     });
   });
 
+  it('creates ingest idempotency table keyed by Notehub event id', () => {
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'songbird-ingest-idempotency',
+      KeySchema: [
+        { AttributeName: 'event_id', KeyType: 'HASH' },
+      ],
+      BillingMode: 'PAY_PER_REQUEST',
+      TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
+      PointInTimeRecoverySpecification: {
+        PointInTimeRecoveryEnabled: true,
+      },
+    });
+  });
+
   it('enables TTL on telemetry, alerts, journeys, locations, and audit tables', () => {
     const ttlSpec = { TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true } };
 
@@ -159,7 +173,7 @@ describe('StorageConstruct', () => {
     });
   });
 
-  it('enables PITR on all 8 stateful tables', () => {
+  it('enables PITR on all 9 stateful tables', () => {
     template.resourcePropertiesCountIs(
       'AWS::DynamoDB::Table',
       {
@@ -167,13 +181,13 @@ describe('StorageConstruct', () => {
           PointInTimeRecoveryEnabled: true,
         },
       },
-      8,
+      9,
     );
   });
 
   it('retains all tables by default (no demoMode) to survive stack deletion', () => {
     const tables = template.findResources('AWS::DynamoDB::Table');
-    expect(Object.keys(tables)).toHaveLength(8);
+    expect(Object.keys(tables)).toHaveLength(9);
     for (const table of Object.values(tables)) {
       expect(table.DeletionPolicy).toBe('Retain');
       expect(table.UpdateReplacePolicy).toBe('Retain');
@@ -190,7 +204,7 @@ describe('StorageConstruct', () => {
     });
     const demoTemplate = Template.fromStack(demoStack);
     const tables = demoTemplate.findResources('AWS::DynamoDB::Table');
-    expect(Object.keys(tables)).toHaveLength(8);
+    expect(Object.keys(tables)).toHaveLength(9);
     for (const table of Object.values(tables)) {
       expect(table.DeletionPolicy).toBe('Delete');
     }

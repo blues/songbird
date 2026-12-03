@@ -33,6 +33,7 @@ function synthApiTemplate(overrides: Partial<ApiConstructProps> = {}): Template 
     locationsTable: storage.locationsTable,
     deviceAliasesTable: storage.deviceAliasesTable,
     auditTable: storage.auditTable,
+    idempotencyTable: storage.idempotencyTable,
     userPool: auth.userPool,
     userPoolClient: auth.userPoolClient,
     notehubProjectUid: 'app:test-uid',
@@ -95,6 +96,22 @@ describe('ApiConstruct - H8 Mapbox token handling', () => {
       Environment: {
         Variables: Match.objectLike({
           MAPBOX_SECRET_ARN: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  it('wires ingest with the shared secret and the idempotency table', () => {
+    // Timeout is the floor for the ingest claim lease
+    // (INGEST_FUNCTION_TIMEOUT_MS in lambda/api-ingest/index.ts).
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'songbird-api-ingest',
+      Timeout: 30,
+      Environment: {
+        Variables: Match.objectLike({
+          IDEMPOTENCY_TABLE: Match.anyValue(),
+          INGEST_SECRET_ARN: Match.anyValue(),
+          INGEST_SECRET_HEADER: 'x-songbird-ingest-secret',
         }),
       },
     });
