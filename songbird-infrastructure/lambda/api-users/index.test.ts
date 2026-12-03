@@ -20,7 +20,7 @@ import {
   AdminConfirmSignUpCommand,
   ListGroupsCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
-import { DynamoDBDocumentClient, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, QueryCommand, ScanCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 
 import { handler } from './index';
 
@@ -161,7 +161,7 @@ describe('API Users Lambda', () => {
         Groups: [{ GroupName: 'Sales' }],
       });
 
-      ddbMock.on(ScanCommand).resolves({
+      ddbMock.on(QueryCommand).resolves({
         Items: [{ device_uid: 'dev:abc123' }],
       });
 
@@ -328,8 +328,8 @@ describe('API Users Lambda', () => {
         User: { Username: 'alice@test.com', UserStatus: 'FORCE_CHANGE_PASSWORD' },
       });
       cognitoMock.on(AdminAddUserToGroupCommand).resolves({});
-      // ScanCommand for getDevicesAssignedToUser (no existing devices)
-      ddbMock.on(ScanCommand).resolves({ Items: [] });
+      // QueryCommand for getDevicesAssignedToUser (no existing devices)
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
       ddbMock.on(UpdateCommand).resolves({});
 
       const event = makeEvent({
@@ -429,8 +429,8 @@ describe('API Users Lambda', () => {
           { Name: 'name', Value: 'Alice' },
         ],
       });
-      // ScanCommand for existing assigned devices (none)
-      ddbMock.on(ScanCommand).resolves({ Items: [] });
+      // QueryCommand for existing assigned devices (none)
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
       ddbMock.on(UpdateCommand).resolves({});
 
       const event = makeEvent({
@@ -461,7 +461,7 @@ describe('API Users Lambda', () => {
           { Name: 'name', Value: 'Alice' },
         ],
       });
-      ddbMock.on(ScanCommand).resolves({
+      ddbMock.on(QueryCommand).resolves({
         Items: [{ device_uid: 'dev:old-device' }],
       });
       ddbMock.on(UpdateCommand).resolves({});
@@ -519,7 +519,7 @@ describe('API Users Lambda', () => {
       cognitoMock.on(AdminDeleteUserCommand).resolves({});
 
       // User has two assigned devices
-      ddbMock.on(ScanCommand).resolves({
+      ddbMock.on(QueryCommand).resolves({
         Items: [
           { device_uid: 'dev:device1' },
           { device_uid: 'dev:device2' },
@@ -556,7 +556,7 @@ describe('API Users Lambda', () => {
         ],
       });
       cognitoMock.on(AdminDeleteUserCommand).resolves({});
-      ddbMock.on(ScanCommand).resolves({ Items: [] });
+      ddbMock.on(QueryCommand).resolves({ Items: [] });
 
       const event = makeEvent({
         rawPath: '/v1/users/user-1',
@@ -575,6 +575,300 @@ describe('API Users Lambda', () => {
       // No UpdateCommand calls for device unassignment
       const updateCalls = ddbMock.commandCalls(UpdateCommand);
       expect(updateCalls).toHaveLength(0);
+    });
+  });
+
+  describe('getDevicesAssignedToUser', () => {
+    function namedError(name: string, message: string): Error {
+      const error = new Error(message);
+      error.name = name;
+      return error;
+    }
+
+    function getUserEvent() {
+      return makeEvent({
+        rawPath: '/v1/users/user-1',
+        pathParameters: { userId: 'user-1' },
+        requestContext: {
+          http: { method: 'GET', path: '/v1/users/user-1' },
+          authorizer: {
+            jwt: { claims: { 'cognito:groups': 'Admin', email: 'admin@test.com' } },
+          },
+        },
+      });
+    }
+
+    function stubGetUser() {
+      cognitoMock.on(AdminGetUserCommand).resolves({
+        Username: 'user-1',
+        UserAttributes: [
+          { Name: 'email', Value: 'alice@test.com' },
+          { Name: 'name', Value: 'Alice' },
+        ],
+        UserStatus: 'CONFIRMED',
+        UserCreateDate: new Date('2025-01-01T00:00:00Z'),
+      });
+      cognitoMock.on(AdminListGroupsForUserCommand).resolves({
+        Groups: [{ GroupName: 'Sales' }],
+      });
+    }
+
+    it('falls back to a paginated Scan when the GSI is backfilling', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'Cannot read from backfilling global secondary index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand)
+        .resolvesOnce({
+          Items: [{ device_uid: 'dev:page-1' }],
+          LastEvaluatedKey: { device_uid: 'dev:page-1' },
+        })
+        .resolvesOnce({
+          Items: [{ device_uid: 'dev:page-2' }],
+        });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        const result = await handler(getUserEvent());
+
+        expect(result.statusCode).toBe(200);
+        expect(JSON.parse(result.body as string).assigned_devices).toEqual([
+          'dev:page-1',
+          'dev:page-2',
+        ]);
+
+        const scans = ddbMock.commandCalls(ScanCommand);
+        expect(scans).toHaveLength(2);
+        expect(scans[0].args[0].input).toMatchObject({
+          TableName: process.env.DEVICES_TABLE,
+          FilterExpression: 'assigned_to = :email',
+          ExpressionAttributeValues: { ':email': 'alice@test.com' },
+          ProjectionExpression: 'device_uid',
+        });
+        expect(scans[0].args[0].input.ExclusiveStartKey).toBeUndefined();
+        expect(scans[1].args[0].input.ExclusiveStartKey).toEqual({ device_uid: 'dev:page-1' });
+
+        const fallbackWarnings = warn.mock.calls.filter((call) =>
+          String(call[0]).includes('assigned-to-index unavailable'),
+        );
+        expect(fallbackWarnings).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('falls back to Scan when the index does not exist yet', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ResourceNotFoundException',
+        'Requested resource not found: Index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand).resolves({
+        Items: [{ device_uid: 'dev:assigned' }],
+      });
+
+      const result = await handler(getUserEvent());
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body as string).assigned_devices).toEqual(['dev:assigned']);
+      expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(1);
+    });
+
+    it('falls back when ValidationException says the index is not yet available', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'The table does not have the specified index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand).resolves({
+        Items: [{ device_uid: 'dev:pending-index' }],
+      });
+
+      const result = await handler(getUserEvent());
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body as string).assigned_devices).toEqual(['dev:pending-index']);
+    });
+
+    it('propagates ValidationExceptions that are not an unavailable index', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'Invalid KeyConditionExpression: Syntax error',
+      ));
+      ddbMock.on(ScanCommand).resolves({ Items: [{ device_uid: 'dev:should-not-read' }] });
+
+      const result = await handler(getUserEvent());
+
+      expect(result.statusCode).toBe(500);
+      expect(JSON.parse(result.body as string).error).toContain('Invalid KeyConditionExpression');
+      expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(0);
+    });
+
+    it('propagates other query errors', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'AccessDeniedException',
+        'User is not authorized to perform dynamodb:Query',
+      ));
+
+      const result = await handler(getUserEvent());
+
+      expect(result.statusCode).toBe(500);
+      expect(JSON.parse(result.body as string).error).toContain('not authorized');
+      expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(0);
+    });
+
+    it('follows Query LastEvaluatedKey and returns every page', async () => {
+      stubGetUser();
+      ddbMock.on(QueryCommand)
+        .resolvesOnce({
+          Items: [{ device_uid: 'dev:page-1' }],
+          LastEvaluatedKey: { device_uid: 'dev:page-1', assigned_to: 'alice@test.com' },
+        })
+        .resolvesOnce({
+          Items: [{ device_uid: 'dev:page-2' }],
+        });
+
+      const result = await handler(getUserEvent());
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body as string).assigned_devices).toEqual([
+        'dev:page-1',
+        'dev:page-2',
+      ]);
+
+      const queries = ddbMock.commandCalls(QueryCommand);
+      expect(queries).toHaveLength(2);
+      expect(queries[0].args[0].input).toMatchObject({
+        IndexName: 'assigned-to-index',
+        KeyConditionExpression: 'assigned_to = :email',
+        ExpressionAttributeValues: { ':email': 'alice@test.com' },
+        ProjectionExpression: 'device_uid',
+      });
+      expect(queries[0].args[0].input.ExclusiveStartKey).toBeUndefined();
+      expect(queries[1].args[0].input.ExclusiveStartKey).toEqual({
+        device_uid: 'dev:page-1',
+        assigned_to: 'alice@test.com',
+      });
+      expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(0);
+    });
+
+    it('logs the Scan fallback warning once per invocation', async () => {
+      cognitoMock.on(ListUsersCommand).resolves({
+        Users: [
+          {
+            Username: 'user-1',
+            Attributes: [
+              { Name: 'email', Value: 'alice@test.com' },
+              { Name: 'name', Value: 'Alice' },
+            ],
+            UserStatus: 'CONFIRMED',
+            UserCreateDate: new Date('2025-01-01T00:00:00Z'),
+          },
+          {
+            Username: 'user-2',
+            Attributes: [
+              { Name: 'email', Value: 'bob@test.com' },
+              { Name: 'name', Value: 'Bob' },
+            ],
+            UserStatus: 'CONFIRMED',
+            UserCreateDate: new Date('2025-01-02T00:00:00Z'),
+          },
+        ],
+      });
+      cognitoMock.on(AdminListGroupsForUserCommand).resolves({
+        Groups: [{ GroupName: 'Sales' }],
+      });
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'Cannot read from backfilling global secondary index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand).callsFake((input: { ExpressionAttributeValues?: Record<string, string> }) => {
+        const email = input.ExpressionAttributeValues?.[':email'];
+        return Promise.resolve({
+          Items: [{ device_uid: email === 'bob@test.com' ? 'dev:bob' : 'dev:alice' }],
+        });
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      try {
+        const result = await handler(makeEvent({
+          queryStringParameters: { include_devices: 'true' },
+        }));
+
+        expect(result.statusCode).toBe(200);
+        const users = JSON.parse(result.body as string).users;
+        expect(users[0].assigned_devices).toEqual(['dev:alice']);
+        expect(users[1].assigned_devices).toEqual(['dev:bob']);
+        expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(2);
+        expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(2);
+
+        const fallbackWarnings = warn.mock.calls.filter((call) =>
+          String(call[0]).includes('assigned-to-index unavailable'),
+        );
+        expect(fallbackWarnings).toHaveLength(1);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('redacts the Authorization JWT while the backfill Scan fallback warns once per invocation', async () => {
+      const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.super-secret-payload.sig';
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'Cannot read from backfilling global secondary index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand).resolves({
+        Items: [{ device_uid: 'dev:assigned' }],
+      });
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const event = makeEvent({
+        rawPath: '/v1/users/user-1',
+        pathParameters: { userId: 'user-1' },
+        headers: { Authorization: `Bearer ${jwt}` },
+        requestContext: {
+          http: { method: 'GET', path: '/v1/users/user-1' },
+          authorizer: {
+            jwt: { claims: { 'cognito:groups': 'Admin', email: 'admin@test.com' } },
+          },
+        },
+      });
+
+      try {
+        const first = await handler(event);
+        const second = await handler(event);
+
+        expect(first.statusCode).toBe(200);
+        expect(second.statusCode).toBe(200);
+        expect(JSON.parse(first.body as string).assigned_devices).toEqual(['dev:assigned']);
+        expect(JSON.parse(second.body as string).assigned_devices).toEqual(['dev:assigned']);
+
+        const logged = log.mock.calls.map((args) => args.map((part) => String(part)).join(' ')).join('\n');
+        expect(logged).not.toContain(jwt);
+        expect(logged).not.toContain('super-secret-payload');
+        expect(logged).toContain('[REDACTED]');
+        expect(logged).toContain('/v1/users/user-1');
+
+        const fallbackWarnings = warn.mock.calls.filter((call) =>
+          String(call[0]).includes('assigned-to-index unavailable'),
+        );
+        expect(fallbackWarnings).toHaveLength(2);
+        expect(String(fallbackWarnings[0][0])).toContain(
+          'Cannot read from backfilling global secondary index: assigned-to-index',
+        );
+        expect(fallbackWarnings.map((call) => String(call[0])).join('\n')).not.toContain(jwt);
+
+        expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(2);
+        expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(2);
+      } finally {
+        log.mockRestore();
+        warn.mockRestore();
+      }
     });
   });
 

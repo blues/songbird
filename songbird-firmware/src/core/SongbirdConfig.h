@@ -253,6 +253,29 @@ typedef enum {
 #define PVD_SHUTDOWN_NOTE_TIMEOUT_MS 4000  // ms total deadline for draining notes
 #define PVD_QUEUE_DRAIN_LIMIT        3      // Max queued notes to flush before forced sleep
 
+// Independent watchdog (IWDG) nominal timeout at 32 kHz LSI, prescaler 256.
+// Both the STM32L433 (±5%) and the STM32U575 (DS13737 Table 84, undivided
+// LSI characterized up to 33.6 kHz) put the fast end near 24.8 s.
+// note-c's default request segment is 30 s and does not fit in that window.
+// Songbird leaves that default alone. The I2C wait polls through NoteDelayMs,
+// and the longest gap between those kicks is one 1000 ms library delay plus
+// one 100 ms Wire timeout, about 1.1 s.
+//
+// Cygnet's long sleep is Notecard ATTN power-gating: host VDD is removed, so
+// the IWDG stops with the core. Rev A stays powered and idles in Stop 2 for
+// at most LP_MAX_STOP_TICKS (2 s). That slice is far under this window, and
+// the U5 factory option byte leaves the counter running in Stop. This
+// driver does not program option bytes.
+#define WATCHDOG_TIMEOUT_MS          26000  // ~26 seconds at nominal LSI
+
+// MainTask, and the PVD low-voltage spin, stop kicking when any task's last
+// heartbeat is older than this. A task blocked in requestAndResponse is
+// beaten by the Notecard delay hook on every poll, so this does not have to
+// cover a whole 30 s segment. It is longer than a sliced wait
+// (WATCHDOG_LIVENESS_SLICE_MS) and shorter than the fast-LSI window.
+#define WATCHDOG_LIVENESS_PERIOD_MS  15000
+#define WATCHDOG_LIVENESS_SLICE_MS   1000
+
 // =============================================================================
 // Task Intervals (milliseconds)
 // =============================================================================

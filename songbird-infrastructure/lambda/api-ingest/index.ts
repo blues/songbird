@@ -6,12 +6,15 @@
  */
 
 import { randomUUID } from 'crypto';
+import { timingSafeEqual } from 'crypto';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand, GetCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, UpdateCommand, QueryCommand, GetCommand, DeleteCommand } from '@aws-sdk/lib-dynamodb';
 import { SNSClient, PublishCommand } from '@aws-sdk/client-sns';
+import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { handleDeviceAlias } from '../shared/device-lookup';
-import { ACKNOWLEDGED } from '../shared/constants';
+import { ACKNOWLEDGED, computeAckShard } from '../shared/constants';
+import { safeStringify } from '../shared/utils';
 
 // Initialize clients
 const ddbClient = new DynamoDBClient({});
@@ -21,6 +24,7 @@ const docClient = DynamoDBDocumentClient.from(ddbClient, {
   },
 });
 const snsClient = new SNSClient({});
+const secretsClient = new SecretsManagerClient({});
 
 // Environment variables
 const TELEMETRY_TABLE = process.env.TELEMETRY_TABLE!;
@@ -30,6 +34,109 @@ const ALERTS_TABLE = process.env.ALERTS_TABLE!;
 const ALERT_TOPIC_ARN = process.env.ALERT_TOPIC_ARN!;
 const JOURNEYS_TABLE = process.env.JOURNEYS_TABLE!;
 const LOCATIONS_TABLE = process.env.LOCATIONS_TABLE!;
+const IDEMPOTENCY_TABLE = process.env.IDEMPOTENCY_TABLE!;
+
+// songbird-api-ingest timeout is 30s (IngestFunction in lib/api-construct.ts).
+// The claim lease must outlive that timeout so a concurrent Notehub delivery
+// cannot steal a pending row while the owning invocation is still running.
+// The extra 30s covers the gap between the timeout firing and the invocation
+// actually stopping, plus modest clock skew between Lambdas.
+const INGEST_FUNCTION_TIMEOUT_MS = 30_000;
+const CLAIM_LEASE_MARGIN_MS = 30_000;
+const CLAIM_LEASE_MS = INGEST_FUNCTION_TIMEOUT_MS + CLAIM_LEASE_MARGIN_MS;
+const IDEMPOTENCY_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+// Another delivery holds a fresh pending claim. Non-2xx so Notehub retries
+// after the owner finishes (or the lease expires), instead of acking success.
+const CLAIM_IN_FLIGHT_STATUS = 409;
+
+// Shared-secret authentication for the ingest endpoint.
+// Notehub HTTP routes cannot present a Cognito JWT, so we require a
+// pre-shared secret sent in a custom header. The secret is stored in Secrets
+// Manager (never a plaintext env var); INGEST_SECRET_ARN points at it.
+// Notehub is configured to send the secret in the INGEST_SECRET_HEADER
+// header on every HTTP route request (see the "Additional Headers" section
+// of the Notehub route configuration).
+const INGEST_SECRET_ARN = process.env.INGEST_SECRET_ARN;
+const INGEST_SECRET_HEADER = (process.env.INGEST_SECRET_HEADER || 'x-songbird-ingest-secret').toLowerCase();
+
+// Cache the expected secret to avoid a Secrets Manager call on every request.
+let cachedIngestSecret: string | null = null;
+
+async function getExpectedIngestSecret(): Promise<string | null> {
+  if (cachedIngestSecret !== null) {
+    return cachedIngestSecret;
+  }
+  if (!INGEST_SECRET_ARN) {
+    // No secret configured — treat as misconfiguration and fail closed.
+    return null;
+  }
+  const response = await secretsClient.send(
+    new GetSecretValueCommand({ SecretId: INGEST_SECRET_ARN })
+  );
+  if (!response.SecretString) {
+    return null;
+  }
+  // Support either a raw string secret or a JSON object with a `secret` field.
+  let value = response.SecretString;
+  try {
+    const parsed = JSON.parse(response.SecretString);
+    if (parsed && typeof parsed.secret === 'string') {
+      value = parsed.secret;
+    }
+  } catch {
+    // Not JSON — use the raw string.
+  }
+  cachedIngestSecret = value;
+  return cachedIngestSecret;
+}
+
+/**
+ * Constant-time comparison of two strings, safe against timing attacks and
+ * length mismatches.
+ */
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    // Still compare against a same-length buffer to avoid leaking length via timing.
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Look up a header case-insensitively (API Gateway header casing varies).
+ */
+function getHeader(event: APIGatewayProxyEvent, name: string): string | undefined {
+  const target = name.toLowerCase();
+  const headers = event.headers || {};
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === target) {
+      return headers[key] ?? undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Verify the shared secret. Returns true only if the configured secret is
+ * present and matches the header (constant-time). Fails closed on any
+ * misconfiguration.
+ */
+export async function verifyIngestSecret(event: APIGatewayProxyEvent): Promise<boolean> {
+  const expected = await getExpectedIngestSecret();
+  if (!expected) {
+    console.error('Ingest secret is not configured; rejecting request');
+    return false;
+  }
+  const provided = getHeader(event, INGEST_SECRET_HEADER);
+  if (!provided) {
+    return false;
+  }
+  return constantTimeEquals(provided, expected);
+}
 
 // TTL: 90 days in seconds
 const TTL_DAYS = 90;
@@ -74,6 +181,16 @@ interface NotehubEvent {
     method?: string;
     text?: string;
     voltage_mode?: string;
+    // App-level health.qo fields (firmware-emitted, NOT the Notecard _health.qo)
+    // Firmware health note (notecardSendHealthNote)
+    firmware?: string;
+    uptime_sec?: number;
+    boot_count?: number;
+    last_gps_fix_sec?: number;
+    sensor_errors?: number;
+    notecard_errors?: number;
+    // Shutdown note (notecardSendShutdownNote) - brownout/PVD reason + voltage
+    shutdown?: string;
     // Session fields may appear in body for _session.qo
     power_usb?: boolean;
     // GPS tracking fields (_track.qo)
@@ -117,13 +234,29 @@ interface NotehubEvent {
 }
 
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-  console.log('Ingest request:', JSON.stringify(event));
+  console.log('Ingest request:', safeStringify(event));
 
   const headers = {
     'Content-Type': 'application/json',
   };
 
+  // Set only after this invocation's conditional put wins the claim. The
+  // catch path releases that row and must not delete a claim it does not own.
+  let ownedClaim: { eventId: string; claimedAt: number } | null = null;
+
   try {
+    // Authenticate the caller via the Notehub-configured shared secret BEFORE
+    // any parsing or writes. Reject unsigned/forged requests with 401.
+    const authorized = await verifyIngestSecret(event);
+    if (!authorized) {
+      console.error('Rejecting ingest request - missing or invalid shared secret');
+      return {
+        statusCode: 401,
+        headers,
+        body: JSON.stringify({ error: 'Unauthorized' }),
+      };
+    }
+
     if (!event.body) {
       return {
         statusCode: 400,
@@ -132,8 +265,20 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       };
     }
 
-    const notehubEvent: NotehubEvent = JSON.parse(event.body);
-    console.log('Processing Notehub event:', JSON.stringify(notehubEvent));
+    let notehubEvent: NotehubEvent;
+    try {
+      notehubEvent = JSON.parse(event.body);
+    } catch (parseError) {
+      // Permanently-malformed input: acknowledge with 200 so Notehub does not
+      // retry a payload that can never succeed.
+      console.error('Rejecting event - body is not valid JSON', parseError);
+      return {
+        statusCode: 200,
+        headers,
+        body: JSON.stringify({ status: 'ignored', reason: 'invalid JSON body' }),
+      };
+    }
+    console.log('Processing Notehub event:', safeStringify(notehubEvent));
 
     // Reject events without serial number
     if (!notehubEvent.sn || notehubEvent.sn.trim() === '') {
@@ -143,6 +288,31 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         headers,
         body: JSON.stringify({ error: 'Serial number (sn) is required. Configure the device serial number in Notehub.' }),
       };
+    }
+
+    // Idempotency: claim the Notehub event id before any data write. A
+    // completed claim is a duplicate ack. A fresh pending claim is held by
+    // another invocation — return non-2xx so Notehub retries later. A stale
+    // pending claim (owner crashed or timed out) is taken over and processed.
+    if (notehubEvent.event) {
+      const decision = await claimEventId(notehubEvent.event);
+      if (decision.outcome === 'duplicate') {
+        console.log(`Duplicate event ${notehubEvent.event} - already processed, skipping`);
+        return {
+          statusCode: 200,
+          headers,
+          body: JSON.stringify({ status: 'duplicate', event: notehubEvent.event }),
+        };
+      }
+      if (decision.outcome === 'in_flight') {
+        console.log(`Event ${notehubEvent.event} is claimed by an in-flight invocation; asking Notehub to retry`);
+        return {
+          statusCode: CLAIM_IN_FLIGHT_STATUS,
+          headers,
+          body: JSON.stringify({ status: 'in_flight', event: notehubEvent.event }),
+        };
+      }
+      ownedClaim = { eventId: notehubEvent.event, claimedAt: decision.claimedAt };
     }
 
     // Handle device alias (create if new, detect Notecard swaps)
@@ -211,6 +381,15 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       await writeHealthEvent(songbirdEvent);
     }
 
+    // Handle app-level health.qo (firmware-emitted, distinct from Notecard _health.qo).
+    // Firmware emits two body shapes on this same file:
+    //   - shutdown note:  { shutdown: <reason>, voltage?, uptime_sec }  (brownout/PVD)
+    //   - firmware health: { firmware, uptime_sec, boot_count, ... }
+    // Both were previously dropped because ingest only branched on '_health.qo'.
+    if (songbirdEvent.event_type === 'health.qo') {
+      await writeAppHealthEvent(songbirdEvent);
+    }
+
     // Handle triangulation results (_geolocate.qo)
     // Write location to telemetry table for location history trail
     if (songbirdEvent.event_type === '_geolocate.qo' && songbirdEvent.location) {
@@ -264,6 +443,22 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       await processCommandAck(songbirdEvent);
     }
 
+    if (ownedClaim) {
+      try {
+        await completeClaim(ownedClaim.eventId, ownedClaim.claimedAt);
+      } catch (completeError) {
+        // Writes already succeeded. Ack 200 so Notehub does not retry into
+        // this still-pending claim. A later retry can reprocess only after
+        // the lease expires; see completeClaim for which writes that repeats.
+        console.error(
+          `Event ${ownedClaim.eventId} was written but the idempotency claim was not marked complete. ` +
+            `A retry after the ${CLAIM_LEASE_MS}ms lease may reprocess it ` +
+            '(journey distance is double-counted; alert.qo SNS notifications are sent again).',
+          completeError,
+        );
+      }
+    }
+
     console.log('Event processed successfully');
 
     return {
@@ -273,6 +468,9 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     };
   } catch (error) {
     console.error('Error processing event:', error);
+    if (ownedClaim) {
+      await releaseClaim(ownedClaim.eventId, ownedClaim.claimedAt);
+    }
     return {
       statusCode: 500,
       headers,
@@ -286,6 +484,127 @@ interface SessionInfo {
   notecard_version?: string;
   notecard_sku?: string;
   usb_powered?: boolean;
+}
+
+type ClaimDecision =
+  | { outcome: 'claimed'; claimedAt: number }
+  | { outcome: 'duplicate' }
+  | { outcome: 'in_flight' };
+
+/**
+ * Atomically claim a Notehub event id for processing.
+ *
+ * Puts status='pending' with claimedAt (epoch ms) and a 7-day ttl (epoch
+ * seconds). The put succeeds when the id is new, or when an existing row is
+ * still pending and older than the lease (the owner timed out or crashed
+ * without releasing it). A lost conditional check is resolved with a
+ * consistent read: status='complete' is a duplicate, anything else (fresh
+ * pending, or the row disappearing mid-race) is in-flight so the caller
+ * returns non-2xx instead of acking the event away.
+ */
+async function claimEventId(eventId: string): Promise<ClaimDecision> {
+  const nowMs = Date.now();
+  const claimedAt = nowMs;
+  const ttl = Math.floor(nowMs / 1000) + IDEMPOTENCY_TTL_SECONDS;
+  try {
+    await docClient.send(new PutCommand({
+      TableName: IDEMPOTENCY_TABLE,
+      Item: {
+        event_id: eventId,
+        status: 'pending',
+        claimedAt,
+        ttl,
+      },
+      ConditionExpression:
+        'attribute_not_exists(event_id) OR (#status = :pending AND claimedAt < :staleCutoff)',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: {
+        ':pending': 'pending',
+        ':staleCutoff': nowMs - CLAIM_LEASE_MS,
+      },
+    }));
+    return { outcome: 'claimed', claimedAt };
+  } catch (error: any) {
+    if (error?.name !== 'ConditionalCheckFailedException') {
+      // Table unavailable or similar: surface it so the outer handler returns
+      // 500 and Notehub retries. Nothing was claimed by this invocation.
+      throw error;
+    }
+  }
+
+  const existing = await docClient.send(new GetCommand({
+    TableName: IDEMPOTENCY_TABLE,
+    Key: { event_id: eventId },
+    ConsistentRead: true,
+  }));
+  if (existing.Item?.status === 'complete') {
+    return { outcome: 'duplicate' };
+  }
+  // Fresh pending, a pending row that went stale between the put and this
+  // read, or no row (the owner released it). Do not ack 200 — Notehub must
+  // retry. Only a won conditional put may process the event.
+  return { outcome: 'in_flight' };
+}
+
+/**
+ * Mark a claim complete after every data write has succeeded.
+ *
+ * Failure leaves the row pending. The handler still returns 200, because the
+ * data is already stored and a 5xx would only make Notehub retry into a live
+ * claim (409) until the lease expires. After the lease, a retry reprocesses.
+ * That replay is safe for puts keyed by (device_uid, event timestamp) —
+ * telemetry, power, health, tracking, location history, mode_change, and
+ * notecard_swap overwrite the same item — and for last-write-wins updates
+ * (device metadata, command ack). handleDeviceAlias does not append a second
+ * swap once the alias already points at this device uid.
+ * It is not idempotent for:
+ * - upsertJourney, which adds this point's distance onto total_distance again
+ * - publishAlert on alert.qo, which sends another SNS notification
+ * A replay also moves device last_seen forward to the retry time. Alert-row
+ * inserts (storeAlert, low battery, gps power save, no-sat) skip when an
+ * unacknowledged alert of that type already exists, so those rows usually
+ * do not duplicate; the unconditional alert.qo SNS publish does.
+ */
+async function completeClaim(eventId: string, claimedAt: number): Promise<void> {
+  await docClient.send(new UpdateCommand({
+    TableName: IDEMPOTENCY_TABLE,
+    Key: { event_id: eventId },
+    UpdateExpression: 'SET #status = :complete, completedAt = :now',
+    ConditionExpression: '#status = :pending AND claimedAt = :claimedAt',
+    ExpressionAttributeNames: { '#status': 'status' },
+    ExpressionAttributeValues: {
+      ':complete': 'complete',
+      ':pending': 'pending',
+      ':now': Date.now(),
+      ':claimedAt': claimedAt,
+    },
+  }));
+}
+
+/**
+ * Best-effort release of a claim this invocation owns, used when a later
+ * write fails. The condition refuses to delete a row that has been completed
+ * or stolen (different claimedAt). Errors are ignored so the handler can
+ * still return 500; a leftover pending row becomes reclaimable after the lease.
+ */
+async function releaseClaim(eventId: string, claimedAt: number): Promise<void> {
+  try {
+    await docClient.send(new DeleteCommand({
+      TableName: IDEMPOTENCY_TABLE,
+      Key: { event_id: eventId },
+      ConditionExpression: '#status = :pending AND claimedAt = :claimedAt',
+      ExpressionAttributeNames: { '#status': 'status' },
+      ExpressionAttributeValues: {
+        ':pending': 'pending',
+        ':claimedAt': claimedAt,
+      },
+    }));
+  } catch (error) {
+    console.error(
+      `Ignoring failure to release pending idempotency claim ${eventId} (claimedAt=${claimedAt})`,
+      error,
+    );
+  }
 }
 
 /**
@@ -421,7 +740,14 @@ interface SongbirdEvent {
     method?: string;
     text?: string;
     voltage_mode?: string;
-    // GPS tracking fields (_track.qo)
+    // App-level health.qo fields (firmware-emitted)
+    firmware?: string;
+    uptime_sec?: number;
+    boot_count?: number;
+    last_gps_fix_sec?: number;
+    sensor_errors?: number;
+    notecard_errors?: number;
+    shutdown?: string;
     velocity?: number;
     bearing?: number;
     distance?: number;
@@ -585,7 +911,110 @@ async function writeHealthEvent(event: SongbirdEvent): Promise<void> {
 }
 
 /**
+ * Write an app-level health.qo event (firmware-emitted).
+ *
+ * Firmware writes two body shapes on the same `health.qo` file:
+ *   - Shutdown note (brownout/PVD): { shutdown: <reason>, voltage?, uptime_sec }
+ *   - Firmware health note:         { firmware, uptime_sec, boot_count,
+ *                                     last_gps_fix_sec, sensor_errors,
+ *                                     notecard_errors }
+ * We distinguish them by the presence of `body.shutdown`. Both are persisted to
+ * the telemetry table so battery/health/shutdown signals are no longer dropped.
+ * Shutdown events raise a low-battery alert when a brownout reason is present.
+ */
+async function writeAppHealthEvent(event: SongbirdEvent): Promise<void> {
+  const timestamp = event.timestamp * 1000; // Convert to milliseconds
+  const ttl = Math.floor(Date.now() / 1000) + TTL_SECONDS;
+
+  const isShutdown = typeof event.body.shutdown === 'string';
+  const dataType = isShutdown ? 'shutdown' : 'app_health';
+
+  const record: Record<string, any> = {
+    device_uid: event.device_uid,
+    timestamp,
+    ttl,
+    data_type: dataType,
+    event_type: event.event_type,
+    event_type_timestamp: `${dataType}#${timestamp}`,
+    serial_number: event.serial_number || 'unknown',
+    fleet: event.fleet || 'default',
+  };
+
+  // Shutdown-note fields (brownout / PVD)
+  if (event.body.shutdown !== undefined) {
+    record.shutdown_reason = event.body.shutdown;
+  }
+  if (event.body.voltage !== undefined) {
+    record.voltage = event.body.voltage;
+  }
+  // Firmware-health fields
+  if (event.body.firmware !== undefined) {
+    record.firmware = event.body.firmware;
+  }
+  if (event.body.uptime_sec !== undefined) {
+    record.uptime_sec = event.body.uptime_sec;
+  }
+  if (event.body.boot_count !== undefined) {
+    record.boot_count = event.body.boot_count;
+  }
+  if (event.body.last_gps_fix_sec !== undefined) {
+    record.last_gps_fix_sec = event.body.last_gps_fix_sec;
+  }
+  if (event.body.sensor_errors !== undefined) {
+    record.sensor_errors = event.body.sensor_errors;
+  }
+  if (event.body.notecard_errors !== undefined) {
+    record.notecard_errors = event.body.notecard_errors;
+  }
+
+  // Add location if available
+  if (event.location?.lat !== undefined && event.location?.lon !== undefined) {
+    record.latitude = event.location.lat;
+    record.longitude = event.location.lon;
+    record.location_source = event.location.source || 'tower';
+  }
+
+  await docClient.send(new PutCommand({
+    TableName: TELEMETRY_TABLE,
+    Item: record,
+  }));
+  console.log(
+    `Wrote app health.qo record for ${event.device_uid} (type=${dataType})`
+  );
+
+  // A brownout/shutdown note is a strong low-battery signal - raise an alert
+  // if the voltage is below threshold (or no voltage was reported but the
+  // shutdown reason indicates a power event).
+  if (isShutdown) {
+    const voltage = event.body.voltage;
+    if (typeof voltage !== 'number' || voltage < LOW_BATTERY_THRESHOLD) {
+      await createLowBatteryAlert(event);
+    }
+  }
+}
+
+/**
+ * Copy for a low-battery alert.
+ *
+ * `_health.qo` restarts stay worded as restarts. App `health.qo` shutdown
+ * notes (brownout/PVD) are shutdowns, not restarts. A missing or non-numeric
+ * voltage is labeled unknown so the text never becomes "undefinedV".
+ */
+function lowBatteryAlertMessage(event: SongbirdEvent): string {
+  const voltage = event.body.voltage;
+  const voltageLabel =
+    typeof voltage === 'number' && Number.isFinite(voltage)
+      ? `${voltage.toFixed(2)}V`
+      : 'voltage unknown';
+  if (typeof event.body.shutdown === 'string') {
+    return `Device shut down due to low battery (${voltageLabel})`;
+  }
+  return `Device restarted due to low battery (${voltageLabel})`;
+}
+
+/**
  * Create a low battery alert when device restarts due to insufficient power
+ * or shuts down on a brownout/PVD note.
  */
 async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   // Skip if unacknowledged alert already exists
@@ -596,6 +1025,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   const now = Date.now();
   const ttl = Math.floor(now / 1000) + TTL_SECONDS;
   const alertId = `alert_${randomUUID()}`;
+  const message = lowBatteryAlertMessage(event);
 
   const alertRecord = {
     alert_id: alertId,
@@ -604,10 +1034,11 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
     fleet: event.fleet || 'default',
     type: 'low_battery',
     value: event.body.voltage,
-    message: `Device restarted due to low battery (${event.body.voltage?.toFixed(2)}V)`,
+    message,
     created_at: now,
     event_timestamp: event.timestamp * 1000,
     acknowledged: ACKNOWLEDGED.FALSE,
+    ack_shard: computeAckShard(ACKNOWLEDGED.FALSE, alertId),
     ttl,
     location: event.location ? {
       lat: event.location.lat,
@@ -627,7 +1058,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   });
 
   await docClient.send(command);
-  console.log(`Created low battery alert ${alertId} for ${event.device_uid} (${event.body.voltage?.toFixed(2)}V)`);
+  console.log(`Created low battery alert ${alertId} for ${event.device_uid}: ${message}`);
 
   // Publish to SNS for notifications
   const alertMessage = {
@@ -636,7 +1067,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
     fleet: event.fleet,
     alert_type: 'low_battery',
     value: event.body.voltage,
-    message: `Device restarted due to low battery (${event.body.voltage?.toFixed(2)}V)`,
+    message,
     timestamp: event.timestamp,
     location: event.location,
   };
@@ -714,6 +1145,7 @@ async function createGpsPowerSaveAlert(event: SongbirdEvent): Promise<void> {
     created_at: now,
     event_timestamp: event.timestamp * 1000,
     acknowledged: ACKNOWLEDGED.FALSE,
+    ack_shard: computeAckShard(ACKNOWLEDGED.FALSE, alertId),
     ttl,
     location: event.location ? {
       lat: event.location.lat,
@@ -817,6 +1249,7 @@ async function createNoSatAlert(event: SongbirdEvent): Promise<void> {
     created_at: now,
     event_timestamp: event.timestamp * 1000,
     acknowledged: ACKNOWLEDGED.FALSE,
+    ack_shard: computeAckShard(ACKNOWLEDGED.FALSE, alertId),
     ttl,
     location: event.location ? {
       lat: event.location.lat,
@@ -1137,6 +1570,7 @@ async function storeAlert(event: SongbirdEvent): Promise<void> {
     created_at: now,
     event_timestamp: event.timestamp * 1000,
     acknowledged: ACKNOWLEDGED.FALSE, // String for GSI partition key
+    ack_shard: computeAckShard(ACKNOWLEDGED.FALSE, alertId),
     ttl,
     location: event.location ? {
       lat: event.location.lat,

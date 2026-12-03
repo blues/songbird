@@ -12,6 +12,7 @@
 
 #include <STM32FreeRTOS.h>
 #include "SongbirdConfig.h"
+#include "SongbirdWatchdogBudget.h"
 
 // The variant's clock setup (160 MHz from the MSI through PLL1). Stop 2 leaves
 // the system on the bare MSI with the PLL off, so this is re-run on each wake.
@@ -34,7 +35,12 @@ extern "C" void SystemClock_Config(void);
 // a /32 prescaler arming took 7.5 ms and the count started 4 ms late, every
 // time, with the core awake and interrupts held off.
 #define LP_COUNTS_PER_TICK      32U
-#define LP_MAX_STOP_TICKS       2000U
+// LP_MAX_STOP_TICKS lives in SongbirdWatchdogBudget.h so the native test
+// and this file share the cap. 2000 ticks is 2 s, far under the IWDG window.
+static_assert(LP_MAX_STOP_TICKS * 4u <
+              iwdgTimeoutMsAtHz(iwdgReloadForTimeoutMs(WATCHDOG_TIMEOUT_MS),
+                                IWDG_LSI_U5_FAST_HZ),
+              "Stop 2 must stay far under the U575 fast-LSI watchdog window");
 
 // No Stop 2 for this long after reset. Guarantees a window in which a debug
 // probe can attach to a release build, whatever the application is doing.
