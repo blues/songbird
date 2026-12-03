@@ -30,6 +30,7 @@ import { DeviceStatus } from '@/components/devices/DeviceStatus';
 import { LocationTrail } from '@/components/maps/LocationTrail';
 import { TelemetryChart } from '@/components/charts/TelemetryChart';
 import { GaugeCard } from '@/components/charts/GaugeCard';
+import { FirmwareVersionLabel } from '@/components/firmware/FirmwareVersionLabel';
 import { getPublicDevice } from '@/api/devices';
 import {
   formatBattery,
@@ -339,12 +340,22 @@ export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Firmware</dt>
-                  <dd>{device.firmware_version || '--'}</dd>
+                  <dd>
+                    {device.firmware_version ? (
+                      <FirmwareVersionLabel value={device.firmware_version} />
+                    ) : (
+                      '--'
+                    )}
+                  </dd>
                 </div>
                 <div>
                   <dt className="text-muted-foreground">Notecard</dt>
                   <dd>
-                    {device.notecard_version || '--'}
+                    {device.notecard_version ? (
+                      <FirmwareVersionLabel value={device.notecard_version} noun="Notecard" />
+                    ) : (
+                      '--'
+                    )}
                     {device.notecard_sku && (
                       <span className="text-muted-foreground ml-1">({device.notecard_sku})</span>
                     )}
