@@ -140,4 +140,31 @@ describe('command ack text', () => {
 
     expect(messageCell()).toHaveTextContent('-');
   });
+
+  it('falls through an empty message to ack_message', () => {
+    renderHistory(historyRow({ message: '  ', ack_message: 'pong' }));
+
+    expect(messageCell()).toHaveTextContent('pong');
+  });
+
+  it('renders a long or multiline ack as plain text on one line', () => {
+    const text = `line one\nline two <img src=x onerror=alert(1)> ${'M'.repeat(80)}`;
+    renderHistory(historyRow({ message: text }));
+
+    const cell = messageCell();
+    expect(cell.querySelector('img, script')).toBeNull();
+    expect(cell).toHaveTextContent('line one line two <img src=x onerror=alert(1)>');
+    const clipped = cell.querySelector('span');
+    expect(clipped).toHaveClass('truncate', 'max-w-xs');
+    expect(clipped).toHaveAttribute('title', text.trim());
+  });
+
+  it('shows a dash when message is not text', () => {
+    renderHistory(historyRow({ message: { evil: '<img src=x>' } as unknown as string }));
+
+    const cell = messageCell();
+    expect(cell.querySelector('img')).toBeNull();
+    expect(cell).toHaveTextContent('-');
+    expect(cell.querySelector('span')).not.toHaveAttribute('title');
+  });
 });
