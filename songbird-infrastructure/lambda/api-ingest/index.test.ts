@@ -1465,6 +1465,10 @@ describe('handler - latest snapshot ordering', () => {
     expect((await handler(makeEvent(track('track-first', 1_700_000_100, 22, 1_700_000_100)))).statusCode).toBe(200);
     const seenAfterNewer = lastSeenWrites;
     const deviceAfterNewer = devices.get('dev:1234');
+    // The mock mutates the stored item in place. Copy the snapshots now or
+    // the later comparison is the object against itself after the stale write.
+    const telemetryAfterNewer = structuredClone(deviceAfterNewer?.last_telemetry);
+    const locationAfterNewer = structuredClone(deviceAfterNewer?.last_location);
     const lastSeenAfterNewer = deviceAfterNewer?.last_seen;
 
     const stale = await handler(makeEvent(track('track-stale', 1_700_000_000, 10, 1_700_000_000)));
@@ -1472,8 +1476,10 @@ describe('handler - latest snapshot ordering', () => {
     expect(stale.statusCode).toBe(200);
     expect(lastSeenWrites).toBe(seenAfterNewer + 1);
     const device = devices.get('dev:1234');
-    expect(device?.last_telemetry).toEqual(deviceAfterNewer?.last_telemetry);
-    expect(device?.last_location).toEqual(deviceAfterNewer?.last_location);
+    expect(device?.last_telemetry).toEqual(telemetryAfterNewer);
+    expect(device?.last_location).toEqual(locationAfterNewer);
+    expect(device?.last_telemetry).toMatchObject({ temp: 22, timestamp: 1_700_000_100 });
+    expect(device?.last_location.time).toBe(1_700_000_100);
     expect(device?.last_seen).toBeGreaterThanOrEqual(lastSeenAfterNewer);
     expect(device?.status).toBe('online');
   });
