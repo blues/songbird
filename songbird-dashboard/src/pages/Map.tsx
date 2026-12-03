@@ -229,16 +229,35 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
     syncDeviceMarkers(markerMap, devicesWithLocation, selectedDevice?.device_uid);
   }, [markerMap, devicesWithLocation, selectedDevice]);
 
-  // A non-empty search fits the map to the devices that remain.
-  useEffect(() => {
-    if (!searchQuery.trim()) return;
-    fitMapToBounds();
-  }, [searchQuery, fitMapToBounds]);
+  // Identity of the devices currently drawn. Keystrokes that keep this set
+  // the same must not restart the camera animation.
+  const locatedIds = useMemo(
+    () => devicesWithLocation.map((device) => device.device_uid).sort().join('\0'),
+    [devicesWithLocation],
+  );
+  const fittedMatch = useRef<string | null>(null);
 
+  // A non-empty search fits the map when the matched devices change.
+  // Clearing the query restores every marker and leaves the camera alone.
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      fittedMatch.current = null;
+      return;
+    }
+    if (fittedMatch.current === locatedIds) return;
+    fittedMatch.current = locatedIds;
+    fitMapToBounds();
+    // The first-load fit is armed on the same device list. Mark it done so
+    // that timer does not play a second animation over this one.
+    setHasInitialized(true);
+  }, [searchQuery, locatedIds, fitMapToBounds]);
+
+  // react-map-gl applies a changed `mapStyle` prop with a single setStyle.
+  // Calling setStyle here as well reloads the style twice; the first
+  // style.load puts sources back and the second pass wipes them again.
   const chooseStyle = (next: MapStyleId) => {
     styleTouched.current = true;
     setStyleKey(next);
-    mapRef.current?.getMap()?.setStyle(MAP_STYLES[next]);
   };
 
   // Fly to device when selected from list

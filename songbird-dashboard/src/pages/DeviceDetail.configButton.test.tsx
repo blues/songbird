@@ -119,11 +119,20 @@ describe('DeviceDetail Config button', () => {
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByText('Device Configuration')).not.toBeInTheDocument();
+    expect(mockUseDeviceConfig).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('button', { name: 'Config' }));
 
-    expect(screen.getByRole('dialog')).toBeInTheDocument();
-    expect(screen.getByText('Device Configuration')).toBeInTheDocument();
+    const dialog = screen.getByRole('dialog', { name: 'Device configuration' });
+    expect(dialog).toBeInTheDocument();
+    expect(screen.getAllByText('Device Configuration')).toHaveLength(1);
     expect(mockUseDeviceConfig).toHaveBeenCalledWith('sb-01');
+    expect(new Set(mockUseDeviceConfig.mock.calls.map((call) => call[0]))).toEqual(new Set(['sb-01']));
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByText('Device Configuration')).not.toBeInTheDocument();
   });
 });

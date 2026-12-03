@@ -28,10 +28,20 @@ const harness = vi.hoisted(() => {
       if (!fn) return;
       (listeners[key] ??= []).push(fn);
     }),
-    off: vi.fn(),
+    off: vi.fn((event: string, layerOrHandler: string | Listener, handler?: Listener) => {
+      const fn = typeof layerOrHandler === 'function' ? layerOrHandler : handler;
+      const key = typeof layerOrHandler === 'string' ? `${event}:${layerOrHandler}` : event;
+      const list = listeners[key];
+      if (!list || !fn) return;
+      const index = list.lastIndexOf(fn);
+      if (index >= 0) list.splice(index, 1);
+    }),
     getSource: (id: string) => sources[id],
     getLayer: (id: string) => layers[id],
     addSource: vi.fn((id: string, spec: { data: GeoJSON.FeatureCollection }) => {
+      if (sources[id]) {
+        throw new Error(`There is already a source with ID "${id}"`);
+      }
       const entry = {
         data: spec.data,
         setData: (data: GeoJSON.FeatureCollection) => {
@@ -41,6 +51,9 @@ const harness = vi.hoisted(() => {
       sources[id] = entry;
     }),
     addLayer: vi.fn((layer: { id: string }) => {
+      if (layers[layer.id]) {
+        throw new Error(`There is already a layer with ID "${layer.id}"`);
+      }
       layers[layer.id] = layer;
     }),
     getCanvas: () => ({ style: { cursor: '' } }),
@@ -66,6 +79,7 @@ vi.mock('react-map-gl', async () => {
     ref: React.Ref<{ getMap: () => typeof harness.map; flyTo: typeof harness.map.flyTo; fitBounds: typeof harness.map.fitBounds }>,
   ) {
     const { mapStyle, onLoad, children } = props;
+    const appliedStyle = React.useRef<string | undefined>(undefined);
     React.useImperativeHandle(ref, () => ({
       getMap: () => harness.map,
       flyTo: harness.map.flyTo,
@@ -74,6 +88,18 @@ vi.mock('react-map-gl', async () => {
     React.useEffect(() => {
       onLoad?.({ target: harness.map });
     }, [onLoad]);
+    // react-map-gl puts the first mapStyle into the Map constructor and calls
+    // setStyle only when the prop later changes.
+    React.useEffect(() => {
+      if (appliedStyle.current === undefined) {
+        appliedStyle.current = mapStyle;
+        return;
+      }
+      if (appliedStyle.current !== mapStyle) {
+        appliedStyle.current = mapStyle;
+        harness.map.setStyle(mapStyle);
+      }
+    }, [mapStyle]);
     return React.createElement('div', { 'data-testid': 'map', 'data-map-style': mapStyle }, children);
   });
   const empty = () => null;
@@ -211,6 +237,127 @@ describe('Fleet map controls', () => {
     expect(harness.map.layers['songbird-device-markers']).toBeTruthy();
     expect(screen.getAllByTestId('device-marker')).toHaveLength(1);
     expect(harness.markerMounts.n).toBeGreaterThan(mountsBeforeReload);
+  });
+
+  it('fits when the match set changes, and not on later keystrokes or a cleared query', async () => {
+    render(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
+    harness.map.flyTo.mockClear();
+    harness.map.fitBounds.mockClear();
+
+    const search = screen.getByPlaceholderText('Search devices...');
+
+    fireEvent.change(search, { target: { value: 'a' } });
+
+    expect(markerFeatures().map((feature) => feature.properties?.id)).toEqual(['dev:alpha', 'dev:beta']);
+    expect(harness.map.fitBounds).toHaveBeenCalledTimes(1);
+    expect(harness.map.fitBounds).toHaveBeenCalledWith(
+      expect.any(Array),
+      expect.objectContaining({ maxZoom: 14 }),
+    );
+    expect(harness.map.flyTo).not.toHaveBeenCalled();
+
+    fireEvent.change(search, { target: { value: 'al' } });
+    fireEvent.change(search, { target: { value: 'alp' } });
+    fireEvent.change(search, { target: { value: 'alpha' } });
+
+    expect(markerFeatures().map((feature) => feature.properties?.id)).toEqual(['dev:alpha']);
+    expect(harness.map.flyTo).toHaveBeenCalledTimes(1);
+    expect(harness.map.flyTo).toHaveBeenCalledWith(expect.objectContaining({
+      center: [-97.74, 30.27],
+      zoom: 12,
+    }));
+    expect(harness.map.fitBounds).toHaveBeenCalledTimes(1);
+
+    harness.map.flyTo.mockClear();
+    harness.map.fitBounds.mockClear();
+    fireEvent.change(search, { target: { value: 'zzzz' } });
+
+    expect(markerFeatures()).toEqual([]);
+    expect(screen.queryAllByTestId('device-marker')).toHaveLength(0);
+    expect(harness.map.flyTo).not.toHaveBeenCalled();
+    expect(harness.map.fitBounds).not.toHaveBeenCalled();
+
+    fireEvent.change(search, { target: { value: '' } });
+
+    expect(markerFeatures().map((feature) => feature.properties?.id)).toEqual(['dev:alpha', 'dev:beta']);
+    expect(screen.getAllByTestId('device-marker')).toHaveLength(2);
+    expect(harness.map.flyTo).not.toHaveBeenCalled();
+    expect(harness.map.fitBounds).not.toHaveBeenCalled();
+  });
+
+  it('keeps one style.load handler and one device layer across repeated style changes', () => {
+    const view = render(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+
+    expect(harness.map.listeners['style.load']).toHaveLength(1);
+
+    for (const name of ['Streets', 'Satellite', 'Streets']) {
+      fireEvent.click(screen.getByRole('button', { name }));
+      act(() => {
+        harness.map.emit('style.load');
+      });
+    }
+
+    expect(harness.map.setStyle).toHaveBeenCalledTimes(3);
+    expect(harness.map.listeners['style.load']).toHaveLength(1);
+    expect(Object.keys(harness.map.layers)).toEqual(['songbird-device-markers']);
+    expect(screen.getAllByTestId('device-marker')).toHaveLength(2);
+    expect(markerFeatures().map((feature) => feature.properties?.id)).toEqual(['dev:alpha', 'dev:beta']);
+
+    view.unmount();
+    expect(harness.map.listeners['style.load'] ?? []).toHaveLength(0);
+  });
+
+  it('applies a preference that arrives after mount until the user picks a style', () => {
+    harness.preferences.map_style = 'street';
+    const view = render(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+
+    harness.preferences.map_style = 'satellite';
+    view.rerender(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+
+    expect(harness.map.setStyle).toHaveBeenCalledTimes(1);
+    expect(harness.map.setStyle).toHaveBeenCalledWith(MAP_STYLES.satellite);
+    expect(screen.getByTestId('map')).toHaveAttribute('data-map-style', MAP_STYLES.satellite);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Streets' }));
+    harness.map.setStyle.mockClear();
+
+    // Move the saved preference onto the user's choice, then away from it.
+    // The second change would call setStyle again if the toggle did not stick.
+    harness.preferences.map_style = 'street';
+    view.rerender(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+    harness.preferences.map_style = 'satellite';
+    view.rerender(
+      <MemoryRouter>
+        <Map mapboxToken="pk.test" />
+      </MemoryRouter>,
+    );
+
+    expect(screen.getByTestId('map')).toHaveAttribute('data-map-style', MAP_STYLES.street);
+    expect(harness.map.setStyle).not.toHaveBeenCalled();
   });
 });
 
