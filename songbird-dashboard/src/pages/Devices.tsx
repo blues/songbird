@@ -39,7 +39,7 @@ import { MergeDevicesDialog } from '@/components/devices/MergeDevicesDialog';
 import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useNotehubFleets } from '@/hooks/useSettings';
-import { useIsAdmin } from '@/hooks/useAuth';
+import { useIsAdmin, useIsViewerOnly } from '@/hooks/useAuth';
 import { usePreferences } from '@/contexts/usePreferences';
 import { scopeAlertsToDevices } from '@/lib/alertFleetScope';
 import {
@@ -84,6 +84,8 @@ export function Devices() {
   const { data: alertsData } = useActiveAlerts();
   const { data: notehubFleetsData } = useNotehubFleets();
   const { isAdmin } = useIsAdmin();
+  const { isViewerOnly } = useIsViewerOnly();
+  const showOwner = !isViewerOnly;
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -145,7 +147,10 @@ export function Devices() {
           d.name?.toLowerCase().includes(query) ||
           d.serial_number?.toLowerCase().includes(query) ||
           d.device_uid.toLowerCase().includes(query) ||
-          d.assigned_to_name?.toLowerCase().includes(query) ||
+          (showOwner && (
+            d.assigned_to_name?.toLowerCase().includes(query) ||
+            d.assigned_to?.toLowerCase().includes(query)
+          )) ||
           d.location_name?.toLowerCase().includes(query)
       );
     }
@@ -182,6 +187,7 @@ export function Devices() {
           comparison = (a.serial_number || a.device_uid).localeCompare(b.serial_number || b.device_uid);
           break;
         case 'owner': {
+          if (!showOwner) break;
           const ownerA = a.assigned_to_name || a.assigned_to || '';
           const ownerB = b.assigned_to_name || b.assigned_to || '';
           comparison = ownerA.localeCompare(ownerB);
@@ -208,7 +214,7 @@ export function Devices() {
     });
 
     return result;
-  }, [devices, searchQuery, statusFilter, fleetFilter, sortField, sortDirection]);
+  }, [devices, searchQuery, statusFilter, fleetFilter, sortField, sortDirection, showOwner]);
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -314,7 +320,7 @@ export function Devices() {
           </SelectContent>
         </Select>
         <Select
-          value={`${sortField}:${sortDirection}`}
+          value={`${showOwner || sortField !== 'owner' ? sortField : 'last_seen'}:${sortDirection}`}
           onValueChange={(val) => {
             const [field, dir] = val.split(':') as [SortField, SortDirection];
             setSortField(field);
@@ -331,8 +337,8 @@ export function Devices() {
             <SelectItem value="name:desc">Device Name Z–A</SelectItem>
             <SelectItem value="serial_number:asc">Serial Number A–Z</SelectItem>
             <SelectItem value="serial_number:desc">Serial Number Z–A</SelectItem>
-            <SelectItem value="owner:asc">Owner A–Z</SelectItem>
-            <SelectItem value="owner:desc">Owner Z–A</SelectItem>
+            {showOwner && <SelectItem value="owner:asc">Owner A–Z</SelectItem>}
+            {showOwner && <SelectItem value="owner:desc">Owner Z–A</SelectItem>}
             <SelectItem value="status:asc">Status A–Z</SelectItem>
             <SelectItem value="temperature:desc">Temp High–Low</SelectItem>
             <SelectItem value="temperature:asc">Temp Low–High</SelectItem>
@@ -389,11 +395,11 @@ export function Devices() {
                   <DeviceStatus status={device.status} />
                 </div>
 
-                {/* Assigned to + Mode */}
+                {/* Assigned to + Mode. Viewers do not see assignee identity. */}
                 <div className="text-sm text-muted-foreground mb-3">
-                  {device.assigned_to_name || device.assigned_to || (
+                  {showOwner && (device.assigned_to_name || device.assigned_to || (
                     <span className="italic">Unassigned</span>
-                  )}
+                  ))}
                   {device.mode && (
                     <Badge
                       variant={device.transit_locked || device.demo_locked ? "default" : "outline"}
@@ -491,13 +497,15 @@ export function Devices() {
                 Serial #
                 <SortIcon field="serial_number" />
               </TableHead>
-              <TableHead
-                className="cursor-pointer hover:bg-muted/50"
-                onClick={() => handleSort('owner')}
-              >
-                Owner
-                <SortIcon field="owner" />
-              </TableHead>
+              {showOwner && (
+                <TableHead
+                  className="cursor-pointer hover:bg-muted/50"
+                  onClick={() => handleSort('owner')}
+                >
+                  Owner
+                  <SortIcon field="owner" />
+                </TableHead>
+              )}
               <TableHead
                 className="cursor-pointer hover:bg-muted/50"
                 onClick={() => handleSort('status')}
@@ -535,14 +543,14 @@ export function Devices() {
             {isLoading ? (
               [...Array(5)].map((_, i) => (
                 <TableRow key={i}>
-                  <TableCell colSpan={8}>
+                  <TableCell colSpan={showOwner ? 8 : 7}>
                     <div className="h-12 bg-muted animate-pulse rounded" />
                   </TableCell>
                 </TableRow>
               ))
             ) : filteredDevices.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={8} className="text-center py-8 text-muted-foreground">
+                <TableCell colSpan={showOwner ? 8 : 7} className="text-center py-8 text-muted-foreground">
                   {searchQuery || statusFilter !== 'all' || fleetFilter !== 'all'
                     ? 'No devices match your filters'
                     : 'No devices found'}
@@ -608,13 +616,15 @@ export function Devices() {
                         {device.serial_number || '—'}
                       </span>
                     </TableCell>
-                    <TableCell>
-                      <span className="text-sm">
-                        {device.assigned_to_name || device.assigned_to || (
-                          <span className="text-muted-foreground italic">Unassigned</span>
-                        )}
-                      </span>
-                    </TableCell>
+                    {showOwner && (
+                      <TableCell>
+                        <span className="text-sm">
+                          {device.assigned_to_name || device.assigned_to || (
+                            <span className="text-muted-foreground italic">Unassigned</span>
+                          )}
+                        </span>
+                      </TableCell>
+                    )}
                     <TableCell>
                       <DeviceStatus status={device.status} />
                     </TableCell>

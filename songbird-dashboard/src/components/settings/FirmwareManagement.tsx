@@ -37,6 +37,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import { useIsViewerOnly } from '@/hooks/useAuth';
 import { useHostFirmware, useDfuStatus, useCancelFirmwareUpdate } from '@/hooks/useFirmware';
 import { useDevices } from '@/hooks/useDevices';
 import { FirmwareUpdateDialog } from './FirmwareUpdateDialog';
@@ -110,6 +111,8 @@ function isStatusCancellable(status?: unknown): boolean {
 }
 
 export function FirmwareManagement() {
+  const { isViewerOnly } = useIsViewerOnly();
+  const showOwner = !isViewerOnly;
   const [selectedFirmware, setSelectedFirmware] = useState<HostFirmware | null>(null);
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
@@ -382,7 +385,7 @@ export function FirmwareManagement() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Device</TableHead>
-                    <TableHead>Assigned To</TableHead>
+                    {showOwner && <TableHead>Assigned To</TableHead>}
                     <TableHead>Current Version</TableHead>
                     <TableHead>Target Version</TableHead>
                     <TableHead>Status</TableHead>
@@ -402,9 +405,11 @@ export function FirmwareManagement() {
                         <TableCell className="font-medium">
                           {deviceName}
                         </TableCell>
-                        <TableCell className="text-sm text-muted-foreground">
-                          {assignedUser || '-'}
-                        </TableCell>
+                        {showOwner && (
+                          <TableCell className="text-sm text-muted-foreground">
+                            {assignedUser || '-'}
+                          </TableCell>
+                        )}
                         <TableCell className="text-sm">
                           <FirmwareVersionLabel value={device.current_version} showNoun={false} empty="-" />
                         </TableCell>

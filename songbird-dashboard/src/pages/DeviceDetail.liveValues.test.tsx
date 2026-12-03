@@ -140,6 +140,7 @@ vi.mock('@/hooks/useAlerts', () => ({
 vi.mock('@/hooks/useAuth', () => ({
   useIsAdmin: () => ({ isAdmin: false, isLoading: false }),
   useCanSendCommands: () => ({ canSend: false, isLoading: false }),
+  useIsViewerOnly: () => ({ isViewerOnly: true, isLoading: false }),
 }));
 
 vi.mock('aws-amplify/auth', () => ({

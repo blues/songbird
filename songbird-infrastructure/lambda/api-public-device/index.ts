@@ -17,6 +17,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice } from '../shared/device-lookup';
+import { redactOwnerFields } from '../shared/redactForRole';
 import { safeStringify } from '../shared/utils';
 
 const ddbClient = new DynamoDBClient({});
@@ -110,8 +111,10 @@ async function getPublicDevice(
   // Get recent telemetry for the device
   const telemetry = await getRecentTelemetry(resolved.device_uid);
 
-  // Transform device data
-  const device = transformDevice(result.Item);
+  // Public responses never include who the device is assigned to.
+  // transformDevice already omits those fields; redact again so a later
+  // addition cannot leak assignee email or name to anonymous callers.
+  const device = redactOwnerFields(transformDevice(result.Item));
   device.recent_telemetry = telemetry;
 
   return {

@@ -187,6 +187,32 @@ describe('GET /public/devices/{serial_number}', () => {
     expect(body.location_name).toBe('San Francisco, CA');
     expect(body.firmware_version).toBe('1.0.0');
   });
+
+  it('does not expose owner email or name to anonymous callers', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        assigned_to: 'pat@example.com',
+        assigned_to_name: 'Pat Owner',
+      }),
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await handler(makeEvent());
+    const body = JSON.parse(result.body);
+
+    expect(result.statusCode).toBe(200);
+    expect(body.serial_number).toBe('sb01');
+    expect(body).not.toHaveProperty('assigned_to');
+    expect(body).not.toHaveProperty('assigned_to_name');
+    expect(JSON.stringify(body)).not.toContain('pat@example.com');
+    expect(JSON.stringify(body)).not.toContain('Pat Owner');
+  });
 });
 
 describe('audit logging', () => {

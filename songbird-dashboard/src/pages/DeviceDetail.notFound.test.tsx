@@ -8,6 +8,7 @@ import { DeviceDetail } from './DeviceDetail';
 vi.mock('@/hooks/useAuth', () => ({
   useIsAdmin: () => ({ isAdmin: false, isLoading: false }),
   useCanSendCommands: () => ({ canSend: true, isLoading: false }),
+  useIsViewerOnly: () => ({ isViewerOnly: false, isLoading: false }),
 }));
 
 vi.mock('aws-amplify/auth', () => ({

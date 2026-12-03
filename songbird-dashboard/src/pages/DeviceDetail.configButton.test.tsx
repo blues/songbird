@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { DeviceDetail } from './DeviceDetail';
 
@@ -63,7 +64,8 @@ vi.mock('@/hooks/useAlerts', () => ({
   useBulkAcknowledgeAlerts: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
-vi.mock('@/hooks/useAuth', () => ({
+vi.mock(import('@/hooks/useAuth'), async (importOriginal) => ({
+  ...(await importOriginal()),
   useIsAdmin: () => ({ isAdmin: true, isLoading: false }),
   useCanSendCommands: () => ({ canSend: true, isLoading: false }),
 }));
@@ -96,12 +98,17 @@ vi.mock('@/components/journeys', () => ({
 vi.mock('@/components/commands/CommandPanel', () => ({ CommandPanel: () => null }));
 
 function renderDetail() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
   return render(
-    <MemoryRouter initialEntries={['/devices/sb-01']}>
-      <Routes>
-        <Route path="/devices/:serialNumber" element={<DeviceDetail mapboxToken="pk.test" notehubProjectUID="app:test" />} />
-      </Routes>
-    </MemoryRouter>
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/devices/sb-01']}>
+        <Routes>
+          <Route path="/devices/:serialNumber" element={<DeviceDetail mapboxToken="pk.test" notehubProjectUID="app:test" />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>
   );
 }
 

@@ -1,8 +1,16 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { DeviceCard } from './DeviceCard';
 import type { Device } from '@/types';
+
+const { viewerState } = vi.hoisted(() => ({
+  viewerState: { isViewerOnly: false, isLoading: false },
+}));
+
+vi.mock('@/hooks/useAuth', () => ({
+  useIsViewerOnly: () => viewerState,
+}));
 
 vi.mock('@/contexts/usePreferences', () => ({
   usePreferences: vi.fn(() => ({
@@ -28,6 +36,11 @@ function renderCard(device: Partial<Device>, alertCount?: number) {
 }
 
 describe('DeviceCard', () => {
+  beforeEach(() => {
+    viewerState.isViewerOnly = false;
+    viewerState.isLoading = false;
+  });
+
   it('renders device name when provided', () => {
     renderCard({ name: 'My Songbird' });
     expect(screen.getByText('My Songbird')).toBeInTheDocument();
@@ -95,6 +108,19 @@ describe('DeviceCard', () => {
     // The badge should have the lock styling (amber background)
     const badge = screen.getByText('Transit').closest('[class*="bg-amber"]');
     expect(badge).toBeInTheDocument();
+  });
+
+  it('shows the assignee for an admin', () => {
+    renderCard({ assigned_to: 'pat@example.com', assigned_to_name: 'Pat Owner' });
+    expect(screen.getByText('Pat Owner')).toBeInTheDocument();
+  });
+
+  it('hides the assignee name and email for a viewer', () => {
+    viewerState.isViewerOnly = true;
+    renderCard({ assigned_to: 'pat@example.com', assigned_to_name: 'Pat Owner' });
+    expect(screen.queryByText('Pat Owner')).not.toBeInTheDocument();
+    expect(screen.queryByText('pat@example.com')).not.toBeInTheDocument();
+    expect(screen.queryByText(/unassigned/i)).not.toBeInTheDocument();
   });
 
   it('shows pending mode badge when pending_mode differs from mode', () => {

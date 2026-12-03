@@ -27,6 +27,19 @@ beforeEach(() => {
   vi.mocked(getAliasBySerial).mockReset();
 });
 
+function withGroups(
+  groups: string | string[],
+  overrides: Partial<APIGatewayProxyEvent> = {},
+): APIGatewayProxyEvent {
+  return makeEvent({
+    ...overrides,
+    requestContext: {
+      http: { method: overrides.httpMethod || 'GET' },
+      authorizer: { jwt: { claims: { 'cognito:groups': groups } } },
+    } as any,
+  });
+}
+
 function makeEvent(overrides: Partial<APIGatewayProxyEvent> = {}): APIGatewayProxyEvent {
   return {
     body: null,
@@ -616,5 +629,128 @@ describe('POST /devices/merge', () => {
     expect(body.merged_device_uids).toContain('dev:source');
     expect(body.merged_device_uids).toContain('dev:source-old');
     expect(body.deleted_serial_number).toBe('sb-source');
+  });
+});
+
+describe('owner redaction', () => {
+  function ownedDevice() {
+    return makeDdbDevice({
+      assigned_to: 'pat@example.com',
+      assigned_to_name: 'Pat Owner',
+    });
+  }
+
+  function resolveOwned() {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'songbird01-bds',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+  }
+
+  it('omits owner fields from the device list for a viewer', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    const result = await handler(withGroups('Viewer'));
+    const device = JSON.parse(result.body).devices[0];
+
+    expect(result.statusCode).toBe(200);
+    expect(device.serial_number).toBe('songbird01-bds');
+    expect(device).not.toHaveProperty('assigned_to');
+    expect(device).not.toHaveProperty('assigned_to_name');
+  });
+
+  it('omits owner fields from the device list when groups are missing', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    const result = await handler(makeEvent());
+    const device = JSON.parse(result.body).devices[0];
+
+    expect(device).not.toHaveProperty('assigned_to');
+    expect(device).not.toHaveProperty('assigned_to_name');
+  });
+
+  it('keeps owner fields in the device list for an admin', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    const result = await handler(withGroups('Admin'));
+    const device = JSON.parse(result.body).devices[0];
+
+    expect(device.assigned_to).toBe('pat@example.com');
+    expect(device.assigned_to_name).toBe('Pat Owner');
+  });
+
+  it('omits owner fields for API Gateway viewer claims and keeps them when Admin is present', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    for (const claim of ['[Viewer]', '["Viewer"]', 'viewer']) {
+      const result = await handler(withGroups(claim));
+      const device = JSON.parse(result.body).devices[0];
+      expect(device).not.toHaveProperty('assigned_to');
+      expect(device).not.toHaveProperty('assigned_to_name');
+    }
+
+    for (const claim of ['[Admin]', 'Viewer,Admin', '["Admin"]', '[Admin Viewer]']) {
+      const result = await handler(withGroups(claim));
+      const device = JSON.parse(result.body).devices[0];
+      expect(device.assigned_to).toBe('pat@example.com');
+      expect(device.assigned_to_name).toBe('Pat Owner');
+    }
+  });
+
+  it('keeps owner fields for Sales and FieldEngineering', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    for (const group of ['Sales', 'FieldEngineering']) {
+      const result = await handler(withGroups(group));
+      const device = JSON.parse(result.body).devices[0];
+      expect(device.assigned_to).toBe('pat@example.com');
+      expect(device.assigned_to_name).toBe('Pat Owner');
+    }
+  });
+
+  it('omits owner fields from GET device for a viewer and keeps them for an admin', async () => {
+    resolveOwned();
+    ddbMock.on(GetCommand).resolves({ Item: ownedDevice() });
+
+    const viewer = await handler(withGroups('Viewer', {
+      pathParameters: { serial_number: 'songbird01-bds' },
+    }));
+    const viewerBody = JSON.parse(viewer.body);
+    expect(viewer.statusCode).toBe(200);
+    expect(viewerBody.device_uid).toBe('dev:1234');
+    expect(viewerBody).not.toHaveProperty('assigned_to');
+    expect(viewerBody).not.toHaveProperty('assigned_to_name');
+
+    const admin = await handler(withGroups(['Admin'], {
+      pathParameters: { serial_number: 'songbird01-bds' },
+    }));
+    const adminBody = JSON.parse(admin.body);
+    expect(adminBody.assigned_to).toBe('pat@example.com');
+    expect(adminBody.assigned_to_name).toBe('Pat Owner');
+  });
+
+  it('omits owner fields from a viewer PATCH response and keeps them for an admin', async () => {
+    resolveOwned();
+    ddbMock.on(UpdateCommand).resolves({ Attributes: ownedDevice() });
+
+    const viewer = await handler(withGroups('Viewer', {
+      httpMethod: 'PATCH',
+      pathParameters: { serial_number: 'songbird01-bds' },
+      body: JSON.stringify({ name: 'Renamed' }),
+    }));
+    const viewerBody = JSON.parse(viewer.body);
+    expect(viewer.statusCode).toBe(200);
+    expect(viewerBody).not.toHaveProperty('assigned_to');
+    expect(viewerBody).not.toHaveProperty('assigned_to_name');
+
+    const admin = await handler(withGroups('Admin', {
+      httpMethod: 'PATCH',
+      pathParameters: { serial_number: 'songbird01-bds' },
+      body: JSON.stringify({ name: 'Renamed' }),
+    }));
+    const adminBody = JSON.parse(admin.body);
+    expect(adminBody.assigned_to).toBe('pat@example.com');
+    expect(adminBody.assigned_to_name).toBe('Pat Owner');
   });
 });
