@@ -187,6 +187,46 @@ describe('CommandPanel', () => {
     expect(screen.getByText('⏳ Queued')).toBeInTheDocument();
   });
 
+  it('shows Offline and a queue warning when the device was last seen months ago', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T21:00:00.000Z'));
+    try {
+      render(
+        <CommandPanel
+          {...defaultProps}
+          connectionStatus="online"
+          lastSeen="2026-03-03T21:00:00.000Z"
+        />
+      );
+      const status = screen.getByTestId('device-connection-status');
+      expect(status).toHaveTextContent('Offline');
+      expect(status).toHaveTextContent(/last seen/i);
+      expect(screen.getByText('Commands queue until the device syncs.')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows Connected when the device was seen within 15 minutes', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-03T21:00:00.000Z'));
+    try {
+      render(
+        <CommandPanel
+          {...defaultProps}
+          connectionStatus="offline"
+          lastSeen="2026-12-03T20:50:00.000Z"
+        />
+      );
+      const status = screen.getByTestId('device-connection-status');
+      expect(status).toHaveTextContent('Connected');
+      expect(status).not.toHaveTextContent('Offline');
+      expect(screen.queryByText('Commands queue until the device syncs.')).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('displays last command with status "error"', () => {
     const lastCommand: Command = {
       command_id: 'cmd-3',

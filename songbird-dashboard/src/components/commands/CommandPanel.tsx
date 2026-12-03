@@ -25,7 +25,8 @@ import { useSendPing, useSendLocate, useSendPlayMelody, useSendUnlock } from '@/
 import { useCanUnlockDevice } from '@/hooks/useAuth';
 import { useToast } from '@/components/ui/use-toast';
 import { formatRelativeTime } from '@/utils/formatters';
-import type { Command } from '@/types';
+import { deviceConnectionState } from '@/utils/deviceConnection';
+import type { Command, DeviceStatus } from '@/types';
 import type { UnlockType } from '@/api/commands';
 
 interface CommandPanelProps {
@@ -35,6 +36,10 @@ interface CommandPanelProps {
   transitLocked?: boolean;
   demoLocked?: boolean;
   assignedTo?: string;
+  /** API status. Ignored when lastSeen is a real timestamp. */
+  connectionStatus?: DeviceStatus;
+  /** ISO (or epoch) time the device last synced. Same 15-minute rule as the fleet. */
+  lastSeen?: string;
 }
 
 const melodies = [
@@ -52,6 +57,8 @@ export function CommandPanel({
   transitLocked,
   demoLocked,
   assignedTo,
+  connectionStatus,
+  lastSeen,
 }: CommandPanelProps) {
   const [selectedMelody, setSelectedMelody] = useState('connected');
   const [locateDuration, setLocateDuration] = useState(30);
@@ -66,6 +73,8 @@ export function CommandPanel({
   const { canUnlock } = useCanUnlockDevice(assignedTo);
 
   const isLocked = transitLocked || demoLocked;
+  const connected =
+    deviceConnectionState({ status: connectionStatus, lastSeen }) === 'connected';
 
   const isLoading =
     pingMutation.isPending ||
@@ -117,6 +126,27 @@ export function CommandPanel({
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
+        <div data-testid="device-connection-status" className="space-y-2">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 rounded-full ${connected ? 'bg-green-500' : 'bg-red-500'}`}
+            />
+            <span className={`text-sm font-medium ${connected ? 'text-green-600' : 'text-red-600'}`}>
+              {connected ? 'Connected' : 'Offline'}
+            </span>
+            {!connected && (
+              <span className="text-sm text-muted-foreground">
+                Last seen {lastSeen ? formatRelativeTime(lastSeen) : 'unknown'}
+              </span>
+            )}
+          </div>
+          {!connected && (
+            <p className="text-sm text-amber-800 bg-amber-50 border border-amber-200 p-3 rounded-md">
+              Commands queue until the device syncs.
+            </p>
+          )}
+        </div>
+
         {/* Quick Commands */}
         <div className="grid grid-cols-2 gap-2 sm:gap-3">
           <Button

@@ -658,6 +658,9 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                         }
                       }}
                       isDeleting={deleteJourneyMutation.isPending}
+                      selectedPointTimes={
+                        selectedJourneyId ? journeyPoints.map((point) => point.time) : undefined
+                      }
                     />
                   </div>
                   <div className="lg:col-span-3">
@@ -845,6 +848,8 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
               transitLocked={device.transit_locked}
               demoLocked={device.demo_locked}
               assignedTo={device.assigned_to}
+              connectionStatus={device.status}
+              lastSeen={device.last_seen}
             />
           )}
 
