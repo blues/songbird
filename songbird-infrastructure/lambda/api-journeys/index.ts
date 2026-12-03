@@ -13,9 +13,10 @@
 
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, QueryCommand, UpdateCommand, DeleteCommand, GetCommand, BatchWriteCommand } from '@aws-sdk/lib-dynamodb';
+import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { APIGatewayProxyEvent, APIGatewayProxyEventV2, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice } from '../shared/device-lookup';
-import { parseIntParam } from '../shared/utils';
+import { parseIntParam, safeStringify } from '../shared/utils';
 
 // Type for location point items from DynamoDB
 interface LocationPoint {
@@ -63,10 +64,61 @@ const JOURNEYS_TABLE = process.env.JOURNEYS_TABLE!;
 const LOCATIONS_TABLE = process.env.LOCATIONS_TABLE!;
 const DEVICES_TABLE = process.env.DEVICES_TABLE!;
 const TELEMETRY_TABLE = process.env.TELEMETRY_TABLE!;
-const MAPBOX_TOKEN = process.env.MAPBOX_TOKEN;
+const secretsClient = new SecretsManagerClient({});
+
+// Cache the token to avoid fetching on every request (warm invocations reuse it)
+let cachedMapboxToken: string | null = null;
+
+/**
+ * Fetch the Mapbox API token from Secrets Manager at runtime.
+ * Returns null when the secret is not configured or the token is missing,
+ * so callers can degrade gracefully (map matching becomes unavailable).
+ *
+ * The ARN is read on each call so a missing env var still fails closed even
+ * after an earlier invocation cached a token.
+ */
+async function getMapboxToken(): Promise<string | null> {
+  const secretArn = process.env.MAPBOX_SECRET_ARN || '';
+  if (!secretArn) {
+    return null;
+  }
+
+  if (cachedMapboxToken) {
+    return cachedMapboxToken;
+  }
+
+  try {
+    const response = await secretsClient.send(
+      new GetSecretValueCommand({ SecretId: secretArn })
+    );
+
+    if (!response.SecretString) {
+      return null;
+    }
+
+    // Secret may be a bare token or a JSON object with a `token` field.
+    let token: string | undefined;
+    try {
+      const parsed = JSON.parse(response.SecretString);
+      token = parsed.token || parsed.MAPBOX_TOKEN;
+    } catch {
+      token = response.SecretString;
+    }
+
+    if (!token) {
+      return null;
+    }
+
+    cachedMapboxToken = token;
+    return cachedMapboxToken;
+  } catch (err) {
+    console.error('Failed to fetch Mapbox token from Secrets Manager:', err);
+    return null;
+  }
+}
 
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-  console.log('Request:', JSON.stringify(event));
+  console.log('Request:', safeStringify(event));
 
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -309,7 +361,8 @@ async function matchJourney(
   journeyId: number,
   headers: Record<string, string>
 ): Promise<APIGatewayProxyResult> {
-  if (!MAPBOX_TOKEN) {
+  const mapboxToken = await getMapboxToken();
+  if (!mapboxToken) {
     return {
       statusCode: 500,
       headers,
@@ -401,7 +454,7 @@ async function matchJourney(
     .join(';');
 
   // Call Mapbox Map Matching API
-  const mapMatchUrl = `https://api.mapbox.com/matching/v5/mapbox/driving/${coordinates}?access_token=${MAPBOX_TOKEN}&geometries=geojson&radiuses=${radiuses}&timestamps=${timestamps}&overview=full&steps=false`;
+  const mapMatchUrl = `https://api.mapbox.com/matching/v5/mapbox/driving/${coordinates}?access_token=${mapboxToken}&geometries=geojson&radiuses=${radiuses}&timestamps=${timestamps}&overview=full&steps=false`;
 
   console.log(`Calling Mapbox Map Matching API for journey ${journeyId} with ${sampledPoints.length} points`);
 
@@ -410,7 +463,7 @@ async function matchJourney(
     const data = await response.json() as MapboxMatchResponse;
 
     if (data.code !== 'Ok' || !data.matchings || data.matchings.length === 0) {
-      console.error('Map matching failed:', data);
+      console.error('Map matching failed:', safeStringify(data));
       return {
         statusCode: 400,
         headers,

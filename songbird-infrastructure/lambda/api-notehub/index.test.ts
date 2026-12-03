@@ -138,6 +138,39 @@ describe('GET /v1/notehub/status - healthy', () => {
     expect(body.last_checked).toBeDefined();
   });
 
+  it('redacts secrets in route URLs when logging the Notehub routes response', async () => {
+    const secret = 'route-url-secret';
+    mockNotehubApis({
+      routes: [
+        {
+          uid: 'route:1',
+          label: 'Ingest',
+          type: 'http',
+          disabled: false,
+          modified: '2024-06-01',
+          url: `https://hooks.example.com/ingest?access_token=${secret}&sn=songbird01&file=track.qo`,
+        },
+      ],
+    });
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await handler(makeEvent());
+      expect(result.statusCode).toBe(200);
+      const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+        .map((args) => args.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' '))
+        .join('\n');
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain('Ingest');
+      expect(logged).toContain('songbird01');
+      expect(logged).toContain('track.qo');
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+
   it('returns warning status when all routes are disabled', async () => {
     mockNotehubApis({
       routes: [

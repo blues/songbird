@@ -8,12 +8,16 @@ import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useActivity } from '@/hooks/useActivity';
 import { formatRelativeTime } from '@/utils/formatters';
-import type { DashboardStats } from '@/types';
+import type { Alert, DashboardStats, Device } from '@/types';
 
 interface DashboardProps {
   mapboxToken: string;
   selectedFleet?: string;
 }
+
+// One empty array per missing payload, so memo deps stay stable across renders.
+const EMPTY_DEVICES: Device[] = [];
+const EMPTY_ALERTS: Alert[] = [];
 
 export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
   const navigate = useNavigate();
@@ -23,8 +27,8 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
   const { data: alertsData } = useActiveAlerts();
   const { data: activityData, isLoading: activityLoading } = useActivity(24, 20);
 
-  const devices = devicesData?.devices || [];
-  const activeAlerts = alertsData?.alerts || [];
+  const devices = devicesData?.devices ?? EMPTY_DEVICES;
+  const activeAlerts = alertsData?.alerts ?? EMPTY_ALERTS;
   const activeAlertCount = alertsData?.active_count || 0;
   const recentActivity = activityData?.activities || [];
 

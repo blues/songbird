@@ -38,6 +38,7 @@ import {
   truncateDeviceUid,
 } from '@/utils/formatters';
 import type { LocationSource } from '@/types';
+import { isValidSerialNumber } from '@/pages/serialNumber';
 
 // Location source display configuration
 function getLocationSourceInfo(source?: LocationSource | string) {
@@ -66,6 +67,8 @@ export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {
   const [authChecked, setAuthChecked] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
+  const serialIsValid = isValidSerialNumber(serialNumber);
+
   // Check if user is authenticated
   useEffect(() => {
     async function checkAuth() {
@@ -85,8 +88,12 @@ export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {
   const { data: device, isLoading, error } = useQuery({
     queryKey: ['public-device', serialNumber],
     queryFn: () => getPublicDevice(serialNumber!),
-    enabled: !!serialNumber,
-    refetchInterval: 30_000, // Refresh every 30 seconds
+    // Only enable for a syntactically valid serial number (untrusted URL input).
+    enabled: serialIsValid,
+    // Don't hammer the API when the device doesn't exist / serial is bad.
+    retry: false,
+    // Poll while healthy, but stop polling once a request has errored (e.g. 404).
+    refetchInterval: (query) => (query.state.error ? false : 30_000),
   });
 
   // Transform recent_telemetry for chart
@@ -103,8 +110,28 @@ export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {
   const sparklineHumidity = chartData.slice(0, 20).map(t => t.humidity || 0);
 
   // Redirect authenticated users to full device detail view
-  if (authChecked && isAuthenticated && serialNumber) {
+  if (authChecked && isAuthenticated && serialIsValid) {
     return <Navigate to={`/devices/${serialNumber}`} replace />;
+  }
+
+  // Invalid/untrusted serial number: never query, show Not Found immediately.
+  if (!serialIsValid) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-background">
+        <div className="text-center">
+          <h1 className="text-2xl font-bold text-red-500 mb-2">Device Not Found</h1>
+          <p className="text-muted-foreground mb-4">
+            The device you're looking for doesn't exist or is unavailable.
+          </p>
+          <Link to="/">
+            <Button>
+              <LogIn className="h-4 w-4 mr-2" />
+              Sign In to Dashboard
+            </Button>
+          </Link>
+        </div>
+      </div>
+    );
   }
 
   // Show loading while checking auth or loading device
