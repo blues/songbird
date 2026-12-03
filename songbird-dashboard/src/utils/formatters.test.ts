@@ -18,6 +18,7 @@ import {
   formatDate,
   formatTime,
   formatDateTime,
+  formatRelativeTime,
 } from './formatters';
 
 describe('celsiusToFahrenheit', () => {
@@ -182,6 +183,21 @@ describe('truncateDeviceUid', () => {
 
   it('leaves short UIDs untouched', () => {
     expect(truncateDeviceUid('short')).toBe('short');
+  });
+});
+
+describe('formatRelativeTime', () => {
+  it('formats a recent timestamp as relative time', () => {
+    expect(formatRelativeTime(new Date())).toMatch(/ago/);
+    expect(formatRelativeTime(Date.now())).toMatch(/ago/);
+  });
+
+  it('returns -- for missing or unparseable timestamps instead of throwing', () => {
+    expect(formatRelativeTime(undefined)).toBe('--');
+    expect(formatRelativeTime(null)).toBe('--');
+    expect(formatRelativeTime('')).toBe('--');
+    expect(formatRelativeTime('not-a-date')).toBe('--');
+    expect(formatRelativeTime(new Date(NaN))).toBe('--');
   });
 });
 

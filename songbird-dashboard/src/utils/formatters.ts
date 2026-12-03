@@ -5,10 +5,44 @@
 import { formatDistanceToNow, format, parseISO } from 'date-fns';
 
 /**
- * Format a timestamp as relative time (e.g., "2 minutes ago")
+ * Coerce an API timestamp into a Date.
+ *
+ * Command rows are not guaranteed to carry a usable `created_at`: an ack
+ * written before the command record exists is an UpdateItem that never sets
+ * the attribute, and a non-ISO string makes date-fns throw RangeError
+ * ("Invalid time value"). That exception used to unmount the whole app.
  */
-export function formatRelativeTime(timestamp: string | Date): string {
-  const date = typeof timestamp === 'string' ? parseISO(timestamp) : timestamp;
+function toValidDate(timestamp: string | Date | number | null | undefined): Date | null {
+  if (timestamp == null || timestamp === '') return null;
+
+  if (timestamp instanceof Date) {
+    return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+  }
+
+  if (typeof timestamp === 'number') {
+    return Number.isFinite(timestamp) ? new Date(timestamp) : null;
+  }
+
+  const trimmed = timestamp.trim();
+  // Epoch milliseconds (or seconds) occasionally arrive as numeric strings.
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    return Number.isFinite(numeric) ? new Date(numeric) : null;
+  }
+
+  const parsed = parseISO(trimmed);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/**
+ * Format a timestamp as relative time (e.g., "2 minutes ago").
+ * Returns "--" when the value is missing or not a real date instead of throwing.
+ */
+export function formatRelativeTime(
+  timestamp: string | Date | number | null | undefined
+): string {
+  const date = toValidDate(timestamp);
+  if (!date) return '--';
   return formatDistanceToNow(date, { addSuffix: true });
 }
 

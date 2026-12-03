@@ -1,6 +1,7 @@
 import { Outlet } from 'react-router-dom';
 import { Header } from './Header';
 import { Sidebar } from './Sidebar';
+import { RouteErrorBoundary } from './RouteErrorBoundary';
 
 interface LayoutProps {
   user?: { username: string; email: string };
@@ -33,7 +34,9 @@ export function Layout({
         <Sidebar />
         <main className="flex-1 overflow-auto">
           <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
-            <Outlet />
+            <RouteErrorBoundary>
+              <Outlet />
+            </RouteErrorBoundary>
           </div>
         </main>
       </div>
