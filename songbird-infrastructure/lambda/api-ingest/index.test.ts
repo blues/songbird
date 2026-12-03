@@ -1203,6 +1203,66 @@ describe('handler - session info extraction', () => {
     expect(values[':nc_version']).toBe('4.5.6');
     expect(values[':nc_sku']).toBe('NOTE-WBGLW');
   });
+
+  it('stores versions from a single-quoted host dict and a plain Notecard string', async () => {
+    const notehubEvent = makeNotehubEvent({
+      file: '_session.qo',
+      firmware_host:
+        "{'org':'Blues Inc.'s','product':'Songbird','version':'1.7.17','ver_major':1,'debug':True,'beta':False,'extra':None,}",
+      firmware_notecard: 'notecard-7.5.2.17004',
+      sku: 'NOTE-WBGLW',
+    });
+
+    await handler(makeEvent(notehubEvent));
+
+    const deviceUpdate = ddbMock.commandCalls(UpdateCommand).find(
+      c => c.args[0].input.TableName === process.env.DEVICES_TABLE
+    );
+    const values = deviceUpdate!.args[0].input.ExpressionAttributeValues!;
+    expect(values[':fw_version']).toBe('1.7.17');
+    expect(values[':nc_version']).toBe('notecard-7.5.2.17004');
+    expect(values[':fw_version']).not.toContain('{');
+    expect(values[':nc_version']).not.toContain('{');
+  });
+
+  it('stores an already-parsed firmware object and a single-quoted Notecard dict', async () => {
+    const notehubEvent = makeNotehubEvent({
+      file: '_session.qo',
+      firmware_host: { org: 'Blues Inc.', product: 'Songbird', version: '3.0.0' },
+      firmware_notecard: "{'org':'Blues Wireless','product':'Notecard','version':'notecard-7.5.2.17004'}",
+    });
+
+    await handler(makeEvent(notehubEvent));
+
+    const deviceUpdate = ddbMock.commandCalls(UpdateCommand).find(
+      c => c.args[0].input.TableName === process.env.DEVICES_TABLE
+    );
+    const values = deviceUpdate!.args[0].input.ExpressionAttributeValues!;
+    expect(values[':fw_version']).toBe('3.0.0');
+    expect(values[':nc_version']).toBe('notecard-7.5.2.17004');
+  });
+
+  it('does not write firmware versions when the session blobs are unparsable', async () => {
+    const notehubEvent = makeNotehubEvent({
+      file: '_session.qo',
+      firmware_host: "{'org':'Blues Inc.', 'product':",
+      firmware_notecard: 'not a version',
+      sku: 'NOTE-WBGLW',
+    });
+
+    await handler(makeEvent(notehubEvent));
+
+    const deviceUpdate = ddbMock.commandCalls(UpdateCommand).find(
+      c => c.args[0].input.TableName === process.env.DEVICES_TABLE
+    );
+    const input = deviceUpdate!.args[0].input;
+    const values = input.ExpressionAttributeValues!;
+    expect(values[':fw_version']).toBeUndefined();
+    expect(values[':nc_version']).toBeUndefined();
+    expect(input.UpdateExpression).not.toContain('firmware_version');
+    expect(input.UpdateExpression).not.toContain('notecard_version');
+    expect(values[':nc_sku']).toBe('NOTE-WBGLW');
+  });
 });
 
 describe('handler - mode change tracking', () => {

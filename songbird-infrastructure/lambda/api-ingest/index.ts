@@ -14,6 +14,7 @@ import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-sec
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { handleDeviceAlias } from '../shared/device-lookup';
 import { ACKNOWLEDGED, computeAckShard } from '../shared/constants';
+import { parseFirmwareVersion } from '../shared/firmwareVersion';
 import { safeStringify } from '../shared/utils';
 
 // Initialize clients
@@ -226,9 +227,11 @@ interface NotehubEvent {
   fleets?: string[];
   // GPS timestamp for _track.qo events
   where_when?: number;  // Unix timestamp when GPS fix was captured (more accurate than 'when' for tracking)
-  // Session fields (_session.qo) - may appear at top level or in body
-  firmware_host?: string;     // JSON string with host firmware info
-  firmware_notecard?: string; // JSON string with Notecard firmware info
+  // Session fields (_session.qo) - may appear at top level or in body.
+  // firmware_host is the dfu.status object, usually echoed with single quotes.
+  // firmware_notecard is the card's own version: a plain string, JSON, or the same dict.
+  firmware_host?: unknown;
+  firmware_notecard?: unknown;
   sku?: string;               // Notecard SKU (e.g., "NOTE-WBGLW")
   power_usb?: boolean;        // true if device is USB powered
 }
@@ -622,24 +625,20 @@ function extractSessionInfo(event: NotehubEvent): SessionInfo | undefined {
 
   const sessionInfo: SessionInfo = {};
 
-  // Parse host firmware version
-  if (event.firmware_host) {
-    try {
-      const hostFirmware = JSON.parse(event.firmware_host);
-      sessionInfo.firmware_version = hostFirmware.version;
-    } catch (e) {
-      console.error('Failed to parse firmware_host:', e);
-    }
+  // A null parse leaves the field unset. updateDeviceMetadata only SETs a
+  // present version, so a bad payload cannot clear a version already stored.
+  const firmwareVersion = parseFirmwareVersion(event.firmware_host);
+  if (firmwareVersion) {
+    sessionInfo.firmware_version = firmwareVersion;
+  } else if (event.firmware_host) {
+    console.error('Failed to parse firmware_host');
   }
 
-  // Parse Notecard firmware version
-  if (event.firmware_notecard) {
-    try {
-      const notecardFirmware = JSON.parse(event.firmware_notecard);
-      sessionInfo.notecard_version = notecardFirmware.version;
-    } catch (e) {
-      console.error('Failed to parse firmware_notecard:', e);
-    }
+  const notecardVersion = parseFirmwareVersion(event.firmware_notecard);
+  if (notecardVersion) {
+    sessionInfo.notecard_version = notecardVersion;
+  } else if (event.firmware_notecard) {
+    console.error('Failed to parse firmware_notecard');
   }
 
   // SKU
@@ -1434,14 +1433,15 @@ async function updateDeviceMetadata(event: SongbirdEvent): Promise<void> {
     }
   }
 
-  // Update firmware versions from _session.qo events
-  if (event.session?.firmware_version) {
+  // Update firmware versions from _session.qo events. Omit the attribute when
+  // this session has no parsed version so a later null cannot replace a good one.
+  if (typeof event.session?.firmware_version === 'string' && event.session.firmware_version.length > 0) {
     updateExpressions.push('#fw_version = :fw_version');
     expressionAttributeNames['#fw_version'] = 'firmware_version';
     expressionAttributeValues[':fw_version'] = event.session.firmware_version;
   }
 
-  if (event.session?.notecard_version) {
+  if (typeof event.session?.notecard_version === 'string' && event.session.notecard_version.length > 0) {
     updateExpressions.push('#nc_version = :nc_version');
     expressionAttributeNames['#nc_version'] = 'notecard_version';
     expressionAttributeValues[':nc_version'] = event.session.notecard_version;

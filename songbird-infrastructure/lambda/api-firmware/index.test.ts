@@ -226,6 +226,30 @@ describe('API Firmware Lambda', () => {
       expect(body.firmware[0].version).toBe('2.0.0');
     });
 
+    it('extracts version from a single-quoted or JSON version string', async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        text: () => Promise.resolve(JSON.stringify([
+          {
+            filename: 'songbird-v1.7.17.bin',
+            version: "{'org':'Blues Inc.'s','product':'Songbird','version':'1.7.17','debug':True,}",
+            type: 'host',
+          },
+          {
+            filename: 'songbird-v1.2.3.bin',
+            version: JSON.stringify({ org: 'Blues Inc.', version: '1.2.3' }),
+            type: 'host',
+          },
+        ])),
+      });
+
+      const result = await handler(makeEvent());
+      expect(result.statusCode).toBe(200);
+      const body = JSON.parse(result.body as string);
+      expect(body.firmware[0].version).toBe('1.7.17');
+      expect(body.firmware[1].version).toBe('1.2.3');
+    });
+
     it('returns empty array when no firmware exists', async () => {
       fetchMock.mockResolvedValueOnce({
         ok: true,
@@ -282,6 +306,50 @@ describe('API Firmware Lambda', () => {
         requested_version: '1.2.0',
         status: 'downloading',
       });
+    });
+
+    it('parses a DFU current value that arrives as a string', async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        text: () => Promise.resolve(JSON.stringify({
+          firmware_type: 'host',
+          devices: [
+            {
+              device_uid: 'dev:dict',
+              sn: 'songbird02',
+              current: "{'org':'Blues Inc.','product':'Songbird','version':'1.7.17','debug':True,'beta':False,'extra':None,}",
+              status: {
+                requested_version: "{'version':'1.8.0','org':'Blues Inc.'}",
+              },
+            },
+            {
+              device_uid: 'dev:plain',
+              sn: 'songbird03',
+              current: 'notecard-7.5.2.17004',
+            },
+            {
+              device_uid: 'dev:garbage',
+              sn: 'songbird04',
+              current: 'not a version',
+            },
+          ],
+        })),
+      });
+
+      const event = makeEvent({
+        rawPath: '/v1/firmware/status',
+        requestContext: makeAdminContext('GET', '/v1/firmware/status'),
+      });
+      const result = await handler(event);
+      expect(result.statusCode).toBe(200);
+      const body = JSON.parse(result.body as string);
+      expect(body.devices[0]).toMatchObject({
+        current_version: '1.7.17',
+        requested_version: '1.8.0',
+      });
+      expect(body.devices[0].current_version).not.toContain('{');
+      expect(body.devices[1].current_version).toBe('notecard-7.5.2.17004');
+      expect(body.devices[2].current_version).toBeUndefined();
     });
 
     it('redacts secrets in the raw DFU status log', async () => {
