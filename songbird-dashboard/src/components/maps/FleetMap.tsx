@@ -6,6 +6,7 @@ import { DeviceStatus } from '@/components/devices/DeviceStatus';
 import { formatRelativeTime } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
+import { devicePinClass } from '@/components/maps/devicePinClass';
 import { useStyleReload } from '@/components/maps/useStyleReload';
 import { usePreferences } from '@/contexts/usePreferences';
 import type { Device } from '@/types';
@@ -126,13 +127,7 @@ export function FleetMap({
               onMouseLeave={() => setHoveredDevice(null)}
             >
               <MapPin
-                className={`h-8 w-8 ${
-                  device.status === 'online'
-                    ? 'text-green-500'
-                    : device.status === 'offline'
-                    ? 'text-red-500'
-                    : 'text-gray-400'
-                }`}
+                className={`h-8 w-8 ${devicePinClass(device.status)}`}
                 fill="currentColor"
                 strokeWidth={1.5}
                 stroke="white"

@@ -3,14 +3,17 @@ import Map, { Source, Layer, Marker, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin } from 'lucide-react';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
+import { devicePinClass } from '@/components/maps/devicePinClass';
 import { useStyleReload } from '@/components/maps/useStyleReload';
 import { usePreferences } from '@/contexts/usePreferences';
-import type { LocationPoint } from '@/types';
+import type { DeviceStatus, LocationPoint } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 
 interface LocationTrailProps {
   locations: LocationPoint[];
   currentLocation?: { lat: number; lon: number };
+  /** Device connection status. Missing status renders the current pin gray. */
+  status?: DeviceStatus;
   mapboxToken: string;
   className?: string;
 }
@@ -18,6 +21,7 @@ interface LocationTrailProps {
 export function LocationTrail({
   locations,
   currentLocation: deviceLocation,
+  status,
   mapboxToken,
   className,
 }: LocationTrailProps) {
@@ -169,7 +173,7 @@ export function LocationTrail({
             anchor="bottom"
           >
             <MapPin
-              className="h-8 w-8 text-green-500"
+              className={`h-8 w-8 ${devicePinClass(status)}`}
               fill="currentColor"
               strokeWidth={1.5}
               stroke="white"

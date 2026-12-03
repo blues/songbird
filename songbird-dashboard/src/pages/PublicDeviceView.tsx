@@ -299,6 +299,7 @@ export function PublicDeviceView({ mapboxToken }: PublicDeviceViewProps) {
                     ? { lat: device.latitude, lon: device.longitude }
                     : undefined
                 }
+                status={device.status}
                 mapboxToken={mapboxToken}
                 className="h-[300px] rounded-b-lg overflow-hidden"
               />

@@ -103,11 +103,11 @@ vi.mock('react-map-gl', async () => {
     return React.createElement('div', { 'data-testid': 'map', 'data-map-style': mapStyle }, children);
   });
   const empty = () => null;
-  function Marker() {
+  function Marker(props: { children?: React.ReactNode }) {
     React.useEffect(() => {
       harness.markerMounts.n += 1;
     }, []);
-    return React.createElement('div', { 'data-testid': 'device-marker' });
+    return React.createElement('div', { 'data-testid': 'device-marker' }, props.children);
   }
   return {
     default: MapGL,
@@ -361,16 +361,65 @@ describe('Fleet map controls', () => {
   });
 });
 
+const trailPoint = { time: '2026-01-01T00:00:00Z', lat: 30.27, lon: -97.74 };
+
+function currentLocationPin(): SVGElement {
+  const pin = screen.getByTestId('device-marker').querySelector('svg');
+  if (!(pin instanceof SVGElement)) {
+    throw new Error('current location pin was not rendered');
+  }
+  return pin;
+}
+
 describe('device location map style', () => {
   it('opens on the saved map style', () => {
     harness.preferences.map_style = 'street';
     render(
       <LocationTrail
-        locations={[{ time: '2026-01-01T00:00:00Z', lat: 30.27, lon: -97.74 }]}
+        locations={[trailPoint]}
         mapboxToken="pk.test"
       />,
     );
 
     expect(screen.getByTestId('map')).toHaveAttribute('data-map-style', MAP_STYLES.street);
+  });
+
+  it('renders the current pin red for an offline device', () => {
+    render(
+      <LocationTrail
+        locations={[trailPoint]}
+        status="offline"
+        mapboxToken="pk.test"
+      />,
+    );
+
+    const pin = currentLocationPin();
+    expect(pin).toHaveClass('text-red-500');
+    expect(pin).not.toHaveClass('text-green-500');
+  });
+
+  it('renders the current pin green for an online device', () => {
+    render(
+      <LocationTrail
+        locations={[trailPoint]}
+        status="online"
+        mapboxToken="pk.test"
+      />,
+    );
+
+    expect(currentLocationPin()).toHaveClass('text-green-500');
+  });
+
+  it('renders the current pin gray when status is missing', () => {
+    render(
+      <LocationTrail
+        locations={[trailPoint]}
+        mapboxToken="pk.test"
+      />,
+    );
+
+    const pin = currentLocationPin();
+    expect(pin).toHaveClass('text-gray-400');
+    expect(pin).not.toHaveClass('text-green-500');
   });
 });

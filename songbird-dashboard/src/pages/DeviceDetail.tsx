@@ -609,6 +609,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                         source: l.source,
                       }))}
                       currentLocation={device.latitude && device.longitude ? { lat: device.latitude, lon: device.longitude } : undefined}
+                      status={device.status}
                       mapboxToken={mapboxToken}
                       className="h-[300px] rounded-b-lg overflow-hidden"
                     />
@@ -616,6 +617,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                     <LocationTrail
                       locations={[]}
                       currentLocation={device.latitude && device.longitude ? { lat: device.latitude, lon: device.longitude } : undefined}
+                      status={device.status}
                       mapboxToken={mapboxToken}
                       className="h-[300px] rounded-b-lg overflow-hidden"
                     />
