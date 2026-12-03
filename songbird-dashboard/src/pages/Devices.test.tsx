@@ -34,6 +34,7 @@ vi.mock('@/hooks/useSettings', () => ({
 
 vi.mock('@/hooks/useAuth', () => ({
   useIsAdmin: () => ({ isAdmin: false, isLoading: false }),
+  useIsViewerOnly: () => ({ isViewerOnly: false, isLoading: false }),
 }));
 
 vi.mock('@/components/devices/MergeDevicesDialog', () => ({

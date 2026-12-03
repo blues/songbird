@@ -11,6 +11,7 @@ import {
   formatRelativeTime,
 } from '@/utils/formatters';
 import { usePreferences } from '@/contexts/usePreferences';
+import { useIsViewerOnly } from '@/hooks/useAuth';
 import type { Device, LocationSource } from '@/types';
 
 // Location source display configuration
@@ -38,6 +39,8 @@ interface DeviceCardProps {
 
 export function DeviceCard({ device, alertCount = 0 }: DeviceCardProps) {
   const { preferences } = usePreferences();
+  const { isViewerOnly } = useIsViewerOnly();
+  const showOwner = !isViewerOnly;
   const tempUnit = preferences.temp_unit === 'fahrenheit' ? 'F' : 'C';
   const battery = formatBattery(device.voltage);
 
@@ -55,7 +58,7 @@ export function DeviceCard({ device, alertCount = 0 }: DeviceCardProps) {
                 )}
                 {device.name || device.serial_number || device.device_uid}
               </h3>
-              {(device.assigned_to_name || device.assigned_to) && (
+              {showOwner && (device.assigned_to_name || device.assigned_to) && (
                 <p className="text-sm text-muted-foreground">{device.assigned_to_name || device.assigned_to}</p>
               )}
             </div>

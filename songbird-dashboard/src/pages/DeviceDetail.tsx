@@ -33,7 +33,7 @@ import { useVisitedCities } from '@/hooks/useVisitedCities';
 import { VisitedCitiesMap } from '@/components/maps/VisitedCitiesMap';
 import { useCommands } from '@/hooks/useCommands';
 import { useDeviceAlerts, useAcknowledgeAlert, useBulkAcknowledgeAlerts } from '@/hooks/useAlerts';
-import { useIsAdmin, useCanSendCommands } from '@/hooks/useAuth';
+import { useIsAdmin, useCanSendCommands, useIsViewerOnly } from '@/hooks/useAuth';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { usePreferences } from '@/contexts/usePreferences';
 import { formatAlertMessage } from '@/lib/alertDisplay';
@@ -290,6 +290,8 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
   // Check if user can delete journeys (admin or device owner)
   const { isAdmin } = useIsAdmin();
   const { canSend: canSendCommands } = useCanSendCommands();
+  const { isViewerOnly } = useIsViewerOnly();
+  const showOwner = !isViewerOnly;
   const [currentUserEmail, setCurrentUserEmail] = useState<string | null>(null);
 
   useEffect(() => {
@@ -398,7 +400,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
           </div>
           <div className="text-sm text-muted-foreground flex flex-wrap items-center gap-2">
             {device.fleet_name && <span>Fleet: {device.fleet_name}</span>}
-            {(device.assigned_to_name || device.assigned_to) && (
+            {showOwner && (device.assigned_to_name || device.assigned_to) && (
               <>
                 {device.fleet_name && <span>•</span>}
                 <span>Assigned: {device.assigned_to_name || device.assigned_to}</span>
@@ -981,7 +983,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                   <dt className="text-muted-foreground">Serial Number</dt>
                   <dd>
                     {device.serial_number || '--'}
-                    {device.assigned_to_name && (
+                    {showOwner && device.assigned_to_name && (
                       <span className="text-muted-foreground ml-1">({device.assigned_to_name})</span>
                     )}
                   </dd>

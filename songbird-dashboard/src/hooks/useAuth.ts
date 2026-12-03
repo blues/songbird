@@ -45,11 +45,32 @@ function useUserGroupsQuery() {
 }
 
 /**
+ * Viewer-only callers must not see who a device is assigned to.
+ *
+ * Matches the lambda helper: no groups, or every group is Viewer.
+ * A session that fails to load groups is treated as viewer-only.
+ * Admin, Sales, or FieldEngineering — including combined with Viewer — are not.
+ */
+export function isViewerOnlyRole(groups: readonly string[] | null | undefined): boolean {
+  if (!groups || groups.length === 0) return true;
+  return groups.every((group) => group === 'Viewer');
+}
+
+/**
  * Hook to check if the current user is an admin
  */
 export function useIsAdmin() {
   const { data: groups = [], isLoading } = useUserGroupsQuery();
   return { isAdmin: groups.includes('Admin'), isLoading };
+}
+
+/**
+ * Hook for the least-privileged role. While groups are loading, `data`
+ * defaults to [] so `isViewerOnly` is true until the session resolves.
+ */
+export function useIsViewerOnly() {
+  const { data: groups = [], isLoading } = useUserGroupsQuery();
+  return { isViewerOnly: isViewerOnlyRole(groups), isLoading };
 }
 
 /**
@@ -65,11 +86,8 @@ export function useUserGroups() {
  * Returns true for all roles except Viewer
  */
 export function useCanSendCommands() {
-  const { data: groups = [], isLoading } = useUserGroupsQuery();
+  const { isViewerOnly, isLoading } = useIsViewerOnly();
   // Viewers can only view, not send commands
-  // If user has no groups or only Viewer group, they cannot send
-  const isViewerOnly = groups.length === 0 ||
-    (groups.length === 1 && groups.includes('Viewer'));
   return { canSend: !isViewerOnly, isLoading };
 }
 

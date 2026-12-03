@@ -6,6 +6,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useIsViewerOnly } from '@/hooks/useAuth';
 import { DeviceCard } from './DeviceCard';
 import type { Device } from '@/types';
 
@@ -20,10 +21,15 @@ interface DeviceListProps {
 }
 
 export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceListProps) {
+  const { isViewerOnly } = useIsViewerOnly();
+  const showOwner = !isViewerOnly;
   const [sortOption, setSortOption] = useState<SortOption>('last_seen:desc');
+  const effectiveSort: SortOption = !showOwner && sortOption.startsWith('owner:')
+    ? 'last_seen:desc'
+    : sortOption;
 
   const sortedDevices = useMemo(() => {
-    const [field, direction] = sortOption.split(':') as [SortField, SortDirection];
+    const [field, direction] = effectiveSort.split(':') as [SortField, SortDirection];
     return [...devices].sort((a, b) => {
       let comparison = 0;
       switch (field) {
@@ -38,6 +44,7 @@ export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceList
           );
           break;
         case 'owner':
+          if (!showOwner) break;
           comparison = (a.assigned_to_name || a.assigned_to || '').localeCompare(
             b.assigned_to_name || b.assigned_to || ''
           );
@@ -58,7 +65,7 @@ export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceList
       }
       return direction === 'asc' ? comparison : -comparison;
     });
-  }, [devices, sortOption]);
+  }, [devices, effectiveSort, showOwner]);
 
   if (loading) {
     return (
@@ -81,7 +88,7 @@ export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceList
   return (
     <div className="space-y-4">
       <div className="flex justify-end">
-        <Select value={sortOption} onValueChange={(v) => setSortOption(v as SortOption)}>
+        <Select value={effectiveSort} onValueChange={(v) => setSortOption(v as SortOption)}>
           <SelectTrigger className="w-[200px]">
             <SelectValue placeholder="Sort by" />
           </SelectTrigger>
@@ -90,8 +97,8 @@ export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceList
             <SelectItem value="last_seen:asc">Last Activity (oldest)</SelectItem>
             <SelectItem value="serial_number:asc">Serial Number A–Z</SelectItem>
             <SelectItem value="serial_number:desc">Serial Number Z–A</SelectItem>
-            <SelectItem value="owner:asc">Owner A–Z</SelectItem>
-            <SelectItem value="owner:desc">Owner Z–A</SelectItem>
+            {showOwner && <SelectItem value="owner:asc">Owner A–Z</SelectItem>}
+            {showOwner && <SelectItem value="owner:desc">Owner Z–A</SelectItem>}
             <SelectItem value="name:asc">Device Name A–Z</SelectItem>
             <SelectItem value="name:desc">Device Name Z–A</SelectItem>
             <SelectItem value="status:asc">Status A–Z</SelectItem>

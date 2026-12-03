@@ -19,6 +19,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice, getAliasBySerial } from '../shared/device-lookup';
+import { cognitoGroupsFromEvent, redactDeviceForRole } from '../shared/redactForRole';
 import { parseIntParam, safeStringify } from '../shared/utils';
 
 const ddbClient = new DynamoDBClient({});
@@ -62,12 +63,12 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
 
     if (method === 'GET' && serialNumber) {
       // Get single device by serial number
-      return await getDeviceBySerial(serialNumber, corsHeaders);
+      return await getDeviceBySerial(serialNumber, event, corsHeaders);
     }
 
     if (method === 'PATCH' && serialNumber) {
       // Update device by serial number
-      return await updateDeviceBySerial(serialNumber, event.body, corsHeaders);
+      return await updateDeviceBySerial(serialNumber, event, corsHeaders);
     }
 
     return {
@@ -135,8 +136,9 @@ async function listDevices(
     items = result.Items || [];
   }
 
-  // Transform and calculate fleet stats
-  const transformedDevices = items.map(transformDevice);
+  // Transform and calculate fleet stats. Owner identity is omitted for viewers.
+  const groups = cognitoGroupsFromEvent(event);
+  const transformedDevices = items.map((item) => redactDeviceForRole(transformDevice(item), groups));
   const stats = calculateStats(items);
 
   return {
@@ -152,6 +154,7 @@ async function listDevices(
 
 async function getDeviceBySerial(
   serialNumber: string,
+  event: APIGatewayProxyEvent,
   headers: Record<string, string>
 ): Promise<APIGatewayProxyResult> {
   // Resolve serial_number to device info
@@ -181,8 +184,8 @@ async function getDeviceBySerial(
     };
   }
 
-  // Transform and add device_uid history
-  const device = transformDevice(result.Item);
+  // Transform and add device_uid history. Owner identity is omitted for viewers.
+  const device = redactDeviceForRole(transformDevice(result.Item), cognitoGroupsFromEvent(event));
   device.device_uid_history = resolved.all_device_uids.length > 1
     ? resolved.all_device_uids.slice(1) // Exclude current device_uid
     : undefined;
@@ -196,9 +199,10 @@ async function getDeviceBySerial(
 
 async function updateDeviceBySerial(
   serialNumber: string,
-  body: string | null,
+  event: APIGatewayProxyEvent,
   headers: Record<string, string>
 ): Promise<APIGatewayProxyResult> {
+  const body = event.body;
   if (!body) {
     return {
       statusCode: 400,
@@ -272,7 +276,9 @@ async function updateDeviceBySerial(
   return {
     statusCode: 200,
     headers,
-    body: JSON.stringify(transformDevice(result.Attributes)),
+    body: JSON.stringify(
+      redactDeviceForRole(transformDevice(result.Attributes), cognitoGroupsFromEvent(event)),
+    ),
   };
 }
 

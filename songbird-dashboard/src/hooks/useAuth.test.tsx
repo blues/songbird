@@ -4,10 +4,12 @@ import type { ReactNode } from 'react';
 import {
   useIsAdmin,
   useUserGroups,
+  useIsViewerOnly,
   useCanSendCommands,
   useCurrentUserEmail,
   useCanUnlockDevice,
   usePostHogIdentify,
+  isViewerOnlyRole,
 } from './useAuth';
 
 vi.mock('aws-amplify/auth', () => ({
@@ -99,6 +101,54 @@ describe('useUserGroups', () => {
 
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(result.current.groups).toEqual([]);
+  });
+});
+
+describe('isViewerOnlyRole', () => {
+  it('is true for Viewer and for missing groups', () => {
+    expect(isViewerOnlyRole(undefined)).toBe(true);
+    expect(isViewerOnlyRole([])).toBe(true);
+    expect(isViewerOnlyRole(['Viewer'])).toBe(true);
+  });
+
+  it('is false for Admin, Sales, FieldEngineering, and mixed groups', () => {
+    expect(isViewerOnlyRole(['Admin'])).toBe(false);
+    expect(isViewerOnlyRole(['Sales'])).toBe(false);
+    expect(isViewerOnlyRole(['FieldEngineering'])).toBe(false);
+    expect(isViewerOnlyRole(['Admin', 'Viewer'])).toBe(false);
+  });
+});
+
+describe('useIsViewerOnly', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('returns true for a Viewer-only session', async () => {
+    mockSession(['Viewer']);
+
+    const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isViewerOnly).toBe(true);
+  });
+
+  it('returns false for an admin', async () => {
+    mockSession(['Admin']);
+
+    const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isViewerOnly).toBe(false);
+  });
+
+  it('returns true when the session has no groups', async () => {
+    mockSession([]);
+
+    const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isViewerOnly).toBe(true);
   });
 });
 

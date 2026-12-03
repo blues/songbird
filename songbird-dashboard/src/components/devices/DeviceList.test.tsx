@@ -1,7 +1,25 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { DeviceList } from './DeviceList';
 import type { Device } from '@/types';
+
+const { viewerState } = vi.hoisted(() => ({
+  viewerState: { isViewerOnly: false, isLoading: false },
+}));
+
+vi.mock('@/hooks/useAuth', () => ({
+  useIsViewerOnly: () => viewerState,
+}));
+
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+};
+HTMLElement.prototype.hasPointerCapture ??= () => false;
+HTMLElement.prototype.setPointerCapture ??= () => {};
+HTMLElement.prototype.releasePointerCapture ??= () => {};
+Element.prototype.scrollIntoView ??= () => {};
 
 vi.mock('./DeviceCard', () => ({
   DeviceCard: ({ device, alertCount }: any) => (
@@ -22,6 +40,11 @@ function makeDevice(overrides: Partial<Device> = {}): Device {
 }
 
 describe('DeviceList', () => {
+  beforeEach(() => {
+    viewerState.isViewerOnly = false;
+    viewerState.isLoading = false;
+  });
+
   it('renders loading skeletons when loading=true', () => {
     const { container } = render(
       <DeviceList devices={[]} loading={true} />
@@ -75,5 +98,18 @@ describe('DeviceList', () => {
     expect(cards[0]).toHaveTextContent('Newest');
     expect(cards[1]).toHaveTextContent('Middle');
     expect(cards[2]).toHaveTextContent('Oldest');
+  });
+
+  it('offers owner sort for an admin and hides it for a viewer', () => {
+    render(<DeviceList devices={[makeDevice()]} />);
+    fireEvent.click(screen.getByRole('combobox'));
+    expect(screen.getByRole('option', { name: 'Owner A–Z' })).toBeInTheDocument();
+
+    viewerState.isViewerOnly = true;
+    render(<DeviceList devices={[makeDevice({ device_uid: 'dev:viewer' })]} />);
+    const boxes = screen.getAllByRole('combobox');
+    fireEvent.click(boxes[boxes.length - 1]);
+    expect(screen.queryByRole('option', { name: 'Owner A–Z' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'Owner Z–A' })).not.toBeInTheDocument();
   });
 });
