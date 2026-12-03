@@ -211,41 +211,309 @@ GROUP BY d.serial_number, d.name, d.fleet_name, d.status, d.last_seen;
 // policy; naming a partition directly is permission denied.
 const CHAT_TABLES = ['devices', 'telemetry', 'locations', 'alerts', 'journeys'] as const;
 
+// Keep this list aligned with the PARTITION OF statements in SCHEMA_SQL.
+// A partition created later does not inherit the parent's policy for a query
+// that names the partition directly.
+const PARTITION_SUFFIXES = [
+  '2024_q4', '2025_q1', '2025_q2', '2025_q3', '2025_q4', '2026_q1', '2026_q2',
+] as const;
+
+const SCOPED_RELATIONS = [
+  ...CHAT_TABLES.map((table) => `analytics.${table}`),
+  ...PARTITION_SUFFIXES.flatMap((suffix) => [
+    `analytics.telemetry_${suffix}`,
+    `analytics.locations_${suffix}`,
+  ]),
+];
+
 /**
- * Least-privilege role and row-level security for LLM-generated SQL.
+ * Device scope for one transaction lives in chat_private.chat_scope, not in a GUC.
+ * chat_scope_owner owns that table. The cluster master creates the role, so
+ * PostgreSQL 16 records an admin membership with SET FALSE, and the migration
+ * revokes the temporary SET grant before it commits. set_config('role') therefore
+ * cannot become chat_scope_owner, and chat_reader has no privilege on the table.
+ * bind_scope / allowed_serials / scope_is_bound are SECURITY DEFINER and are the
+ * only way in.
  *
- * Other analytics Lambdas (sync, backfill, RAG, feedback, seed) connect as the
- * cluster master, which owns these objects. Owner rights survive REVOKE FROM
- * PUBLIC, and RLS is not FORCEd, so those writers still see every row.
- * Only sessions that SET ROLE chat_reader are restricted.
- *
- * The policy expression is the one the chat transaction sets via
- * set_config('app.device_serials', ..., true). A missing setting yields NULL
- * and matches no rows.
+ * RLS is FORCEd. When this transaction has not inserted a scope row, the
+ * permissive policies allow every row, so sync, backfill, RAG, feedback, and
+ * seed (connected as the master) keep working. When it has, every role including
+ * the table owner sees only those serials. chat_reader also has a RESTRICTIVE
+ * policy, so a chat_reader session with no scope row sees nothing. That
+ * restrictive policy must not apply to the master: GRANT chat_reader with
+ * INHERIT FALSE. INHERIT TRUE would hide every analytics row from the writers.
  */
+function scopedRelationPolicies(relation: string): string {
+  return `
+ALTER TABLE ${relation} ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ${relation} FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS chat_reader_device_scope ON ${relation};
+CREATE POLICY chat_reader_device_scope ON ${relation}
+  AS PERMISSIVE FOR SELECT TO PUBLIC
+  USING (
+    NOT chat_private.scope_is_bound()
+    OR serial_number IN (SELECT chat_private.allowed_serials())
+  );
+DROP POLICY IF EXISTS chat_reader_must_match_scope ON ${relation};
+CREATE POLICY chat_reader_must_match_scope ON ${relation}
+  AS RESTRICTIVE FOR SELECT TO chat_reader
+  USING (
+    chat_private.scope_is_bound()
+    AND serial_number IN (SELECT chat_private.allowed_serials())
+  );
+DROP POLICY IF EXISTS chat_reader_device_insert ON ${relation};
+CREATE POLICY chat_reader_device_insert ON ${relation}
+  AS PERMISSIVE FOR INSERT TO PUBLIC
+  WITH CHECK (NOT chat_private.scope_is_bound());
+DROP POLICY IF EXISTS chat_reader_device_update ON ${relation};
+CREATE POLICY chat_reader_device_update ON ${relation}
+  AS PERMISSIVE FOR UPDATE TO PUBLIC
+  USING (NOT chat_private.scope_is_bound())
+  WITH CHECK (NOT chat_private.scope_is_bound());
+DROP POLICY IF EXISTS chat_reader_device_delete ON ${relation};
+CREATE POLICY chat_reader_device_delete ON ${relation}
+  AS PERMISSIVE FOR DELETE TO PUBLIC
+  USING (NOT chat_private.scope_is_bound());
+`;
+}
+
 const CHAT_READER_SQL = `
-CREATE ROLE chat_reader NOLOGIN;
+DO $chat_role$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'chat_reader') THEN
+    CREATE ROLE chat_reader NOLOGIN;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'chat_scope_owner') THEN
+    CREATE ROLE chat_scope_owner NOLOGIN;
+  END IF;
+END
+$chat_role$;
+
 ALTER ROLE chat_reader NOLOGIN;
-GRANT chat_reader TO CURRENT_USER;
+ALTER ROLE chat_scope_owner NOLOGIN;
+GRANT chat_reader TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+
 REVOKE USAGE ON SCHEMA analytics FROM PUBLIC;
 REVOKE CREATE ON SCHEMA analytics FROM PUBLIC;
 REVOKE CREATE ON SCHEMA analytics FROM chat_reader;
-REVOKE SELECT ON ALL TABLES IN SCHEMA analytics FROM PUBLIC;
+DO $revoke_public$
+DECLARE
+  rel record;
+BEGIN
+  -- Not ALL TABLES: device_stats belongs to chat_scope_owner after the first
+  -- run, and revoking on it as the master is permission denied.
+  FOR rel IN
+    SELECT c.oid::regclass AS name
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'analytics'
+      AND c.relkind IN ('r', 'p', 'm', 'v')
+      AND c.relowner = CURRENT_USER::regrole
+  LOOP
+    EXECUTE format('REVOKE SELECT ON %s FROM PUBLIC', rel.name);
+  END LOOP;
+END
+$revoke_public$;
 ALTER DEFAULT PRIVILEGES IN SCHEMA analytics REVOKE SELECT ON TABLES FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON SCHEMA public FROM chat_reader;
 GRANT USAGE ON SCHEMA analytics TO chat_reader;
 GRANT SELECT ON TABLE ${CHAT_TABLES.map((table) => `analytics.${table}`).join(', ')} TO chat_reader;
-${CHAT_TABLES.map((table) => `
-ALTER TABLE analytics.${table} ENABLE ROW LEVEL SECURITY;
-DROP POLICY IF EXISTS chat_reader_device_scope ON analytics.${table};
-CREATE POLICY chat_reader_device_scope ON analytics.${table}
-  FOR SELECT TO chat_reader
-  USING (serial_number = ANY (string_to_array(current_setting('app.device_serials', true), ',')));
-`).join('\n')}
+
+DO $migrate$
+BEGIN
+  GRANT chat_scope_owner TO CURRENT_USER WITH SET TRUE, INHERIT FALSE;
+
+  IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'chat_private') THEN
+    EXECUTE 'CREATE SCHEMA chat_private';
+  END IF;
+  IF (
+    SELECT nspowner FROM pg_namespace WHERE nspname = 'chat_private'
+  ) IS DISTINCT FROM 'chat_scope_owner'::regrole THEN
+    EXECUTE 'ALTER SCHEMA chat_private OWNER TO chat_scope_owner';
+  END IF;
+  -- USAGE lets chat_scope_owner revoke leftover grants on device_stats.
+  -- CREATE is required only while that role takes ownership of the view.
+  EXECUTE 'GRANT USAGE ON SCHEMA analytics TO chat_scope_owner';
+  IF EXISTS (
+    SELECT 1
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'analytics'
+      AND c.relname = 'device_stats'
+      AND c.relowner IS DISTINCT FROM 'chat_scope_owner'::regrole
+  ) THEN
+    EXECUTE 'GRANT CREATE ON SCHEMA analytics TO chat_scope_owner';
+    EXECUTE 'ALTER MATERIALIZED VIEW analytics.device_stats OWNER TO chat_scope_owner';
+    EXECUTE 'REVOKE CREATE ON SCHEMA analytics FROM chat_scope_owner';
+  END IF;
+
+  EXECUTE 'SET LOCAL ROLE chat_scope_owner';
+
+  CREATE TABLE IF NOT EXISTS chat_private.chat_scope (
+    txid bigint NOT NULL,
+    serial_number text NOT NULL,
+    PRIMARY KEY (txid, serial_number)
+  );
+
+  CREATE OR REPLACE FUNCTION chat_private.bind_scope(serials text[])
+  RETURNS void
+  LANGUAGE sql
+  SECURITY DEFINER
+  SET search_path = pg_catalog, chat_private
+  AS $fn$
+    INSERT INTO chat_private.chat_scope (txid, serial_number)
+    SELECT txid_current(), s
+    FROM unnest(serials) AS s
+    WHERE s IS NOT NULL AND length(btrim(s)) > 0
+    ON CONFLICT DO NOTHING
+  $fn$;
+
+  CREATE OR REPLACE FUNCTION chat_private.allowed_serials()
+  RETURNS SETOF text
+  LANGUAGE sql
+  STABLE
+  SECURITY DEFINER
+  SET search_path = pg_catalog, chat_private
+  AS $fn$
+    SELECT serial_number
+    FROM chat_private.chat_scope
+    WHERE txid = txid_current()
+  $fn$;
+
+  CREATE OR REPLACE FUNCTION chat_private.scope_is_bound()
+  RETURNS boolean
+  LANGUAGE sql
+  STABLE
+  SECURITY DEFINER
+  SET search_path = pg_catalog, chat_private
+  AS $fn$
+    SELECT EXISTS (
+      SELECT 1
+      FROM chat_private.chat_scope
+      WHERE txid = txid_current()
+    )
+  $fn$;
+
+  REVOKE ALL ON SCHEMA chat_private FROM PUBLIC;
+  REVOKE ALL ON TABLE chat_private.chat_scope FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.bind_scope(text[]) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.allowed_serials() FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.scope_is_bound() FROM PUBLIC;
+  REVOKE ALL ON analytics.device_stats FROM PUBLIC;
+  REVOKE ALL ON analytics.device_stats FROM chat_reader;
+  REVOKE ALL ON analytics.device_stats FROM SESSION_USER;
+  GRANT USAGE ON SCHEMA chat_private TO chat_reader;
+  GRANT USAGE ON SCHEMA chat_private TO SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.bind_scope(text[]) TO SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.allowed_serials() TO chat_reader;
+  GRANT EXECUTE ON FUNCTION chat_private.allowed_serials() TO SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.scope_is_bound() TO chat_reader;
+  GRANT EXECUTE ON FUNCTION chat_private.scope_is_bound() TO SESSION_USER;
+
+  EXECUTE 'RESET ROLE';
+  EXECUTE 'REVOKE USAGE ON SCHEMA analytics FROM chat_scope_owner';
+  REVOKE chat_scope_owner FROM CURRENT_USER;
+END
+$migrate$;
+
+${SCOPED_RELATIONS.map((relation) => scopedRelationPolicies(relation)).join('\n')}
+
+ALTER TABLE analytics.rag_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE analytics.rag_documents FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS chat_scope_hide_when_bound ON analytics.rag_documents;
+CREATE POLICY chat_scope_hide_when_bound ON analytics.rag_documents
+  AS PERMISSIVE FOR ALL TO PUBLIC
+  USING (NOT chat_private.scope_is_bound())
+  WITH CHECK (NOT chat_private.scope_is_bound());
 `;
 
 const FULL_SCHEMA_SQL = SCHEMA_SQL + CHAT_READER_SQL;
+
+/**
+ * Split a script on semicolons that are not inside quotes, comments, or
+ * dollar-quoted bodies. The chat_private migration is one DO block; a naive
+ * split would execute the function body as its own statement.
+ */
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = '';
+  let i = 0;
+
+  const pushCurrent = () => {
+    const stripped = current
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('--'))
+      .join('\n')
+      .trim();
+    if (stripped.length > 0) {
+      statements.push(stripped);
+    }
+    current = '';
+  };
+
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (ch === '-' && next === '-') {
+      const end = sql.indexOf('\n', i);
+      const stop = end === -1 ? sql.length : end + 1;
+      current += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      const stop = end === -1 ? sql.length : end + 2;
+      current += sql.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === "'") {
+      current += ch;
+      i++;
+      while (i < sql.length) {
+        current += sql[i];
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          current += sql[i + 1];
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '$') {
+      const marker = /^\$([A-Za-z0-9_]*)\$/.exec(sql.slice(i));
+      if (marker) {
+        const closer = `$${marker[1]}$`;
+        const end = sql.indexOf(closer, i + marker[0].length);
+        const stop = end === -1 ? sql.length : end + closer.length;
+        current += sql.slice(i, stop);
+        i = stop;
+        continue;
+      }
+    }
+    if (ch === ';') {
+      pushCurrent();
+      i++;
+      continue;
+    }
+    current += ch;
+    i++;
+  }
+  pushCurrent();
+  return statements;
+}
+
+export function analyticsSchemaStatements(): string[] {
+  return splitSqlStatements(FULL_SCHEMA_SQL);
+}
 
 const PHYSICAL_RESOURCE_ID = 'songbird-analytics-schema';
 
@@ -272,18 +540,7 @@ export const handler = async (event: SchemaInitEvent = {}): Promise<any> => {
     const schemaVersion = event.ResourceProperties?.schemaVersion || ANALYTICS_SCHEMA_VERSION;
     console.log('Initializing Aurora analytics schema...', schemaVersion);
 
-    // Split SQL into individual statements and remove comment-only lines
-    const statements = FULL_SCHEMA_SQL
-      .split(';')
-      .map(s => s.trim())
-      .filter(s => s.length > 0)
-      .map(s => {
-        // Remove comment lines from the start of each statement
-        const lines = s.split('\n');
-        const nonCommentLines = lines.filter(line => !line.trim().startsWith('--'));
-        return nonCommentLines.join('\n').trim();
-      })
-      .filter(s => s.length > 0);
+    const statements = analyticsSchemaStatements();
 
     // Execute each statement
     for (const sql of statements) {

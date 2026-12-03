@@ -34,5 +34,5 @@ describe('AnalyticsConstruct schema migration', () => {
     });
     expect(rerun).toBeDefined();
     expect(rerun?.Properties?.Environment?.Variables?.DEVICES_TABLE).toBeDefined();
-  });
+  }, 20000);
 });

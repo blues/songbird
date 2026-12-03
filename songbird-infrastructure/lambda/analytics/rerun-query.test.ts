@@ -55,7 +55,12 @@ beforeEach(() => {
   scanMock.mockReset();
   rdsMock.on(BeginTransactionCommand).resolves({ transactionId: 'tx-rerun' });
   rdsMock.on(RollbackTransactionCommand).resolves({});
-  rdsMock.on(ExecuteStatementCommand).resolves({ records: undefined });
+  rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+    if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+      return { records: [[{ booleanValue: true }]] };
+    }
+    return { records: undefined };
+  });
 });
 
 describe('rerun-query handler', () => {
@@ -123,6 +128,9 @@ describe('rerun-query handler', () => {
   it('executes through the chat_reader transaction using JWT-derived serials', async () => {
     scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'sb01' }, { serial_number: 'sb02' }] });
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.includes('analytics.telemetry')) {
         return {
           records: [[{ stringValue: 'sb01' }, { doubleValue: 22.5 }]],
@@ -146,15 +154,15 @@ describe('rerun-query handler', () => {
 
     const statements = rdsMock.commandCalls(ExecuteStatementCommand).map((call) => call.args[0].input);
     expect(statements.map((statement) => statement.sql)).toEqual([
+      GUARDED_SETUP_SQL.bindScope,
+      GUARDED_SETUP_SQL.scopeBound,
       GUARDED_SETUP_SQL.readOnly,
-      GUARDED_SETUP_SQL.defaultReadOnly,
       GUARDED_SETUP_SQL.timeout,
       GUARDED_SETUP_SQL.setRole,
-      GUARDED_SETUP_SQL.setSerials,
       "SELECT serial_number, temperature FROM analytics.telemetry WHERE serial_number IN ('sb01', 'sb02')",
     ]);
-    expect(statements[4].parameters).toEqual([
-      { name: 'serials', value: { stringValue: 'sb01,sb02' } },
+    expect(statements[0].parameters).toEqual([
+      { name: 'serials', typeHint: 'JSON', value: { stringValue: '["sb01","sb02"]' } },
     ]);
     expect(statements.every((statement) => statement.transactionId === 'tx-rerun')).toBe(true);
     expect(rdsMock.commandCalls(RollbackTransactionCommand)).toHaveLength(1);
@@ -165,6 +173,9 @@ describe('rerun-query handler', () => {
   it('allows a stored query that omits :deviceFilter because RLS scopes rows', async () => {
     scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'sb01' }] });
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.startsWith('SELECT *')) {
         return {
           records: [[{ longValue: 5 }]],
@@ -196,6 +207,9 @@ describe('rerun-query handler', () => {
   it('handles boolean and null values in the response', async () => {
     scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'sb01' }] });
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.includes('acknowledged')) {
         return {
           records: [[{ booleanValue: true }, { isNull: true }]],
@@ -218,6 +232,9 @@ describe('rerun-query handler', () => {
   it('allows queries starting with WITH', async () => {
     scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'sb01' }] });
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.startsWith('WITH')) {
         return {
           records: [[{ longValue: 10 }]],

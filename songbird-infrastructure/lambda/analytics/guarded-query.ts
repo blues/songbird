@@ -2,19 +2,23 @@
  * Database-enforced execution of model-generated analytics SQL.
  *
  * The security boundary is the database, not this module:
- *   - the session SET LOCAL ROLE chat_reader (SELECT on five tables only)
- *   - row-level security on those tables, keyed by app.device_serials
- *   - the transaction is read-only and is always rolled back
+ *   - chat_private.chat_scope holds the allowed serials for this transaction id.
+ *     The table is owned by chat_scope_owner. chat_reader cannot read or write
+ *     it, and the session user cannot SET ROLE to chat_scope_owner.
+ *   - bind_scope() is SECURITY DEFINER and runs before the role switch. The
+ *     model statement never gets a writable transaction.
+ *   - Row level security is FORCEd. allowed_serials() reads the scope table.
+ *     set_config cannot change those rows. A STABLE marker on that function
+ *     does not freeze a GUC; there is no app.device_serials setting.
+ *   - SET LOCAL transaction_read_only happens after the insert. PostgreSQL
+ *     allows that direction and rejects turning it back off (SQLSTATE 25001).
+ *   - SET LOCAL ROLE chat_reader limits grants to five tables. set_config('role',
+ *     'none') returns to the cluster master anyway; FORCE RLS still filters,
+ *     and the scope table stays unreachable.
  *
- * validateChatSQL is a UX pre-check (one SELECT/WITH, no SELECT INTO). It is
- * not the boundary. :deviceFilter is still rewritten for the existing prompts.
- *
- * RDS Data API runs each ExecuteStatement as a single prepared statement, so
- * the model query cannot smuggle a second command. current_setting() is
- * STABLE, so a set_config() call inside that one statement cannot widen the
- * RLS predicate for the statement itself. Do not send any further statement
- * as chat_reader before rolling back: a later statement would observe a GUC
- * changed by the model query.
+ * validateChatSQL is a UX pre-check. Refusing set_config and the query_to_xml
+ * family there is defense in depth, not the boundary. :deviceFilter is still
+ * rewritten for the existing prompts.
  */
 
 import {
@@ -29,17 +33,39 @@ import {
 import { parse, type Statement } from 'pgsql-ast-parser';
 
 export const CHAT_READER_ROLE = 'chat_reader';
-export const DEVICE_SERIALS_SETTING = 'app.device_serials';
 export const STATEMENT_TIMEOUT = '15s';
 
-/** Statements issued before the model query, in order. */
+/**
+ * One Data API transaction, in order. The insert must precede the read-only
+ * switch. PostgreSQL accepts SET LOCAL transaction_read_only = on after a
+ * write in the same transaction, and txid_current() still returns that xid.
+ */
 export const GUARDED_SETUP_SQL = {
-  readOnly: 'SET TRANSACTION READ ONLY',
-  defaultReadOnly: 'SET LOCAL default_transaction_read_only = on',
+  bindScope:
+    'SELECT chat_private.bind_scope(ARRAY(SELECT jsonb_array_elements_text(:serials::jsonb)))',
+  scopeBound: 'SELECT chat_private.scope_is_bound() AS bound',
+  readOnly: 'SET LOCAL transaction_read_only = on',
   timeout: `SET LOCAL statement_timeout = '${STATEMENT_TIMEOUT}'`,
   setRole: `SET LOCAL ROLE ${CHAT_READER_ROLE}`,
-  setSerials: `SELECT set_config('${DEVICE_SERIALS_SETTING}', :serials, true)`,
 } as const;
+
+const DENIED_FUNCTIONS = new Set([
+  'set_config',
+  'query_to_xml',
+  'query_to_xmlschema',
+  'query_to_xml_and_xmlschema',
+  'cursor_to_xml',
+  'cursor_to_xmlschema',
+  'table_to_xml',
+  'table_to_xmlschema',
+  'table_to_xml_and_xmlschema',
+  'schema_to_xml',
+  'schema_to_xmlschema',
+  'schema_to_xml_and_xmlschema',
+  'database_to_xml',
+  'database_to_xmlschema',
+  'database_to_xml_and_xmlschema',
+]);
 
 const ANALYTICS_TABLES = ['devices', 'telemetry', 'locations', 'alerts', 'journeys'];
 
@@ -99,6 +125,7 @@ export function validateChatSQL(sql: string): void {
   }
 
   assertReadOnlySelect(statements[0]);
+  assertNoDeniedFunctions(statements[0]);
 }
 
 export async function executeGuardedQuery(
@@ -143,16 +170,20 @@ export async function executeGuardedQuery(
         parameters,
       }));
 
-    // SET TRANSACTION must be the first statement in the transaction or
-    // PostgreSQL will not enforce read-only.
+    await exec(GUARDED_SETUP_SQL.bindScope, [{
+      name: 'serials',
+      typeHint: 'JSON',
+      value: { stringValue: JSON.stringify(deviceSerialNumbers) },
+    }]);
+    const bound = await exec(GUARDED_SETUP_SQL.scopeBound);
+    if (!scopeIsBound(bound)) {
+      throw new Error('Device scope is required to execute a query');
+    }
+    // Allowed after the insert. A later set_config('transaction_read_only','off')
+    // fails with SQLSTATE 25001, including after set_config('role','none').
     await exec(GUARDED_SETUP_SQL.readOnly);
-    await exec(GUARDED_SETUP_SQL.defaultReadOnly);
     await exec(GUARDED_SETUP_SQL.timeout);
     await exec(GUARDED_SETUP_SQL.setRole);
-    await exec(GUARDED_SETUP_SQL.setSerials, [{
-      name: 'serials',
-      value: { stringValue: deviceSerialNumbers.join(',') },
-    }]);
 
     console.log('Executing guarded SQL:', finalSQL);
 
@@ -188,13 +219,35 @@ function assertSerialScope(deviceSerialNumbers: string[]): void {
     throw new Error('Device scope is required to execute a query');
   }
   for (const serial of deviceSerialNumbers) {
-    if (serial.length === 0 || serial !== serial.trim()) {
+    if (serial.length === 0 || serial !== serial.trim() || serial.includes('\u0000')) {
       throw new Error('Device serial numbers must be non-empty');
     }
-    // The RLS predicate splits this list on comma. A comma would widen scope.
-    if (/[,\u0000\r\n]/.test(serial)) {
-      throw new Error('Device serial numbers cannot contain commas');
+  }
+}
+
+function scopeIsBound(response: ExecuteStatementResponse): boolean {
+  return response.records?.[0]?.[0]?.booleanValue === true;
+}
+
+function assertNoDeniedFunctions(node: unknown): void {
+  if (!node || typeof node !== 'object') {
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      assertNoDeniedFunctions(item);
     }
+    return;
+  }
+  const record = node as Record<string, unknown>;
+  if (record.type === 'call' && record.function && typeof record.function === 'object') {
+    const name = (record.function as { name?: string }).name;
+    if (name && DENIED_FUNCTIONS.has(name.toLowerCase())) {
+      throw new Error(`Function ${name} is not allowed`);
+    }
+  }
+  for (const value of Object.values(record)) {
+    assertNoDeniedFunctions(value);
   }
 }
 

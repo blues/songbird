@@ -2,8 +2,9 @@
  * chat_reader execution and the lightweight SQL pre-check.
  *
  * The pre-check only rejects shape errors (not a single SELECT/WITH, SELECT INTO).
- * Scope is enforced by the transaction under test: read-only, SET ROLE, bound
- * set_config, and rollback on both success and failure.
+ * Scope is enforced by the transaction under test: bind the scope rows, confirm
+ * they were written, switch to read-only, SET ROLE, and roll back on both
+ * success and failure.
  */
 import fs from 'fs';
 import path from 'path';
@@ -122,6 +123,27 @@ describe('validateChatSQL — shape rejections', () => {
   it('rejects an empty query', () => {
     expect(() => validateChatSQL('   ')).toThrow(/empty/);
   });
+
+  it('rejects set_config and query_to_xml family calls before a transaction', () => {
+    expect(() => validateChatSQL("SELECT set_config('role', 'none', true)")).toThrow(/set_config is not allowed/);
+    expect(() => validateChatSQL("SELECT pg_catalog.set_config('app.device_serials', 'victim', true)")).toThrow(
+      /set_config is not allowed/,
+    );
+    expect(() => validateChatSQL("SELECT query_to_xml('SELECT 1', true, false, '')")).toThrow(
+      /query_to_xml is not allowed/,
+    );
+    expect(() => validateChatSQL("SELECT table_to_xml('analytics.telemetry', true, false, '')")).toThrow(
+      /table_to_xml is not allowed/,
+    );
+    expect(() => validateChatSQL("SELECT cursor_to_xml('c', 1, true, false, '')")).toThrow(
+      /cursor_to_xml is not allowed/,
+    );
+    expect(() => validateChatSQL('SELECT schema_to_xml(\'analytics\', true, false, \'\')')).toThrow(
+      /schema_to_xml is not allowed/,
+    );
+    expect(() => validateChatSQL("SELECT database_to_xml(true, false, '')")).toThrow(/database_to_xml is not allowed/);
+    expect(() => validateChatSQL("SELECT 'set_config' AS name, query_to_xml AS label")).not.toThrow();
+  });
 });
 
 describe('executeGuardedQuery transaction', () => {
@@ -130,6 +152,9 @@ describe('executeGuardedQuery transaction', () => {
     rdsMock.on(BeginTransactionCommand).resolves({ transactionId: 'tx-1' });
     rdsMock.on(RollbackTransactionCommand).resolves({});
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.startsWith('SELECT serial_number')) {
         return {
           records: [[{ stringValue: 'allowed' }, { doubleValue: 21 }]],
@@ -142,8 +167,8 @@ describe('executeGuardedQuery transaction', () => {
 
   const query = 'SELECT serial_number, temperature FROM telemetry WHERE serial_number IN (:deviceFilter)';
 
-  it('sets the role, binds device serials, forces read-only, and rolls back on success', async () => {
-    const rows = await executeGuardedQuery(rdsMock as unknown as RDSDataClient, target, query, ['allowed', "o'brien"]);
+  it('binds scope rows, forces read-only after that write, sets the role, and rolls back on success', async () => {
+    const rows = await executeGuardedQuery(rdsMock as unknown as RDSDataClient, target, query, ['allowed', "o'brien", 'allowed,victim']);
 
     expect(rows).toEqual([{ serial_number: 'allowed', temperature: 21 }]);
 
@@ -157,23 +182,28 @@ describe('executeGuardedQuery transaction', () => {
 
     const statements = rdsMock.commandCalls(ExecuteStatementCommand).map((call) => call.args[0].input);
     expect(statements.map((statement) => statement.sql)).toEqual([
+      GUARDED_SETUP_SQL.bindScope,
+      GUARDED_SETUP_SQL.scopeBound,
       GUARDED_SETUP_SQL.readOnly,
-      GUARDED_SETUP_SQL.defaultReadOnly,
       GUARDED_SETUP_SQL.timeout,
       GUARDED_SETUP_SQL.setRole,
-      GUARDED_SETUP_SQL.setSerials,
-      "SELECT serial_number, temperature FROM analytics.telemetry WHERE serial_number IN ('allowed', 'o''brien')",
+      "SELECT serial_number, temperature FROM analytics.telemetry WHERE serial_number IN ('allowed', 'o''brien', 'allowed,victim')",
     ]);
 
     for (const statement of statements) {
       expect(statement.transactionId).toBe('tx-1');
     }
 
-    const setConfig = statements[4];
-    expect(setConfig.sql).toBe("SELECT set_config('app.device_serials', :serials, true)");
-    expect(setConfig.sql).not.toContain('allowed');
-    expect(setConfig.parameters).toEqual([
-      { name: 'serials', value: { stringValue: "allowed,o'brien" } },
+    const bindScope = statements[0];
+    expect(bindScope.sql).toBe(GUARDED_SETUP_SQL.bindScope);
+    expect(bindScope.sql).not.toContain('allowed');
+    expect(bindScope.sql).not.toContain('set_config');
+    expect(bindScope.parameters).toEqual([
+      {
+        name: 'serials',
+        typeHint: 'JSON',
+        value: { stringValue: '["allowed","o\'brien","allowed,victim"]' },
+      },
     ]);
 
     const rollbacks = rdsMock.commandCalls(RollbackTransactionCommand);
@@ -184,6 +214,9 @@ describe('executeGuardedQuery transaction', () => {
 
   it('rolls back when the model statement fails and still rejects the error', async () => {
     rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: true }]] };
+      }
       if (typeof input.sql === 'string' && input.sql.startsWith('SELECT serial_number')) {
         throw new Error('statement timeout');
       }
@@ -197,8 +230,9 @@ describe('executeGuardedQuery transaction', () => {
     expect(rdsMock.commandCalls(RollbackTransactionCommand)).toHaveLength(1);
     const sql = rdsMock.commandCalls(ExecuteStatementCommand).map((call) => call.args[0].input.sql);
     expect(sql).toContain(GUARDED_SETUP_SQL.setRole);
-    expect(sql).toContain(GUARDED_SETUP_SQL.setSerials);
-    expect(sql[0]).toBe(GUARDED_SETUP_SQL.readOnly);
+    expect(sql).toContain(GUARDED_SETUP_SQL.bindScope);
+    expect(sql[0]).toBe(GUARDED_SETUP_SQL.bindScope);
+    expect(sql[2]).toBe(GUARDED_SETUP_SQL.readOnly);
   });
 
   it('rolls back when a setup statement fails', async () => {
@@ -229,11 +263,21 @@ describe('executeGuardedQuery transaction', () => {
     expect(rdsMock.commandCalls(BeginTransactionCommand)).toHaveLength(0);
   });
 
-  it('refuses a serial that contains a comma before opening a transaction', async () => {
+  it('rolls back when the scope insert does not bind a row', async () => {
+    rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (input.sql === GUARDED_SETUP_SQL.scopeBound) {
+        return { records: [[{ booleanValue: false }]] };
+      }
+      return {};
+    });
+
     await expect(
-      executeGuardedQuery(rdsMock as unknown as RDSDataClient, target, query, ['allowed,victim']),
-    ).rejects.toThrow(/cannot contain commas/);
-    expect(rdsMock.commandCalls(BeginTransactionCommand)).toHaveLength(0);
+      executeGuardedQuery(rdsMock as unknown as RDSDataClient, target, query, ['allowed']),
+    ).rejects.toThrow(/Device scope is required/);
+
+    const sql = rdsMock.commandCalls(ExecuteStatementCommand).map((call) => call.args[0].input.sql);
+    expect(sql).toEqual([GUARDED_SETUP_SQL.bindScope, GUARDED_SETUP_SQL.scopeBound]);
+    expect(rdsMock.commandCalls(RollbackTransactionCommand)).toHaveLength(1);
   });
 
   it('rejects SELECT INTO before opening a transaction', async () => {
@@ -265,7 +309,14 @@ describe('chat_reader manual check script', () => {
       'device_stats',
       'TABLE',
       'query_to_xml',
+      'table_to_xml',
+      'cursor_to_xml',
       'SELECT INTO',
+      'ORDER BY set_config',
+      'MATERIALIZED',
+      'LATERAL',
+      'prepared statement',
+      'chat_scope',
       '0 rows',
       'permission denied',
     ];
