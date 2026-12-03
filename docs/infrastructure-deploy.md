@@ -229,7 +229,7 @@ Until `AWS_PLAN_ROLE_ARN` exists, the pull request `diff` job skips `cdk diff`, 
 
 `scripts/synth-ci.sh` (`npm run synth:ci`) does all of the following:
 
-- Sets `CDK_DEFAULT_ACCOUNT=000000000000` and `CDK_DEFAULT_REGION=us-east-1`. That account is not the Songbird account, so the context key cannot match a real deploy.
+- Sets `CDK_DEFAULT_ACCOUNT=000000000000`, `CDK_DEFAULT_REGION=us-east-1`, `AWS_REGION=us-east-1`, and `AWS_DEFAULT_REGION=us-east-1`. The CLI replaces `CDK_DEFAULT_REGION` with the SDK default region when it starts the app, so those AWS region variables have to match or the availability-zone context key misses. The dummy account is not the Songbird account, so the context key cannot match a real deploy.
 - Sets `SONGBIRD_CI_HOSTED_ZONE_ID` (default `Z0123456789SYNTHCI`). `resolveSongbirdHostedZone` then uses `HostedZone.fromHostedZoneAttributes` and does not call Route 53 or write `cdk.context.json`.
 - Seeds `availability-zones:account=000000000000:region=us-east-1` for the VPC's `maxAzs: 2` lookup, then restores or deletes `cdk.context.json`.
 - Unsets AWS credential variables and passes `cdk synth SongbirdStack --no-lookups`.

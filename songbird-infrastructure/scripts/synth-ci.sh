@@ -20,6 +20,11 @@ cd "$root"
 
 export CDK_DEFAULT_ACCOUNT=000000000000
 export CDK_DEFAULT_REGION=us-east-1
+# The CDK CLI replaces CDK_DEFAULT_REGION with the SDK default region when it
+# starts the app. A GitHub runner whose default is us-west-2 then looks up
+# availability zones for us-west-2 and misses the us-east-1 context key.
+export AWS_REGION=us-east-1
+export AWS_DEFAULT_REGION=us-east-1
 export SONGBIRD_CI_HOSTED_ZONE_ID="${SONGBIRD_CI_HOSTED_ZONE_ID:-Z0123456789SYNTHCI}"
 export AWS_EC2_METADATA_DISABLED=true
 export CDK_DISABLE_VERSION_CHECK=1
