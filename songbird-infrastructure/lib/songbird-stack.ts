@@ -14,8 +14,8 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as path from 'path';
-import * as route53 from 'aws-cdk-lib/aws-route53';
 import { StorageConstruct } from './storage-construct';
+import { resolveSongbirdHostedZone } from './hosted-zone';
 import { ApiConstruct } from './api-construct';
 import { DashboardConstruct } from './dashboard-construct';
 import { AuthConstruct, PostConfirmationTrigger } from './auth-construct';
@@ -69,11 +69,10 @@ export class SongbirdStack extends cdk.Stack {
     // ==========================================================================
     // Route53 Hosted Zone for songbird.live
     // ==========================================================================
-    // Look up the existing hosted zone instead of creating a new one
-    // This prevents creating duplicate zones on each deployment
-    const hostedZone = route53.HostedZone.fromLookup(this, 'HostedZone', {
-      domainName: 'songbird.live',
-    });
+    // Look up the existing hosted zone instead of creating a new one.
+    // This prevents creating duplicate zones on each deployment.
+    // CI synth sets SONGBIRD_CI_HOSTED_ZONE_ID and skips the lookup.
+    const hostedZone = resolveSongbirdHostedZone(this);
 
     // ==========================================================================
     // Observability Layer (Arize Phoenix on ECS Fargate)
