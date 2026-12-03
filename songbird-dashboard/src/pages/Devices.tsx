@@ -205,7 +205,9 @@ export function Devices() {
         case 'last_seen': {
           const timeA = a.last_seen ? new Date(a.last_seen).getTime() : 0;
           const timeB = b.last_seen ? new Date(b.last_seen).getTime() : 0;
-          comparison = timeB - timeA; // Most recent first by default
+          // Oldest first, like the other columns. desc flips this to newest first.
+          // A missing last_seen is epoch 0, so it stays at the old end.
+          comparison = timeA - timeB;
           break;
         }
       }
