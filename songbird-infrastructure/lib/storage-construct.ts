@@ -12,6 +12,14 @@ import { Construct } from 'constructs';
 export interface StorageConstructProps {
   dynamoTableName: string;
   telemetryTableName: string;
+
+  /**
+   * When true, tables are destroyed on stack deletion (throwaway demo
+   * environments). When false (the default), tables are retained so that
+   * device metadata, telemetry, alerts and audit history survive an
+   * accidental stack delete. Gate DESTROY behind this flag explicitly.
+   */
+  demoMode?: boolean;
 }
 
 export class StorageConstruct extends Construct {
@@ -23,9 +31,17 @@ export class StorageConstruct extends Construct {
   public readonly locationsTable: dynamodb.Table;
   public readonly deviceAliasesTable: dynamodb.Table;
   public readonly auditTable: dynamodb.Table;
+  public readonly idempotencyTable: dynamodb.Table;
 
   constructor(scope: Construct, id: string, props: StorageConstructProps) {
     super(scope, id);
+
+    // Stateful tables are RETAINed by default so an accidental stack delete
+    // does not destroy device, telemetry, alert or audit data. Throwaway demo
+    // stacks can opt into DESTROY by passing demoMode: true.
+    const removalPolicy = props.demoMode
+      ? cdk.RemovalPolicy.DESTROY
+      : cdk.RemovalPolicy.RETAIN;
 
     // ==========================================================================
     // DynamoDB Table for Device Metadata
@@ -45,8 +61,8 @@ export class StorageConstruct extends Construct {
       // Enable point-in-time recovery
       pointInTimeRecovery: true,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // Enable streams for future event-driven updates
       stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
@@ -80,6 +96,28 @@ export class StorageConstruct extends Construct {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
+    // GSI for querying devices assigned to a specific user (by email).
+    // Replaces a full-table Scan with FilterExpression on `assigned_to`,
+    // which is run on every user listing (once per user) and on each
+    // device (re)assignment.
+    //
+    // Hash-only on assigned_to. A last_seen sort key would make the index
+    // sparse: DynamoDB omits any item that lacks a key attribute, so a
+    // device with assigned_to but no last_seen would disappear from the
+    // query. The caller never sorts or filters on last_seen.
+    //
+    // KEYS_ONLY is enough. getDevicesAssignedToUser reads only device_uid,
+    // and device_uid is the table primary key, which every index projects.
+    // ALL would copy every device attribute into the index for no reader.
+    this.devicesTable.addGlobalSecondaryIndex({
+      indexName: 'assigned-to-index',
+      partitionKey: {
+        name: 'assigned_to',
+        type: dynamodb.AttributeType.STRING,
+      },
+      projectionType: dynamodb.ProjectionType.KEYS_ONLY,
+    });
+
     // ==========================================================================
     // DynamoDB Table for Telemetry Data
     // ==========================================================================
@@ -99,8 +137,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable demo usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // TTL to automatically delete old telemetry (90 days)
       timeToLiveAttribute: 'ttl',
@@ -138,8 +179,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable demo usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // TTL to automatically delete old alerts (90 days)
       timeToLiveAttribute: 'ttl',
@@ -223,8 +267,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
     });
 
     // ==========================================================================
@@ -246,8 +293,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // TTL to automatically delete old journeys (90 days)
       timeToLiveAttribute: 'ttl',
@@ -289,8 +339,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // TTL to automatically delete old locations (90 days)
       timeToLiveAttribute: 'ttl',
@@ -331,8 +384,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
     });
 
     // GSI for looking up serial_number by device_uid
@@ -362,8 +418,11 @@ export class StorageConstruct extends Construct {
       // Billing mode - on-demand for unpredictable usage
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
 
-      // Remove table on stack deletion (demo environment)
-      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      // Enable point-in-time recovery (protects stateful data)
+      pointInTimeRecovery: true,
+
+      // Retain by default; DESTROY only in demoMode (see removalPolicy above)
+      removalPolicy,
 
       // TTL to automatically delete old audit records (90 days)
       timeToLiveAttribute: 'ttl',
@@ -395,6 +454,39 @@ export class StorageConstruct extends Construct {
         type: dynamodb.AttributeType.NUMBER,
       },
       projectionType: dynamodb.ProjectionType.ALL,
+    });
+
+    // ==========================================================================
+    // DynamoDB Table for Ingest Idempotency
+    // ==========================================================================
+    // One row per Notehub event id. Ingest puts status='pending' (claimedAt,
+    // epoch ms) before any data write and updates that row to status='complete'
+    // only after those writes succeed. A failed invocation deletes its own
+    // pending row; a pending row older than the ingest lease (Lambda timeout
+    // plus margin) can be claimed again. A crash after the claim therefore
+    // does not drop the event for the whole TTL window. `ttl` (epoch seconds,
+    // 7 days) expires both pending and complete rows after Notehub has stopped
+    // retrying.
+    this.idempotencyTable = new dynamodb.Table(this, 'IdempotencyTable', {
+      tableName: 'songbird-ingest-idempotency',
+
+      // Primary key: the Notehub event id (e.g. "dev:xxxxx#track.qo#1")
+      partitionKey: {
+        name: 'event_id',
+        type: dynamodb.AttributeType.STRING,
+      },
+
+      // Billing mode - on-demand for unpredictable ingest volume
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+
+      // TTL to automatically expire idempotency keys (7 days is well beyond
+      // Notehub's retry window while keeping the table small)
+      timeToLiveAttribute: 'ttl',
+
+      // Same durability posture as the other stateful tables (H10): PITR, and
+      // retain unless this stack is an explicit throwaway demo.
+      pointInTimeRecovery: true,
+      removalPolicy,
     });
   }
 }

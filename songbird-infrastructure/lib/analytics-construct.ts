@@ -15,10 +15,13 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import { DynamoEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 import * as path from 'path';
+import { ANALYTICS_SCHEMA_VERSION } from '../lambda/analytics/schema-version';
 
 export interface AnalyticsConstructProps {
   devicesTable: dynamodb.Table;
@@ -94,6 +97,38 @@ export class AnalyticsConstruct extends Construct {
       },
     });
 
+    // Login used only by the chat and rerun Data API calls. The cluster
+    // master secret stays on the writer Lambdas. Rotation is optional and
+    // not enabled: a rotated value would not match the database until init
+    // runs again. Characters that chatSessionPasswordSql refuses to inline
+    // are excluded here.
+    const chatSessionSecret = new secretsmanager.Secret(this, 'ChatSessionSecret', {
+      secretName: 'songbird/analytics-chat-session',
+      description: 'Aurora login chat_session for analytics chat and rerun. Not the cluster master.',
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      generateSecretString: {
+        secretStringTemplate: JSON.stringify({ username: 'chat_session' }),
+        generateStringKey: 'password',
+        passwordLength: 32,
+        excludeCharacters: ' "\'@/\\',
+        requireEachIncludedType: true,
+      },
+    });
+
+    const grantClusterDataApi = (fn: lambda.Function): void => {
+      fn.addToRolePolicy(new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: [
+          'rds-data:BatchExecuteStatement',
+          'rds-data:BeginTransaction',
+          'rds-data:CommitTransaction',
+          'rds-data:ExecuteStatement',
+          'rds-data:RollbackTransaction',
+        ],
+        resources: [this.cluster.clusterArn],
+      }));
+    };
+
     // ==========================================================================
     // DynamoDB Table for Chat History
     // ==========================================================================
@@ -135,11 +170,12 @@ export class AnalyticsConstruct extends Construct {
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'handler',
       entry: path.join(__dirname, '../lambda/analytics/init-schema.ts'),
-      timeout: cdk.Duration.seconds(60),
+      timeout: cdk.Duration.minutes(3),
       memorySize: 512,
       environment: {
         CLUSTER_ARN: this.cluster.clusterArn,
         SECRET_ARN: this.cluster.secret!.secretArn,
+        CHAT_SESSION_SECRET_ARN: chatSessionSecret.secretArn,
         DATABASE_NAME: 'songbird_analytics',
       },
       bundling: { minify: true, sourceMap: true },
@@ -147,6 +183,20 @@ export class AnalyticsConstruct extends Construct {
     });
 
     this.cluster.grantDataApiAccess(initSchemaLambda);
+    chatSessionSecret.grantRead(initSchemaLambda);
+
+    // init-schema is idempotent. A property change re-invokes it on deploy so
+    // existing clusters pick up the chat_reader role and RLS policies.
+    const initSchemaProvider = new cr.Provider(this, 'InitSchemaProvider', {
+      onEventHandler: initSchemaLambda,
+    });
+
+    const initSchema = new cdk.CustomResource(this, 'InitSchema', {
+      serviceToken: initSchemaProvider.serviceToken,
+      properties: {
+        schemaVersion: ANALYTICS_SCHEMA_VERSION,
+      },
+    });
 
     // ==========================================================================
     // Lambda: DynamoDB → Aurora Sync
@@ -217,11 +267,14 @@ export class AnalyticsConstruct extends Construct {
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'handler',
       entry: path.join(__dirname, '../lambda/analytics/chat-query.ts'),
+      // 60s is the hard cap for the invocation, including Bedrock. Role and
+      // SET LOCAL statement_timeout are 15s and a model statement can clear
+      // them with set_config; PostgreSQL 16 cannot lock that GUC.
       timeout: cdk.Duration.seconds(60),
       memorySize: 1024,
       environment: {
         CLUSTER_ARN: this.cluster.clusterArn,
-        SECRET_ARN: this.cluster.secret!.secretArn,
+        SECRET_ARN: chatSessionSecret.secretArn,
         DATABASE_NAME: 'songbird_analytics',
         CHAT_HISTORY_TABLE: this.chatHistoryTable.tableName,
         BEDROCK_MODEL_ID: 'us.anthropic.claude-3-5-sonnet-20241022-v2:0',
@@ -233,7 +286,9 @@ export class AnalyticsConstruct extends Construct {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
     });
 
-    this.cluster.grantDataApiAccess(this.chatQueryLambda);
+    grantClusterDataApi(this.chatQueryLambda);
+    chatSessionSecret.grantRead(this.chatQueryLambda);
+    this.chatQueryLambda.node.addDependency(initSchema);
     this.chatHistoryTable.grantReadWriteData(this.chatQueryLambda);
     props.devicesTable.grantReadData(this.chatQueryLambda);
 
@@ -336,12 +391,14 @@ export class AnalyticsConstruct extends Construct {
       runtime: lambda.Runtime.NODEJS_20_X,
       handler: 'handler',
       entry: path.join(__dirname, '../lambda/analytics/rerun-query.ts'),
+      // Same 60s caller cap as chat. statement_timeout on chat_session is not a lock.
       timeout: cdk.Duration.seconds(60),
       memorySize: 512,
       environment: {
         CLUSTER_ARN: this.cluster.clusterArn,
-        SECRET_ARN: this.cluster.secret!.secretArn,
+        SECRET_ARN: chatSessionSecret.secretArn,
         DATABASE_NAME: 'songbird_analytics',
+        DEVICES_TABLE: props.devicesTable.tableName,
       },
       bundling: { minify: true, sourceMap: true },
       logRetention: logs.RetentionDays.TWO_WEEKS,
@@ -349,7 +406,10 @@ export class AnalyticsConstruct extends Construct {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
     });
 
-    this.cluster.grantDataApiAccess(this.rerunQueryLambda);
+    grantClusterDataApi(this.rerunQueryLambda);
+    chatSessionSecret.grantRead(this.rerunQueryLambda);
+    this.rerunQueryLambda.node.addDependency(initSchema);
+    props.devicesTable.grantReadData(this.rerunQueryLambda);
 
     // ==========================================================================
     // Lambda: RAG Document Seeder (one-time / on-demand)
@@ -748,6 +808,11 @@ export class AnalyticsConstruct extends Construct {
     new cdk.CfnOutput(this, 'SecretArn', {
       value: this.cluster.secret!.secretArn,
       description: 'Aurora credentials secret ARN',
+    });
+
+    new cdk.CfnOutput(this, 'ChatSessionSecretArn', {
+      value: chatSessionSecret.secretArn,
+      description: 'chat_session login secret used by analytics chat and rerun',
     });
 
     new cdk.CfnOutput(this, 'AnalyticsDashboardUrl', {
