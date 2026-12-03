@@ -7,6 +7,7 @@ import { FleetMap } from '@/components/maps/FleetMap';
 import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useActivity } from '@/hooks/useActivity';
+import { scopeAlertsToDevices } from '@/lib/alertFleetScope';
 import { formatRelativeTime } from '@/utils/formatters';
 import type { Alert, DashboardStats, Device } from '@/types';
 
@@ -29,17 +30,25 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
 
   const devices = devicesData?.devices ?? EMPTY_DEVICES;
   const activeAlerts = alertsData?.alerts ?? EMPTY_ALERTS;
-  const activeAlertCount = alertsData?.active_count || 0;
   const recentActivity = activityData?.activities || [];
+
+  // useDevices is already fleet-scoped. The alerts query is not: it has no
+  // fleet param and active_count is the global total. Join on device_uid.
+  // Alerts with no device record count only while All fleets is selected.
+  const fleetSelected = Boolean(selectedFleet && selectedFleet !== 'all');
+  const scopedAlerts = useMemo(
+    () => scopeAlertsToDevices(activeAlerts, devices, !fleetSelected),
+    [activeAlerts, devices, fleetSelected]
+  );
 
   // Build a map of device_uid -> alert count for device cards
   const alertsByDevice = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const alert of activeAlerts) {
+    for (const alert of scopedAlerts.alerts) {
       counts[alert.device_uid] = (counts[alert.device_uid] || 0) + 1;
     }
     return counts;
-  }, [activeAlerts]);
+  }, [scopedAlerts.alerts]);
 
   // Calculate stats
   const stats: DashboardStats = useMemo(() => {
@@ -52,10 +61,10 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
       total_devices: devices.length,
       online_devices: onlineCount,
       offline_devices: devices.length - onlineCount,
-      active_alerts: activeAlertCount,
+      active_alerts: scopedAlerts.activeAlertCount,
       low_battery_count: lowBatteryCount,
     };
-  }, [devices, activeAlertCount]);
+  }, [devices, scopedAlerts.activeAlertCount]);
 
   const handleDeviceSelect = (serialNumber: string) => {
     navigate(`/devices/${serialNumber}`);

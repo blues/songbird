@@ -41,6 +41,7 @@ import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useNotehubFleets } from '@/hooks/useSettings';
 import { useIsAdmin } from '@/hooks/useAuth';
 import { usePreferences } from '@/contexts/usePreferences';
+import { scopeAlertsToDevices } from '@/lib/alertFleetScope';
 import {
   formatTemperature,
   formatBattery,
@@ -231,10 +232,14 @@ export function Devices() {
     navigate(`/devices/${serialNumber}`);
   };
 
-  // Stats
+  // Stats. "devices with alerts" is distinct devices in this list, not the
+  // number of alert records and not a device_uid that has no device row.
   const onlineCount = devices.filter((d) => d.status === 'online').length;
   const offlineCount = devices.filter((d) => d.status === 'offline').length;
-  const alertCount = Object.keys(alertsByDevice).length;
+  const devicesWithAlerts = useMemo(
+    () => scopeAlertsToDevices(activeAlerts, devices, false).devicesWithAlerts,
+    [activeAlerts, devices]
+  );
 
   return (
     <div className="space-y-6">
@@ -247,10 +252,12 @@ export function Devices() {
             <span className="text-green-600">{onlineCount} online</span>
             {' '}&bull;{' '}
             <span className="text-red-600">{offlineCount} offline</span>
-            {alertCount > 0 && (
+            {devicesWithAlerts > 0 && (
               <>
                 {' '}&bull;{' '}
-                <span className="text-orange-600">{alertCount} with alerts</span>
+                <span className="text-orange-600">
+                  {devicesWithAlerts} device{devicesWithAlerts !== 1 ? 's' : ''} with alerts
+                </span>
               </>
             )}
           </p>
