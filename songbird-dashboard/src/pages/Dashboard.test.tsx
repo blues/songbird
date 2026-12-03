@@ -4,9 +4,10 @@ import { MemoryRouter } from 'react-router-dom';
 import type { Alert, Device } from '@/types';
 import { Dashboard } from './Dashboard';
 
-const { mockUseDevices, mockUseActiveAlerts } = vi.hoisted(() => ({
+const { mockUseDevices, mockUseActiveAlerts, mockUseActivity } = vi.hoisted(() => ({
   mockUseDevices: vi.fn(),
   mockUseActiveAlerts: vi.fn(),
+  mockUseActivity: vi.fn(),
 }));
 
 vi.mock('@/hooks/useDevices', () => ({
@@ -18,7 +19,7 @@ vi.mock('@/hooks/useAlerts', () => ({
 }));
 
 vi.mock('@/hooks/useActivity', () => ({
-  useActivity: () => ({ data: { activities: [] }, isLoading: false }),
+  useActivity: () => mockUseActivity(),
 }));
 
 vi.mock('@/components/maps/FleetMap', () => ({
@@ -92,6 +93,8 @@ function renderDashboard(selectedFleet: string) {
 beforeEach(() => {
   mockUseDevices.mockReset();
   mockUseActiveAlerts.mockReset();
+  mockUseActivity.mockReset();
+  mockUseActivity.mockReturnValue({ data: { activities: [] }, isLoading: false });
   mockUseDevices.mockImplementation((fleetUid?: string) => ({
     data: { devices: devicesForFleet(fleetUid), total: devicesForFleet(fleetUid).length },
     isLoading: false,
@@ -199,6 +202,31 @@ describe('Dashboard Active Alerts fleet scope', () => {
     const value = screen.getByText('Active Alerts').previousElementSibling;
     expect(value).toHaveAttribute('data-pending', 'true');
     expect(value).not.toHaveTextContent('0');
+  });
+
+  it('renders recent activity through ActivityFeedItem', () => {
+    mockUseActivity.mockReturnValue({
+      isLoading: false,
+      data: {
+        activities: [
+          {
+            id: 'health-1',
+            type: 'health',
+            device_uid: 'dev:1',
+            device_name: 'Songbird 01',
+            message:
+              "Firmware update: {'org':'Blues Inc.', 'product':'Songbird', 'version':'1.2.3', 'built':'Jan 1 2026'}",
+            timestamp: '2026-12-01T15:00:00.000Z',
+          },
+        ],
+      },
+    });
+
+    const { container } = renderDashboard('all');
+
+    expect(screen.getByText('Firmware 1.2.3')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('{');
+    expect(screen.getByText('Songbird 01')).toBeInTheDocument();
   });
 
   it('shows All fleets Active Alerts without waiting for the device list', () => {
