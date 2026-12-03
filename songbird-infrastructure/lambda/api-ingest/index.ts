@@ -558,8 +558,11 @@ async function claimEventId(eventId: string): Promise<ClaimDecision> {
  * That replay is safe for puts keyed by (device_uid, event timestamp) —
  * telemetry, power, health, tracking, location history, mode_change, and
  * notecard_swap overwrite the same item — and for last-write-wins updates
- * (device metadata, command ack). handleDeviceAlias does not append a second
- * swap once the alias already points at this device uid.
+ * (device metadata other than the guarded latest snapshots, command ack).
+ * last_telemetry, last_location, last_power, and voltage update only when the
+ * event time is newer than the stored time, so a replay cannot roll them
+ * backward. handleDeviceAlias does not append a second swap once the alias
+ * already points at this device uid.
  * It is not idempotent for:
  * - upsertJourney, which adds this point's distance onto total_distance again
  * - publishAlert on alert.qo, which sends another SNS notification
@@ -1391,48 +1394,6 @@ async function updateDeviceMetadata(event: SongbirdEvent): Promise<void> {
     expressionAttributeValues[':gps_no_sat'] = event.status === 'no-sat';
   }
 
-  if (event.location?.lat !== undefined && event.location?.lon !== undefined) {
-    updateExpressions.push('#loc = :loc');
-    expressionAttributeNames['#loc'] = 'last_location';
-    expressionAttributeValues[':loc'] = {
-      lat: event.location.lat,
-      lon: event.location.lon,
-      time: event.location.time || event.timestamp,
-      source: event.location.source || 'gps',
-      name: event.location.name,
-    };
-  }
-
-  if (event.event_type === 'track.qo') {
-    updateExpressions.push('#telemetry = :telemetry');
-    expressionAttributeNames['#telemetry'] = 'last_telemetry';
-    expressionAttributeValues[':telemetry'] = {
-      temp: event.body.temp,
-      humidity: event.body.humidity,
-      pressure: event.body.pressure,
-      // Note: voltage is no longer sent in track.qo; use last_voltage from _log.qo/_health.qo
-      motion: event.body.motion,
-      timestamp: event.timestamp,
-    };
-  }
-
-  if (event.event_type === '_log.qo') {
-    updateExpressions.push('#power = :power');
-    expressionAttributeNames['#power'] = 'last_power';
-    expressionAttributeValues[':power'] = {
-      voltage: event.body.voltage,
-      temperature: event.body.temperature,
-      milliamp_hours: event.body.milliamp_hours,
-      timestamp: event.timestamp,
-    };
-    // Update device voltage from Mojo power monitoring
-    if (event.body.voltage !== undefined) {
-      updateExpressions.push('#voltage = :voltage');
-      expressionAttributeNames['#voltage'] = 'voltage';
-      expressionAttributeValues[':voltage'] = event.body.voltage;
-    }
-  }
-
   // Update firmware versions from _session.qo events. Omit the attribute when
   // this session has no parsed version so a later null cannot replace a good one.
   if (typeof event.session?.firmware_version === 'string' && event.session.firmware_version.length > 0) {
@@ -1468,14 +1429,6 @@ async function updateDeviceMetadata(event: SongbirdEvent): Promise<void> {
     expressionAttributeValues[':usb_powered'] = event.body.voltage_mode === 'usb';
   }
 
-  // Update device voltage from _health.qo events (fallback when Mojo is not available)
-  // Only update if we haven't already set voltage from _log.qo in this event
-  if (event.event_type === '_health.qo' && event.body.voltage !== undefined && !expressionAttributeValues[':voltage']) {
-    updateExpressions.push('#voltage = :voltage');
-    expressionAttributeNames['#voltage'] = 'voltage';
-    expressionAttributeValues[':voltage'] = event.body.voltage;
-  }
-
   updateExpressions.push('#created_at = if_not_exists(#created_at, :created_at)');
   expressionAttributeNames['#created_at'] = 'created_at';
   expressionAttributeValues[':created_at'] = now;
@@ -1490,6 +1443,12 @@ async function updateDeviceMetadata(event: SongbirdEvent): Promise<void> {
 
   await docClient.send(command);
   console.log(`Updated device metadata for ${event.device_uid}`);
+
+  // Latest readings live on their own conditional updates. A ConditionExpression
+  // on the update above would reject last_seen/status when an older note arrives
+  // in a late sync batch. Each snapshot compares its own stored time and ignores
+  // ConditionalCheckFailedException.
+  await updateLatestSnapshots(event);
 
   // Clear pending_mode if the device's reported mode matches it
   if (event.body.mode) {
@@ -1508,6 +1467,147 @@ async function updateDeviceMetadata(event: SongbirdEvent): Promise<void> {
       }
     }
   }
+}
+
+/**
+ * Unix seconds suitable for ordering a latest-snapshot. Zero and non-finite
+ * values cannot be compared, so callers skip the snapshot write instead.
+ */
+function snapshotTime(value: number | undefined): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
+ * ConditionExpression: the snapshot is missing, or its stored time is strictly
+ * older than the incoming one. A missing parent or missing child both count as
+ * "none stored". Covers last_telemetry.timestamp, last_location.time, and
+ * last_power.timestamp.
+ */
+function newerThanStoredCondition(parent: string, child: string, incoming: string): string {
+  return `attribute_not_exists(${parent}) OR attribute_not_exists(${parent}.${child}) OR ${parent}.${child} < ${incoming}`;
+}
+
+interface ConditionalSnapshot {
+  set: string[];
+  names: Record<string, string>;
+  values: Record<string, any>;
+  condition: string;
+}
+
+/**
+ * Apply one latest-snapshot write. ConditionalCheckFailedException means the
+ * stored reading is newer (or the same age) and is ignored. Any other failure
+ * propagates so Notehub retries the event.
+ */
+async function writeConditionalSnapshot(deviceUid: string, snapshot: ConditionalSnapshot): Promise<void> {
+  if (snapshot.set.length === 0) {
+    return;
+  }
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: DEVICES_TABLE,
+      Key: { device_uid: deviceUid },
+      UpdateExpression: 'SET ' + snapshot.set.join(', '),
+      ConditionExpression: snapshot.condition,
+      ExpressionAttributeNames: snapshot.names,
+      ExpressionAttributeValues: snapshot.values,
+    }));
+  } catch (err: any) {
+    if (err?.name !== 'ConditionalCheckFailedException') {
+      throw err;
+    }
+    console.log(`Skipped stale snapshot for ${deviceUid}`);
+  }
+}
+
+/**
+ * Latest readings that arrive out of order (Notecard sync batches) must not
+ * replace a newer stored sample. Each field is its own UpdateItem so a stale
+ * sample does not block last_seen, status, or the other snapshots on this event.
+ * voltage has no timestamp of its own, so voltage_at (unix seconds) is stored
+ * beside it and used as the guard for both _log.qo and _health.qo.
+ */
+async function updateLatestSnapshots(event: SongbirdEvent): Promise<void> {
+  const eventTs = snapshotTime(event.timestamp);
+
+  if (event.event_type === 'track.qo' && eventTs !== undefined) {
+    await writeConditionalSnapshot(event.device_uid, {
+      set: ['#telemetry = :telemetry'],
+      names: { '#telemetry': 'last_telemetry', '#ts': 'timestamp' },
+      values: {
+        ':telemetry': {
+          temp: event.body.temp,
+          humidity: event.body.humidity,
+          pressure: event.body.pressure,
+          // voltage is not sent on track.qo; last_power / voltage come from _log.qo and _health.qo
+          motion: event.body.motion,
+          timestamp: eventTs,
+        },
+        ':telemetry_ts': eventTs,
+      },
+      condition: newerThanStoredCondition('#telemetry', '#ts', ':telemetry_ts'),
+    });
+  }
+
+  if (event.location?.lat !== undefined && event.location?.lon !== undefined) {
+    const locTime = snapshotTime(event.location.time) ?? eventTs;
+    if (locTime !== undefined) {
+      await writeConditionalSnapshot(event.device_uid, {
+        set: ['#loc = :loc'],
+        names: { '#loc': 'last_location', '#time': 'time' },
+        values: {
+          ':loc': {
+            lat: event.location.lat,
+            lon: event.location.lon,
+            time: locTime,
+            source: event.location.source || 'gps',
+            name: event.location.name,
+          },
+          ':loc_time': locTime,
+        },
+        condition: newerThanStoredCondition('#loc', '#time', ':loc_time'),
+      });
+    }
+  }
+
+  if (event.event_type === '_log.qo' && eventTs !== undefined) {
+    await writeConditionalSnapshot(event.device_uid, {
+      set: ['#power = :power'],
+      names: { '#power': 'last_power', '#ts': 'timestamp' },
+      values: {
+        ':power': {
+          voltage: event.body.voltage,
+          temperature: event.body.temperature,
+          milliamp_hours: event.body.milliamp_hours,
+          timestamp: eventTs,
+        },
+        ':power_ts': eventTs,
+      },
+      condition: newerThanStoredCondition('#power', '#ts', ':power_ts'),
+    });
+
+    if (event.body.voltage !== undefined) {
+      await writeLatestVoltage(event.device_uid, event.body.voltage, eventTs);
+    }
+  }
+
+  // _health.qo voltage is the fallback when Mojo (_log.qo) is absent. It shares
+  // voltage_at with Mojo so an older health note cannot replace a newer voltage.
+  if (event.event_type === '_health.qo' && event.body.voltage !== undefined && eventTs !== undefined) {
+    await writeLatestVoltage(event.device_uid, event.body.voltage, eventTs);
+  }
+}
+
+async function writeLatestVoltage(deviceUid: string, voltage: number, eventTs: number): Promise<void> {
+  await writeConditionalSnapshot(deviceUid, {
+    set: ['#voltage = :voltage', '#voltage_at = :voltage_at'],
+    names: { '#voltage': 'voltage', '#voltage_at': 'voltage_at' },
+    values: {
+      ':voltage': voltage,
+      ':voltage_at': eventTs,
+    },
+    condition: 'attribute_not_exists(#voltage_at) OR #voltage_at < :voltage_at',
+  });
 }
 
 async function processCommandAck(event: SongbirdEvent): Promise<void> {

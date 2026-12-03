@@ -339,6 +339,10 @@ function transformDevice(item: any): any {
     device.pressure = item.last_telemetry.pressure;
     // Note: voltage no longer comes from last_telemetry; it's set from _log.qo/_health.qo
     device.motion = item.last_telemetry.motion;
+    // Stored as Notehub unix seconds (same unit as last_location.time).
+    if (typeof item.last_telemetry.timestamp === 'number' && Number.isFinite(item.last_telemetry.timestamp)) {
+      device.telemetry_at = item.last_telemetry.timestamp;
+    }
   }
 
   // Voltage comes from device.voltage field (set from _log.qo or _health.qo events)
