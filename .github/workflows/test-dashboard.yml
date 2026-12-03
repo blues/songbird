@@ -5,6 +5,8 @@ on:
     paths:
       - 'songbird-dashboard/**'
       - '.github/workflows/test-dashboard.yml'
+      # The cache-header test parses the deploy workflow.
+      - '.github/workflows/deploy-dashboard.yml'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
