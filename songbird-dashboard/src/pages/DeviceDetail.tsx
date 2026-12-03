@@ -4,6 +4,13 @@ import { ArrowLeft, ArrowRight, Settings, Thermometer, Droplets, Gauge, Battery,
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   AlertDialog,
@@ -448,8 +455,11 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
         <div className="flex gap-2 w-full sm:w-auto">
           <Button
+            type="button"
             variant="outline"
-            onClick={() => setShowConfig(!showConfig)}
+            aria-haspopup="dialog"
+            aria-expanded={showConfig}
+            onClick={() => setShowConfig(true)}
             className="flex-shrink-0 flex-1 sm:flex-none"
           >
             <Settings className="h-4 w-4 mr-2" />
@@ -472,9 +482,14 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
         </div>
       </div>
 
-      {/* Config Panel - Mobile (shown at top) */}
-      {showConfig && (
-        <div className="lg:hidden mb-6">
+      <Dialog open={showConfig} onOpenChange={setShowConfig}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
+          <DialogHeader className="sr-only">
+            <DialogTitle>Device configuration</DialogTitle>
+            <DialogDescription>
+              Configuration for {device.name || device.serial_number}
+            </DialogDescription>
+          </DialogHeader>
           <ConfigPanel
             serialNumber={device.serial_number}
             assignedTo={device.assigned_to}
@@ -482,12 +497,12 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
             currentMode={device.mode}
             onClose={() => setShowConfig(false)}
           />
-        </div>
-      )}
+        </DialogContent>
+      </Dialog>
 
       <div className="grid gap-6 lg:grid-cols-3 w-full">
         {/* Main Content */}
-        <div className={`${showConfig ? 'lg:col-span-2' : 'lg:col-span-3'} min-w-0`}>
+        <div className="lg:col-span-3 min-w-0">
           {/* Current Readings */}
           <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 mb-6 w-full">
             <GaugeCard
@@ -1024,17 +1039,6 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
             </CardContent>
           </Card>
         </div>
-
-        {/* Config Panel - Desktop (shown in sidebar) */}
-        {showConfig && (
-          <div className="hidden lg:block lg:col-span-1">
-            <ConfigPanel
-              serialNumber={device.serial_number}
-              assignedTo={device.assigned_to}
-              onClose={() => setShowConfig(false)}
-            />
-          </div>
-        )}
       </div>
     </div>
   );

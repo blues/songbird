@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { Fragment, useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import Map, { Marker, Popup, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin } from 'lucide-react';
@@ -6,6 +6,7 @@ import { DeviceStatus } from '@/components/devices/DeviceStatus';
 import { formatRelativeTime } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
+import { useStyleReload } from '@/components/maps/useStyleReload';
 import { usePreferences } from '@/contexts/usePreferences';
 import type { Device } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
@@ -27,6 +28,7 @@ export function FleetMap({
 }: FleetMapProps) {
   const { preferences } = usePreferences();
   const mapStyle = MAP_STYLES[preferences.map_style] || MAP_STYLES.street;
+  const { styleEpoch, onLoad } = useStyleReload();
 
   const mapRef = useRef<MapRef>(null);
   const [hoveredDevice, setHoveredDevice] = useState<Device | null>(null);
@@ -100,7 +102,9 @@ export function FleetMap({
         style={{ width: '100%', height: '100%' }}
         mapStyle={mapStyle}
         mapboxAccessToken={mapboxToken}
+        onLoad={onLoad}
       >
+        <Fragment key={styleEpoch}>
         <NavigationControl position="top-right" />
 
         {devicesWithLocation.map((device) => (
@@ -177,6 +181,7 @@ export function FleetMap({
             </div>
           </Popup>
         )}
+        </Fragment>
       </Map>
     </div>
   );

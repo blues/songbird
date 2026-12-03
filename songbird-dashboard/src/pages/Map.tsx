@@ -28,6 +28,12 @@ import { useDevices } from '@/hooks/useDevices';
 import { useSendPing, useSendLocate } from '@/hooks/useCommands';
 import { useNotehubFleets } from '@/hooks/useSettings';
 import { usePreferences } from '@/contexts/usePreferences';
+import { MAP_STYLES } from '@/config/mapConfig';
+import {
+  DEVICE_MARKER_LAYER_ID,
+  syncDeviceMarkers,
+  type DeviceMarkerMap,
+} from '@/components/maps/deviceMarkerLayer';
 import {
   formatRelativeTime,
   formatTemperature,
@@ -37,11 +43,7 @@ import {
 import type { Device, LocationSource, NotehubFleet } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
 
-// Map style URLs
-const MAP_STYLES = {
-  street: 'mapbox://styles/mapbox/light-v11',
-  satellite: 'mapbox://styles/mapbox/satellite-streets-v12',
-};
+type MapStyleId = keyof typeof MAP_STYLES;
 
 // Location source display configuration
 function getLocationSourceInfo(source?: LocationSource | string) {
@@ -72,7 +74,10 @@ const EMPTY_NOTEHUB_FLEETS: NotehubFleet[] = [];
 export function Map({ mapboxToken, selectedFleet }: MapProps) {
   const navigate = useNavigate();
   const { preferences } = usePreferences();
-  const mapStyle = MAP_STYLES[preferences.map_style] || MAP_STYLES.street;
+  const preferenceStyle: MapStyleId = preferences.map_style === 'satellite' ? 'satellite' : 'street';
+  const [styleKey, setStyleKey] = useState<MapStyleId>(preferenceStyle);
+  const styleTouched = useRef(false);
+  const mapStyle = MAP_STYLES[styleKey];
   const tempUnit = preferences.temp_unit === 'fahrenheit' ? 'F' : 'C';
 
   const mapRef = useRef<MapRef>(null);
@@ -84,6 +89,8 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
   const [fleetFilter, setFleetFilter] = useState<string>('all');
   const [selectedDevice, setSelectedDevice] = useState<Device | null>(null);
   const [hasInitialized, setHasInitialized] = useState(false);
+  const [markerMap, setMarkerMap] = useState<DeviceMarkerMap | null>(null);
+  const [markerEpoch, setMarkerEpoch] = useState(0);
 
   const { data: devicesData, isLoading } = useDevices();
   const { data: notehubFleetsData } = useNotehubFleets();
@@ -127,12 +134,6 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
     });
   }, [allDevices, effectiveFleetFilter]);
 
-  // Filter devices with location
-  const devicesWithLocation = useMemo(
-    () => devices.filter((d) => d.latitude != null && d.longitude != null),
-    [devices]
-  );
-
   // Filter devices by search query
   const filteredDevices = useMemo(() => {
     if (!searchQuery) return devices;
@@ -145,6 +146,12 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
         d.location_name?.toLowerCase().includes(query)
     );
   }, [devices, searchQuery]);
+
+  // Markers follow the same search (and fleet) filter as the side list.
+  const devicesWithLocation = useMemo(
+    () => filteredDevices.filter((d) => d.latitude != null && d.longitude != null),
+    [filteredDevices]
+  );
 
   // Calculate bounds to fit all devices
   const bounds = useMemo(() => {
@@ -191,6 +198,67 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
       return () => clearTimeout(timer);
     }
   }, [devicesWithLocation, hasInitialized, fitMapToBounds]);
+
+  // Follow the saved preference until the user picks a style on this map.
+  useEffect(() => {
+    if (styleTouched.current) return;
+    setStyleKey(preferenceStyle);
+  }, [preferenceStyle]);
+
+  const locatedRef = useRef(devicesWithLocation);
+  locatedRef.current = devicesWithLocation;
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedDevice?.device_uid ?? null;
+
+  const handleMapLoad = useCallback((event: { target: { getSource: (id: string) => unknown } }) => {
+    setMarkerMap(event.target as DeviceMarkerMap);
+  }, []);
+
+  useEffect(() => {
+    if (!markerMap) return;
+    const restore = () => {
+      syncDeviceMarkers(markerMap, locatedRef.current, selectedIdRef.current);
+      setMarkerEpoch((epoch) => epoch + 1);
+    };
+    markerMap.on('style.load', restore);
+    return () => markerMap.off('style.load', restore);
+  }, [markerMap]);
+
+  useEffect(() => {
+    if (!markerMap) return;
+    syncDeviceMarkers(markerMap, devicesWithLocation, selectedDevice?.device_uid);
+  }, [markerMap, devicesWithLocation, selectedDevice]);
+
+  // Identity of the devices currently drawn. Keystrokes that keep this set
+  // the same must not restart the camera animation.
+  const locatedIds = useMemo(
+    () => devicesWithLocation.map((device) => device.device_uid).sort().join('\0'),
+    [devicesWithLocation],
+  );
+  const fittedMatch = useRef<string | null>(null);
+
+  // A non-empty search fits the map when the matched devices change.
+  // Clearing the query restores every marker and leaves the camera alone.
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      fittedMatch.current = null;
+      return;
+    }
+    if (fittedMatch.current === locatedIds) return;
+    fittedMatch.current = locatedIds;
+    fitMapToBounds();
+    // The first-load fit is armed on the same device list. Mark it done so
+    // that timer does not play a second animation over this one.
+    setHasInitialized(true);
+  }, [searchQuery, locatedIds, fitMapToBounds]);
+
+  // react-map-gl applies a changed `mapStyle` prop with a single setStyle.
+  // Calling setStyle here as well reloads the style twice; the first
+  // style.load puts sources back and the second pass wipes them again.
+  const chooseStyle = (next: MapStyleId) => {
+    styleTouched.current = true;
+    setStyleKey(next);
+  };
 
   // Fly to device when selected from list
   const handleDeviceSelect = useCallback((device: Device) => {
@@ -390,7 +458,33 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
       )}
 
       {/* Map */}
-      <div className="flex-1">
+      <div className="flex-1 relative">
+        <div
+          className="absolute bottom-4 right-4 z-10 flex overflow-hidden rounded-md border bg-background shadow-md"
+          role="group"
+          aria-label="Map style"
+        >
+          <Button
+            type="button"
+            size="sm"
+            variant={styleKey === 'street' ? 'default' : 'ghost'}
+            className="rounded-none"
+            aria-pressed={styleKey === 'street'}
+            onClick={() => chooseStyle('street')}
+          >
+            Streets
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={styleKey === 'satellite' ? 'default' : 'ghost'}
+            className="rounded-none"
+            aria-pressed={styleKey === 'satellite'}
+            onClick={() => chooseStyle('satellite')}
+          >
+            Satellite
+          </Button>
+        </div>
         <MapGL
           ref={mapRef}
           initialViewState={{
@@ -400,18 +494,30 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
           style={{ width: '100%', height: '100%' }}
           mapStyle={mapStyle}
           mapboxAccessToken={mapboxToken}
-          onClick={() => setSelectedDevice(null)}
+          interactiveLayerIds={[DEVICE_MARKER_LAYER_ID]}
+          onLoad={handleMapLoad}
+          onClick={(event) => {
+            const id = event.features?.[0]?.properties?.id;
+            if (typeof id === 'string') {
+              const device = locatedRef.current.find((item) => item.device_uid === id);
+              if (device) {
+                handleMarkerClick(device);
+                return;
+              }
+            }
+            setSelectedDevice(null);
+          }}
         >
           <NavigationControl position="top-right" />
 
           {devicesWithLocation.map((device) => (
             <Marker
-              key={device.device_uid}
+              key={`${device.device_uid}-${markerEpoch}`}
               longitude={device.longitude!}
               latitude={device.latitude!}
               anchor="bottom"
-              onClick={(e) => {
-                e.originalEvent.stopPropagation();
+              onClick={(event) => {
+                event.originalEvent.stopPropagation();
                 handleMarkerClick(device);
               }}
             >
@@ -437,7 +543,7 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
           ))}
 
           {/* Selected Device Popup */}
-          {selectedDevice && selectedDevice.latitude && selectedDevice.longitude && (
+          {selectedDevice && selectedDevice.latitude && selectedDevice.longitude && devicesWithLocation.some((device) => device.device_uid === selectedDevice.device_uid) && (
             <Popup
               longitude={selectedDevice.longitude}
               latitude={selectedDevice.latitude}

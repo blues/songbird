@@ -1302,3 +1302,411 @@ describe('handler - error handling', () => {
     expect(JSON.parse(result.body).status).toBe('ignored');
   });
 });
+
+function deviceTableUpdates() {
+  return ddbMock.commandCalls(UpdateCommand).filter(
+    (call) => call.args[0].input.TableName === process.env.DEVICES_TABLE
+  );
+}
+
+/**
+ * DynamoDB rejects an UpdateExpression whose placeholders and attribute maps
+ * disagree, including unused names or values. Check every device update the
+ * handler actually sends.
+ */
+function assertValidDeviceUpdate(input: {
+  UpdateExpression?: string;
+  ConditionExpression?: string;
+  ExpressionAttributeNames?: Record<string, string>;
+  ExpressionAttributeValues?: Record<string, unknown>;
+}) {
+  const update = input.UpdateExpression ?? '';
+  expect(update.startsWith('SET ') || update.startsWith('REMOVE ')).toBe(true);
+  expect(update).not.toMatch(/,\s*$/);
+  expect(update).not.toContain(',,');
+  expect(update.trim()).not.toBe('SET');
+  expect(update.trim()).not.toBe('REMOVE');
+
+  if (update.startsWith('SET ')) {
+    const assignments = splitTopLevel(update.slice(4));
+    expect(assignments.length).toBeGreaterThan(0);
+    for (const assignment of assignments) {
+      expect(assignment).toMatch(
+        /^#\w+ = (?::\w+|if_not_exists\(#\w+, :\w+\))$/
+      );
+    }
+  }
+
+  const text = `${update} ${input.ConditionExpression ?? ''}`;
+  const usedNames = new Set(text.match(/#\w+/g) ?? []);
+  const usedValues = new Set(text.match(/:\w+/g) ?? []);
+  expect(new Set(Object.keys(input.ExpressionAttributeNames ?? {}))).toEqual(usedNames);
+  expect(new Set(Object.keys(input.ExpressionAttributeValues ?? {}))).toEqual(usedValues);
+}
+
+function splitTopLevel(expr: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = expr.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+describe('handler - latest snapshot ordering', () => {
+  const devices = new Map<string, Record<string, any>>();
+  let lastSeenWrites = 0;
+
+  function resolveAttr(item: Record<string, any> | undefined, token: string, names?: Record<string, string>) {
+    let cur: any = item;
+    for (const part of token.split('.')) {
+      const key = names?.[part] ?? part;
+      if (cur == null || typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, key)) {
+        return undefined;
+      }
+      cur = cur[key];
+    }
+    return cur;
+  }
+
+  function conditionPasses(item: Record<string, any> | undefined, input: any): boolean {
+    if (!input.ConditionExpression) return true;
+    const names = input.ExpressionAttributeNames;
+    const values = input.ExpressionAttributeValues ?? {};
+    return input.ConditionExpression.split(/\s+OR\s+/).some((clause: string) => {
+      const missing = clause.match(/^attribute_not_exists\((.+)\)$/);
+      if (missing) return resolveAttr(item, missing[1], names) === undefined;
+      const older = clause.match(/^(.+?)\s*<\s*(:\w+)$/);
+      if (older) {
+        const left = resolveAttr(item, older[1], names);
+        const right = values[older[2]];
+        return typeof left === 'number' && typeof right === 'number' && left < right;
+      }
+      const equal = clause.match(/^(\w+)\s*=\s*(:\w+)$/);
+      if (equal) return item?.[equal[1]] === values[equal[2]];
+      throw new Error(`Unhandled condition clause: ${clause}`);
+    });
+  }
+
+  function applyUpdate(item: Record<string, any>, input: any) {
+    const update: string = input.UpdateExpression;
+    if (update.startsWith('REMOVE ')) {
+      for (const attr of update.slice('REMOVE '.length).split(',')) {
+        delete item[attr.trim()];
+      }
+      return;
+    }
+    const names = input.ExpressionAttributeNames ?? {};
+    const values = input.ExpressionAttributeValues ?? {};
+    for (const assignment of splitTopLevel(update.slice(4))) {
+      const created = assignment.match(/^(#\w+) = if_not_exists\((#\w+), (:\w+)\)$/);
+      if (created) {
+        const attr = names[created[1]];
+        if (item[attr] === undefined) item[attr] = values[created[3]];
+        continue;
+      }
+      const set = assignment.match(/^(#\w+) = (:\w+)$/);
+      if (!set) throw new Error(`Unhandled assignment: ${assignment}`);
+      const attr = names[set[1]];
+      item[attr] = values[set[2]];
+      if (attr === 'last_seen') lastSeenWrites++;
+    }
+  }
+
+  beforeEach(() => {
+    devices.clear();
+    lastSeenWrites = 0;
+    ddbMock.on(UpdateCommand).callsFake((input: any) => {
+      if (input.TableName !== process.env.DEVICES_TABLE) {
+        return Promise.resolve({});
+      }
+      assertValidDeviceUpdate(input);
+      const key = input.Key.device_uid as string;
+      const item = devices.get(key) ?? { device_uid: key };
+      if (!conditionPasses(item, input)) {
+        return Promise.reject(conditionalCheckFailed());
+      }
+      applyUpdate(item, input);
+      devices.set(key, item);
+      return Promise.resolve({});
+    });
+  });
+
+  function track(id: string, when: number, temp: number, locationWhen?: number) {
+    return makeNotehubEvent({
+      event: id,
+      when,
+      best_location_when: locationWhen ?? when,
+      body: { temp, humidity: 40, pressure: 1000, mode: 'demo', motion: false },
+    });
+  }
+
+  it('lets a newer track.qo replace last_telemetry and last_location', async () => {
+    const older = await handler(makeEvent(track('track-old', 1_700_000_000, 10, 1_700_000_000)));
+    const newer = await handler(makeEvent(track('track-new', 1_700_000_100, 22, 1_700_000_100)));
+
+    expect(older.statusCode).toBe(200);
+    expect(newer.statusCode).toBe(200);
+    const device = devices.get('dev:1234');
+    expect(device?.last_telemetry).toMatchObject({ temp: 22, timestamp: 1_700_000_100 });
+    expect(device?.last_location).toMatchObject({ lat: 37.7749, time: 1_700_000_100 });
+  });
+
+  it('keeps the newer reading when an older track.qo arrives later, and still updates last_seen', async () => {
+    expect((await handler(makeEvent(track('track-first', 1_700_000_100, 22, 1_700_000_100)))).statusCode).toBe(200);
+    const seenAfterNewer = lastSeenWrites;
+    const deviceAfterNewer = devices.get('dev:1234');
+    // The mock mutates the stored item in place. Copy the snapshots now or
+    // the later comparison is the object against itself after the stale write.
+    const telemetryAfterNewer = structuredClone(deviceAfterNewer?.last_telemetry);
+    const locationAfterNewer = structuredClone(deviceAfterNewer?.last_location);
+    const lastSeenAfterNewer = deviceAfterNewer?.last_seen;
+
+    const stale = await handler(makeEvent(track('track-stale', 1_700_000_000, 10, 1_700_000_000)));
+
+    expect(stale.statusCode).toBe(200);
+    expect(lastSeenWrites).toBe(seenAfterNewer + 1);
+    const device = devices.get('dev:1234');
+    expect(device?.last_telemetry).toEqual(telemetryAfterNewer);
+    expect(device?.last_location).toEqual(locationAfterNewer);
+    expect(device?.last_telemetry).toMatchObject({ temp: 22, timestamp: 1_700_000_100 });
+    expect(device?.last_location.time).toBe(1_700_000_100);
+    expect(device?.last_seen).toBeGreaterThanOrEqual(lastSeenAfterNewer);
+    expect(device?.status).toBe('online');
+  });
+
+  it('does not replace a reading with one that has the same timestamp', async () => {
+    await handler(makeEvent(track('track-eq-a', 1_700_000_050, 22)));
+    await handler(makeEvent(track('track-eq-b', 1_700_000_050, 11)));
+
+    expect(devices.get('dev:1234')?.last_telemetry.temp).toBe(22);
+  });
+
+  it('updates telemetry and location independently when only one of them is newer', async () => {
+    await handler(makeEvent(track('track-split-a', 2_000, 20, 2_500)));
+    const mixed = await handler(makeEvent(track('track-split-b', 3_000, 99, 1_000)));
+
+    expect(mixed.statusCode).toBe(200);
+    const device = devices.get('dev:1234');
+    expect(device?.last_telemetry).toMatchObject({ temp: 99, timestamp: 3_000 });
+    expect(device?.last_location.time).toBe(2_500);
+  });
+
+  it('fills a snapshot that has no stored timestamp', async () => {
+    devices.set('dev:1234', {
+      device_uid: 'dev:1234',
+      last_telemetry: { temp: 1, humidity: 1, pressure: 1 },
+      last_location: { lat: 1, lon: 2, source: 'gps' },
+    });
+
+    const result = await handler(makeEvent(track('track-missing-ts', 1_700_000_010, 18, 1_700_000_010)));
+
+    expect(result.statusCode).toBe(200);
+    expect(devices.get('dev:1234')?.last_telemetry).toMatchObject({ temp: 18, timestamp: 1_700_000_010 });
+    expect(devices.get('dev:1234')?.last_location.time).toBe(1_700_000_010);
+  });
+
+  it('lets a newer voltage replace the stored one and ignores an older voltage from either source', async () => {
+    const log = makeNotehubEvent({
+      event: 'log-new',
+      file: '_log.qo',
+      when: 5_000,
+      body: { voltage: 4.0, milliamp_hours: 12, temperature: 30 },
+      best_lat: undefined,
+      best_lon: undefined,
+    });
+    const olderHealth = makeNotehubEvent({
+      event: 'health-old',
+      file: '_health.qo',
+      when: 4_000,
+      body: { voltage: 3.1, text: 'steady' },
+      best_lat: undefined,
+      best_lon: undefined,
+    });
+    const newerHealth = makeNotehubEvent({
+      event: 'health-new',
+      file: '_health.qo',
+      when: 6_000,
+      body: { voltage: 3.9, text: 'steady' },
+      best_lat: undefined,
+      best_lon: undefined,
+    });
+    const olderLog = makeNotehubEvent({
+      event: 'log-old',
+      file: '_log.qo',
+      when: 5_500,
+      body: { voltage: 4.2, milliamp_hours: 20, temperature: 31 },
+      best_lat: undefined,
+      best_lon: undefined,
+    });
+
+    expect((await handler(makeEvent(log))).statusCode).toBe(200);
+    expect(devices.get('dev:1234')).toMatchObject({
+      voltage: 4.0,
+      voltage_at: 5_000,
+      last_power: { voltage: 4.0, timestamp: 5_000 },
+    });
+    const seenAfterLog = lastSeenWrites;
+
+    expect((await handler(makeEvent(olderHealth))).statusCode).toBe(200);
+    expect(devices.get('dev:1234')?.voltage).toBe(4.0);
+    expect(devices.get('dev:1234')?.voltage_at).toBe(5_000);
+    expect(lastSeenWrites).toBe(seenAfterLog + 1);
+
+    expect((await handler(makeEvent(newerHealth))).statusCode).toBe(200);
+    expect(devices.get('dev:1234')).toMatchObject({ voltage: 3.9, voltage_at: 6_000 });
+
+    expect((await handler(makeEvent(olderLog))).statusCode).toBe(200);
+    expect(devices.get('dev:1234')?.voltage).toBe(3.9);
+    expect(devices.get('dev:1234')?.voltage_at).toBe(6_000);
+    // 5500 is newer than the power sample at 5000, so last_power moves even
+    // though device.voltage is already newer from the health note.
+    expect(devices.get('dev:1234')?.last_power).toMatchObject({ voltage: 4.2, timestamp: 5_500 });
+  });
+
+  it('keeps the base update expression valid for every event shape, with snapshot guards separate', async () => {
+    const shapes = [
+      makeNotehubEvent({ event: 'shape-track' }),
+      makeNotehubEvent({
+        event: 'shape-track-noloc',
+        best_lat: undefined,
+        best_lon: undefined,
+        best_location_when: undefined,
+      }),
+      makeNotehubEvent({
+        event: 'shape-geo',
+        file: '_geolocate.qo',
+        body: {},
+        best_lat: undefined,
+        best_lon: undefined,
+        tri_lat: 37.7,
+        tri_lon: -122.4,
+        tri_when: 1_700_000_222,
+      }),
+      makeNotehubEvent({
+        event: 'shape-log',
+        file: '_log.qo',
+        body: { voltage: 3.7, milliamp_hours: 10, temperature: 30 },
+        best_lat: undefined,
+        best_lon: undefined,
+      }),
+      makeNotehubEvent({
+        event: 'shape-health',
+        file: '_health.qo',
+        body: { voltage: 3.6, voltage_mode: 'lipo' },
+        best_lat: undefined,
+        best_lon: undefined,
+      }),
+      makeNotehubEvent({
+        event: 'shape-session',
+        file: '_session.qo',
+        body: {},
+        best_lat: undefined,
+        best_lon: undefined,
+        sku: 'NOTE-WBGLW',
+        firmware_host: '1.2.3',
+      }),
+      makeNotehubEvent({
+        event: 'shape-alert',
+        file: 'alert.qo',
+        body: { type: 'temp_high', value: 40, threshold: 30 },
+        best_lat: undefined,
+        best_lon: undefined,
+      }),
+      makeNotehubEvent({
+        event: 'shape-gps',
+        file: '_track.qo',
+        body: { journey: 1_700_000_000, jcount: 2, velocity: 1 },
+        status: 'gps',
+      }),
+    ];
+
+    for (const shape of shapes) {
+      ddbMock.resetHistory();
+      const result = await handler(makeEvent(shape));
+      expect(result.statusCode, shape.event).toBe(200);
+
+      const updates = deviceTableUpdates();
+      expect(updates.length, shape.event).toBeGreaterThan(0);
+      for (const update of updates) {
+        assertValidDeviceUpdate(update.args[0].input);
+      }
+
+      const base = updates.find((update) =>
+        update.args[0].input.UpdateExpression?.includes('#last_seen')
+      );
+      expect(base, shape.event).toBeDefined();
+      expect(base!.args[0].input.ConditionExpression, shape.event).toBeUndefined();
+      expect(base!.args[0].input.UpdateExpression).not.toContain('#telemetry');
+      expect(base!.args[0].input.UpdateExpression).not.toContain('#loc');
+      expect(base!.args[0].input.UpdateExpression).not.toContain('#power');
+      expect(base!.args[0].input.UpdateExpression).not.toContain('#voltage');
+      expect(base!.args[0].input.ExpressionAttributeValues?.[':last_seen']).toEqual(expect.any(Number));
+
+      const telemetry = updates.find((update) =>
+        Object.values(update.args[0].input.ExpressionAttributeNames ?? {}).includes('last_telemetry')
+      );
+      if (shape.file === 'track.qo') {
+        expect(telemetry, shape.event).toBeDefined();
+        expect(telemetry!.args[0].input.ConditionExpression).toContain('#telemetry.#ts < :telemetry_ts');
+        expect(telemetry!.args[0].input.ConditionExpression).toContain('attribute_not_exists(#telemetry)');
+      } else {
+        expect(telemetry, shape.event).toBeUndefined();
+      }
+    }
+  });
+
+  it('handles ConditionalCheckFailedException on a stale snapshot without failing ingest', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      ddbMock.on(UpdateCommand).callsFake((input: any) => {
+        if (
+          input.TableName === process.env.DEVICES_TABLE &&
+          Object.values(input.ExpressionAttributeNames ?? {}).includes('last_telemetry')
+        ) {
+          return Promise.reject(conditionalCheckFailed());
+        }
+        return Promise.resolve({});
+      });
+
+      const result = await handler(makeEvent(makeNotehubEvent({ event: 'track-conflict' })));
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body).status).toBe('ok');
+      const base = deviceTableUpdates().find((update) =>
+        update.args[0].input.UpdateExpression?.includes('#last_seen')
+      );
+      expect(base).toBeDefined();
+      expect(base!.args[0].input.ConditionExpression).toBeUndefined();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('still fails the ingest when a snapshot update fails for another reason', async () => {
+    ddbMock.on(UpdateCommand).callsFake((input: any) => {
+      if (
+        input.TableName === process.env.DEVICES_TABLE &&
+        Object.values(input.ExpressionAttributeNames ?? {}).includes('last_telemetry')
+      ) {
+        const error: any = new Error('throughput');
+        error.name = 'ProvisionedThroughputExceededException';
+        return Promise.reject(error);
+      }
+      return Promise.resolve({});
+    });
+
+    const result = await handler(makeEvent(makeNotehubEvent({ event: 'track-throttle' })));
+    expect(result.statusCode).toBe(500);
+  });
+});

@@ -89,56 +89,145 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   }
 };
 
+/** Fields each route actually returns. The GSI projects ALL, so this does not change RCU. */
+const SERIES_FIELDS = {
+  telemetry: ['timestamp', 'temperature', 'humidity', 'pressure', 'motion'],
+  location: ['timestamp', 'latitude', 'longitude', 'location_source'],
+  power: ['timestamp', 'mojo_voltage', 'milliamp_hours'],
+  health: ['timestamp', 'method', 'text', 'voltage', 'voltage_mode', 'milliamp_hours'],
+} as const;
+
+type SampleMode = 'newest' | 'stride';
+
 /**
- * Query telemetry for multiple device_uids and merge results
+ * Query one series for every device_uid.
+ *
+ * Reads newest-first (`ScanIndexForward: false`) and pages with
+ * `ExclusiveStartKey`. The key condition is `event_type_timestamp BETWEEN`
+ * the window start and now, so rows outside the window never enter the merge.
+ *
+ * `newest` (location, health) stops each uid at `limit`, then keeps the
+ * newest `limit` across uids. That set is the global newest: a row older
+ * than every uid's newest `limit` cannot be in the top `limit` overall.
+ * Location fixes and health events are discrete, so they stay unsampled.
+ *
+ * `stride` (telemetry, power) reads every row in the window and, when there
+ * are more than `limit`, returns an even sample of those real rows from the
+ * newest to the oldest. A 7-day demo series is about 10k items (~300 bytes
+ * each on this ALL-projected index, ~3 MB). That is about 370 eventually
+ * consistent RCUs and a few Query pages — well under the 256 MB / 30 s
+ * Lambda — and on-demand billing is about $0.0001 per chart load.
+ * ProjectionExpression only shrinks the payload Lambda holds.
+ *
+ * Index 0 is always the newest sample. Charts reverse that to draw
+ * oldest → newest; sparklines and the current fix read index 0.
  */
 async function queryForAllDeviceUids(
   deviceUids: string[],
   dataType: string,
   cutoffTime: number,
-  limit: number
+  limit: number,
+  sample: SampleMode,
+  projection: readonly string[]
 ): Promise<Record<string, any>[]> {
   const cutoffKey = `${dataType}#${cutoffTime}`;
   const endKey = `${dataType}#${Date.now() + 1000}`;
-  const fetchAll = limit > 1000;
+  const fields = projectionFields(projection);
+  // Newest-mode uids contribute at most `limit` rows. Stride must see the
+  // whole window or the oldest sample is not the oldest row.
+  const cap = sample === 'newest' ? limit : undefined;
 
-  // Query all device_uids in parallel
-  const queryPromises = deviceUids.map(async (deviceUid) => {
-    let items: Record<string, any>[] = [];
-    let lastEvaluatedKey: Record<string, any> | undefined;
-
-    do {
-      const command = new QueryCommand({
-        TableName: TELEMETRY_TABLE,
-        IndexName: 'event-type-index',
-        KeyConditionExpression: 'device_uid = :device_uid AND event_type_timestamp BETWEEN :start AND :end',
-        ExpressionAttributeValues: {
-          ':device_uid': deviceUid,
-          ':start': cutoffKey,
-          ':end': endKey,
-        },
-        ScanIndexForward: true,
-        ...(fetchAll ? {} : { Limit: limit }),
-        ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
-      });
-
-      const result = await docClient.send(command);
-      items = items.concat(result.Items || []);
-      lastEvaluatedKey = result.LastEvaluatedKey;
-
-      if (!fetchAll || items.length >= limit) break;
-    } while (lastEvaluatedKey);
-
-    return items;
-  });
+  const queryPromises = deviceUids.map((deviceUid) =>
+    queryPartition(deviceUid, fields, cutoffKey, endKey, cap)
+  );
 
   const allResults = await Promise.all(queryPromises);
+  return sampleSeries(allResults.flat(), limit, sample);
+}
 
-  // Merge all results and sort by timestamp
-  const merged = allResults.flat().sort((a, b) => a.timestamp - b.timestamp);
+function projectionFields(attributes: readonly string[]): {
+  ProjectionExpression: string;
+  ExpressionAttributeNames: Record<string, string>;
+} {
+  const ExpressionAttributeNames: Record<string, string> = {};
+  const tokens = attributes.map((attribute, index) => {
+    const token = `#p${index}`;
+    ExpressionAttributeNames[token] = attribute;
+    return token;
+  });
+  return {
+    ProjectionExpression: tokens.join(', '),
+    ExpressionAttributeNames,
+  };
+}
 
-  // Apply limit and reverse for newest-first
-  return merged.slice(-limit).reverse();
+async function queryPartition(
+  deviceUid: string,
+  fields: { ProjectionExpression: string; ExpressionAttributeNames: Record<string, string> },
+  cutoffKey: string,
+  endKey: string,
+  cap: number | undefined
+): Promise<Record<string, any>[]> {
+  const items: Record<string, any>[] = [];
+  let lastEvaluatedKey: Record<string, any> | undefined;
+  const seenKeys = new Set<string>();
+
+  // A 1MB page can return fewer items than Limit and a LastEvaluatedKey.
+  // Keep reading until the cap or the range is exhausted. A repeated key
+  // means the page did not advance; stop rather than loop until timeout.
+  while (cap === undefined || items.length < cap) {
+    const command = new QueryCommand({
+      TableName: TELEMETRY_TABLE,
+      IndexName: 'event-type-index',
+      KeyConditionExpression: 'device_uid = :device_uid AND event_type_timestamp BETWEEN :start AND :end',
+      ExpressionAttributeValues: {
+        ':device_uid': deviceUid,
+        ':start': cutoffKey,
+        ':end': endKey,
+      },
+      ProjectionExpression: fields.ProjectionExpression,
+      ExpressionAttributeNames: fields.ExpressionAttributeNames,
+      ScanIndexForward: false,
+      ...(cap !== undefined ? { Limit: cap - items.length } : {}),
+      ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
+    });
+
+    const result = await docClient.send(command);
+    const page = result.Items || [];
+    items.push(...page);
+
+    if (!result.LastEvaluatedKey || page.length === 0) break;
+    const key = JSON.stringify(result.LastEvaluatedKey);
+    if (seenKeys.has(key)) break;
+    seenKeys.add(key);
+    lastEvaluatedKey = result.LastEvaluatedKey;
+  }
+
+  return cap !== undefined ? items.slice(0, cap) : items;
+}
+
+/**
+ * Newest-first sample. `stride` picks `limit` real rows, always including
+ * the newest and the oldest, spaced by round(i * (n - 1) / (limit - 1)).
+ * That step is greater than 1 whenever n > limit, so the indexes do not collide.
+ */
+function sampleSeries(
+  items: Record<string, any>[],
+  limit: number,
+  sample: SampleMode
+): Record<string, any>[] {
+  const ascending = items.sort((a, b) => a.timestamp - b.timestamp);
+  if (sample === 'newest' || ascending.length <= limit || limit < 2) {
+    return ascending.slice(-limit).reverse();
+  }
+
+  const span = ascending.length - 1;
+  const picked: Record<string, any>[] = new Array(limit);
+  for (let i = 0; i < limit; i++) {
+    const fromNewest = Math.round((i * span) / (limit - 1));
+    picked[i] = ascending[span - fromNewest];
+  }
+  return picked;
 }
 
 async function getTelemetryHistory(
@@ -150,7 +239,14 @@ async function getTelemetryHistory(
 ): Promise<APIGatewayProxyResult> {
   const cutoffTime = Date.now() - (hours * 60 * 60 * 1000);
 
-  const items = await queryForAllDeviceUids(deviceUids, 'telemetry', cutoffTime, limit);
+  const items = await queryForAllDeviceUids(
+    deviceUids,
+    'telemetry',
+    cutoffTime,
+    limit,
+    'stride',
+    SERIES_FIELDS.telemetry
+  );
 
   // Transform to API response format
   // Note: voltage is no longer included in track.qo telemetry; battery info comes from power API
@@ -183,7 +279,14 @@ async function getLocationHistory(
 ): Promise<APIGatewayProxyResult> {
   const cutoffTime = Date.now() - (hours * 60 * 60 * 1000);
 
-  const items = await queryForAllDeviceUids(deviceUids, 'telemetry', cutoffTime, limit);
+  const items = await queryForAllDeviceUids(
+    deviceUids,
+    'telemetry',
+    cutoffTime,
+    limit,
+    'newest',
+    SERIES_FIELDS.location
+  );
 
   // Transform to API response format - filter to only items with location
   const locations = items
@@ -216,7 +319,14 @@ async function getPowerHistory(
 ): Promise<APIGatewayProxyResult> {
   const cutoffTime = Date.now() - (hours * 60 * 60 * 1000);
 
-  const items = await queryForAllDeviceUids(deviceUids, 'power', cutoffTime, limit);
+  const items = await queryForAllDeviceUids(
+    deviceUids,
+    'power',
+    cutoffTime,
+    limit,
+    'stride',
+    SERIES_FIELDS.power
+  );
 
   // Transform to API response format
   const power = items.map((item) => ({
@@ -246,7 +356,14 @@ async function getHealthHistory(
 ): Promise<APIGatewayProxyResult> {
   const cutoffTime = Date.now() - (hours * 60 * 60 * 1000);
 
-  const items = await queryForAllDeviceUids(deviceUids, 'health', cutoffTime, limit);
+  const items = await queryForAllDeviceUids(
+    deviceUids,
+    'health',
+    cutoffTime,
+    limit,
+    'newest',
+    SERIES_FIELDS.health
+  );
 
   // Transform to API response format
   const health = items.map((item) => ({

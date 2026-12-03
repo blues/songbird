@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, useMemo, useCallback } from 'react';
+import { Fragment, useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import Map, { Marker, Popup, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin, Calendar, Hash } from 'lucide-react';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
+import { useStyleReload } from '@/components/maps/useStyleReload';
 import { usePreferences } from '@/contexts/usePreferences';
 import { formatDateTime } from '@/utils/formatters';
 import type { VisitedCity } from '@/types';
@@ -23,6 +24,7 @@ export function VisitedCitiesMap({
 }: VisitedCitiesMapProps) {
   const { preferences } = usePreferences();
   const mapStyle = MAP_STYLES[preferences.map_style] || MAP_STYLES.street;
+  const { styleEpoch, onLoad } = useStyleReload();
 
   const mapRef = useRef<MapRef>(null);
   const [hoveredCity, setHoveredCity] = useState<VisitedCity | null>(null);
@@ -104,7 +106,9 @@ export function VisitedCitiesMap({
         style={{ width: '100%', height: '100%' }}
         mapStyle={mapStyle}
         mapboxAccessToken={mapboxToken}
+        onLoad={onLoad}
       >
+        <Fragment key={styleEpoch}>
         <NavigationControl position="top-right" />
 
         {cities.map((city) => {
@@ -182,6 +186,7 @@ export function VisitedCitiesMap({
             </div>
           </Popup>
         )}
+        </Fragment>
       </Map>
     </div>
   );

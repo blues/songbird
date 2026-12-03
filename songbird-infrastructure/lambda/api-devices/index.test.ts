@@ -361,7 +361,8 @@ describe('device transformation', () => {
       device_uid: 'dev:1234',
       all_device_uids: ['dev:1234'],
     });
-    ddbMock.on(GetCommand).resolves({ Item: makeDdbDevice() });
+    const item = makeDdbDevice();
+    ddbMock.on(GetCommand).resolves({ Item: item });
 
     const event = makeEvent({
       pathParameters: { serial_number: 'sb01' },
@@ -373,6 +374,56 @@ describe('device transformation', () => {
     expect(body.temperature).toBe(22.5);
     expect(body.humidity).toBe(45);
     expect(body.pressure).toBe(1013.25);
+    expect(body.telemetry_at).toBe(item.last_telemetry.timestamp);
+  });
+
+  it('exposes last_telemetry.timestamp as telemetry_at in unix seconds', async () => {
+    const capturedAt = 1_700_000_000;
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        last_telemetry: {
+          temp: 19,
+          humidity: 40,
+          pressure: 1000,
+          motion: false,
+          timestamp: capturedAt,
+        },
+      }),
+    });
+
+    const result = await handler(makeEvent({
+      pathParameters: { serial_number: 'sb01' },
+    }));
+    const body = JSON.parse(result.body);
+
+    expect(body.telemetry_at).toBe(capturedAt);
+    expect(body.temperature).toBe(19);
+  });
+
+  it('omits telemetry_at when last_telemetry has no timestamp', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        last_telemetry: { temp: 19, humidity: 40, pressure: 1000, motion: false },
+      }),
+    });
+
+    const result = await handler(makeEvent({
+      pathParameters: { serial_number: 'sb01' },
+    }));
+    const body = JSON.parse(result.body);
+
+    expect(body.temperature).toBe(19);
+    expect(body.telemetry_at).toBeUndefined();
   });
 
   it('flattens last_power (Mojo data)', async () => {

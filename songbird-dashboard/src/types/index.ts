@@ -59,6 +59,8 @@ export interface Device {
   humidity?: number;
   pressure?: number;
   voltage?: number;
+  // Unix seconds when the latest temperature/humidity/pressure sample was captured
+  telemetry_at?: number;
   // Latest location
   latitude?: number;
   longitude?: number;
@@ -154,6 +156,11 @@ export interface Command {
   sent_at?: string;
   acknowledged_at?: string;
   ack_status?: 'ok' | 'error' | 'ignored';
+  /**
+   * Device acknowledgement text. Ingest stores this as `message`.
+   * `ack_message` is only a fallback for older rows.
+   */
+  message?: string;
   ack_message?: string;
 }
 

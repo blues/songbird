@@ -120,7 +120,16 @@ function deviceOptionLabel(device: Device): string {
   return 'Unknown device';
 }
 
+/** Device ack text. Ingest stores it on `message`; `ack_message` is legacy. */
+function commandAckText(command: Command): string {
+  for (const value of [command.message, command.ack_message]) {
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  }
+  return '-';
+}
+
 function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete, isDeleting, canDelete }: CommandRowProps) {
+  const ackText = commandAckText(command);
   const uidLabel = command.device_uid
     ? `${command.device_uid.slice(0, 12)}...`
     : 'Unknown device';
@@ -151,7 +160,9 @@ function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete
         <StatusBadge status={command.status} />
       </TableCell>
       <TableCell className="text-muted-foreground">
-        {command.ack_message || '-'}
+        <span className="inline-block max-w-xs truncate align-middle" title={ackText === '-' ? undefined : ackText}>
+          {ackText}
+        </span>
       </TableCell>
       <TableCell className="text-muted-foreground">
         {formatRelativeTime(command.created_at)}
