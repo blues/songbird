@@ -41,6 +41,7 @@ import { useHostFirmware, useDfuStatus, useCancelFirmwareUpdate } from '@/hooks/
 import { useDevices } from '@/hooks/useDevices';
 import { FirmwareUpdateDialog } from './FirmwareUpdateDialog';
 import { formatRelativeTime } from '@/utils/formatters';
+import { FirmwareVersionLabel } from '@/components/firmware/FirmwareVersionLabel';
 import type { HostFirmware, DeviceDfuStatus } from '@/types';
 
 function normalizeStatus(status: unknown): string {
@@ -100,17 +101,6 @@ function safeFormatRelativeTime(dateStr?: string): string {
   } catch {
     return '-';
   }
-}
-
-function extractVersion(version: unknown): string {
-  if (!version) return '-';
-  if (typeof version === 'string') return version;
-  if (typeof version === 'object' && version !== null) {
-    // Notehub returns version as object with {version, organization, ...}
-    const versionObj = version as Record<string, unknown>;
-    if (typeof versionObj.version === 'string') return versionObj.version;
-  }
-  return '-';
 }
 
 function isStatusCancellable(status?: unknown): boolean {
@@ -415,11 +405,11 @@ export function FirmwareManagement() {
                         <TableCell className="text-sm text-muted-foreground">
                           {assignedUser || '-'}
                         </TableCell>
-                        <TableCell className="font-mono text-sm">
-                          {extractVersion(device.current_version)}
+                        <TableCell className="text-sm">
+                          <FirmwareVersionLabel value={device.current_version} showNoun={false} empty="-" />
                         </TableCell>
-                        <TableCell className="font-mono text-sm">
-                          {extractVersion(device.requested_version)}
+                        <TableCell className="text-sm">
+                          <FirmwareVersionLabel value={device.requested_version} showNoun={false} empty="-" />
                         </TableCell>
                         <TableCell>
                           <div className="flex items-center gap-2">

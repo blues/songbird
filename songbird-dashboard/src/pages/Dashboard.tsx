@@ -4,11 +4,11 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { StatsCards, type StatsCardType } from '@/components/devices/StatsCards';
 import { DeviceList } from '@/components/devices/DeviceList';
 import { FleetMap } from '@/components/maps/FleetMap';
+import { ActivityFeedItem } from '@/components/activity/ActivityFeedItem';
 import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useActivity } from '@/hooks/useActivity';
 import { scopeAlertsToDevices } from '@/lib/alertFleetScope';
-import { formatRelativeTime } from '@/utils/formatters';
 import type { Alert, DashboardStats, Device } from '@/types';
 
 interface DashboardProps {
@@ -138,30 +138,11 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
             ) : recentActivity.length > 0 ? (
               <div className="space-y-3 max-h-[350px] overflow-y-auto overflow-x-hidden">
                 {recentActivity.map((item) => (
-                  <div
+                  <ActivityFeedItem
                     key={item.id}
-                    className="flex items-start gap-3 cursor-pointer hover:bg-muted p-2 rounded-md -mx-2"
-                    onClick={() => handleDeviceSelect(item.device_uid)}
-                  >
-                    <div className="text-lg">
-                      {item.type === 'alert' && '⚠️'}
-                      {item.type === 'health' && '💓'}
-                      {item.type === 'command' && '📡'}
-                      {item.type === 'journey' && '🗺️'}
-                      {item.type === 'mode_change' && '🔄'}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <p className="text-sm font-medium truncate">
-                        {item.device_name || item.device_uid}
-                      </p>
-                      <p className="text-xs text-muted-foreground break-words">
-                        {item.message}
-                      </p>
-                      <p className="text-xs text-muted-foreground">
-                        {formatRelativeTime(item.timestamp)}
-                      </p>
-                    </div>
-                  </div>
+                    item={item}
+                    onSelect={handleDeviceSelect}
+                  />
                 ))}
               </div>
             ) : (
