@@ -500,6 +500,17 @@ describe('device status calculation', () => {
 
     expect(body.devices[0].status).toBe('alert');
   });
+
+  it('returns offline when last_seen is missing', async () => {
+    const device = makeDdbDevice({ status: 'online', last_seen: undefined });
+    ddbMock.on(ScanCommand).resolves({ Items: [device] });
+
+    const event = makeEvent();
+    const result = await handler(event);
+    const body = JSON.parse(result.body);
+
+    expect(body.devices[0].status).toBe('offline');
+  });
 });
 
 describe('fleet stats calculation', () => {

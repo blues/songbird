@@ -19,6 +19,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice, getAliasBySerial } from '../shared/device-lookup';
+import { calculateDeviceStatus } from '../shared/deviceStatus';
 import { cognitoGroupsFromEvent, redactDeviceForRole } from '../shared/redactForRole';
 import { parseIntParam, safeStringify } from '../shared/utils';
 
@@ -283,22 +284,6 @@ async function updateDeviceBySerial(
 }
 
 /**
- * Calculate device status based on last_seen timestamp
- * Online if seen within 15 minutes, offline otherwise
- */
-function calculateDeviceStatus(item: any): string {
-  if (item.status === 'alert') {
-    return 'alert';
-  }
-  const now = Date.now();
-  const offlineThreshold = 15 * 60 * 1000; // 15 minutes
-  if (item.last_seen && now - item.last_seen < offlineThreshold) {
-    return 'online';
-  }
-  return 'offline';
-}
-
-/**
  * Transform DynamoDB device record to frontend format
  * Flattens nested objects like last_location and last_telemetry
  */
@@ -387,14 +372,11 @@ function calculateStats(devices: any[]): Record<string, any> {
     fleets: {} as Record<string, number>,
   };
 
-  const now = Date.now();
-  const offlineThreshold = 15 * 60 * 1000; // 15 minutes
-
   for (const device of devices) {
-    // Status counts
-    if (device.status === 'alert') {
+    const status = calculateDeviceStatus(device);
+    if (status === 'alert') {
       stats.alert++;
-    } else if (device.last_seen && now - device.last_seen < offlineThreshold) {
+    } else if (status === 'online') {
       stats.online++;
     } else {
       stats.offline++;
