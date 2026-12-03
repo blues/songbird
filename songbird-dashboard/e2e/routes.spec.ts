@@ -1,4 +1,4 @@
-import { device } from './fixtures';
+import { device, E2E_CONFIG } from './fixtures';
 import { assertHermetic, expect, signInForE2E, test } from './hermetic';
 
 test.describe('authenticated routes', () => {
@@ -43,6 +43,10 @@ test.describe('authenticated routes', () => {
     await expect(visibleText(page, 'High Temperature')).toBeVisible();
     await expect(page.getByText('Value: 42.0')).toBeVisible();
     await expect(page.getByTestId('mapbox-stub').first()).toBeVisible();
+    await expect(page.getByRole('link', { name: 'View in Notehub' })).toHaveAttribute(
+      'href',
+      `https://notehub.io/project/${E2E_CONFIG.notehubProjectUID}/devices/${device.device_uid}`,
+    );
     assertHermetic(harness);
   });
 
