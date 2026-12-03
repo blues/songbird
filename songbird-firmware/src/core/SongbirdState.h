@@ -2,8 +2,8 @@
  * @file SongbirdState.h
  * @brief State persistence interface for Songbird
  *
- * Manages device state that persists across sleep cycles
- * using Notecard payload feature.
+ * Lock and mode are stored in one Notecard lock.dbx note so they survive
+ * a host reset. The rest of this struct is RAM only.
  *
  * Songbird - Blues Sales Demo Device
  * Copyright (c) 2025 Blues Inc.
@@ -85,25 +85,57 @@ void stateInit(void);
 SongbirdState* stateGet(void);
 
 /**
- * @brief Try to restore state from Notecard payload
+ * @brief Restore lock and mode from the Notecard lock.dbx note
  *
- * Caller must hold I2C mutex.
+ * Overlays transitLocked, demoLocked, the pre-lock modes, and currentMode
+ * when the record's magic, version, and card.time stamp all pass. Does not
+ * restore the rest of SongbirdState and does not mark a warm boot:
+ * notecardConfigure() still runs on this boot.
  *
- * @return true if state restored successfully (warm boot)
+ * Call stateInit() first. Caller must hold I2C, or be in setup() before
+ * other tasks exist.
+ *
+ * @return true if a fresh record was applied
  */
 bool stateRestore(void);
 
 /**
- * @brief Save state to Notecard payload for sleep
+ * @brief Flush a dirty lock/mode record, then arm card.attn sleep
  *
- * Caller must hold I2C mutex.
+ * The sleep request does not carry the state struct. Lock and mode are
+ * written to lock.dbx only when they have changed since the last successful
+ * save. Caller must hold I2C mutex.
  *
- * @return true if state saved successfully
+ * @return true if the lock record is current and sleep was armed
  */
 bool stateSave(void);
 
 /**
- * @brief Check if this is a warm boot (state was restored)
+ * @brief Write the lock/mode record if a change is still unsaved
+ *
+ * Caller must hold I2C mutex. A failed write leaves the change pending.
+ *
+ * @return true if nothing is pending, or the note was updated
+ */
+bool statePersistLocks(void);
+
+/**
+ * @brief True when lock or mode changed and the note has not been updated
+ */
+bool stateLockPersistPending(void);
+
+/**
+ * @brief True when this boot applied a fresh lock.dbx record
+ *
+ * Independent of stateIsWarmBoot(). Configuration is not skipped.
+ */
+bool stateLocksRestored(void);
+
+/**
+ * @brief Check if this is a warm boot (full state was restored)
+ *
+ * Lock restore does not set this. It stays false so a restored lock cannot
+ * take the old warm-boot path.
  *
  * @return true if warm boot
  */

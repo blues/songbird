@@ -649,37 +649,23 @@ void MainTask(void* pvParameters) {
     // during startup when we hold I2C for extended Notecard operations
     audioPlayEvent(AUDIO_EVENT_POWER_ON, s_currentConfig.audioVolume);
 
-    // State was already loaded/initialized in setup() before FreeRTOS started.
-    // Use stateIsWarmBoot() to determine cold vs. warm boot path.
-    bool warmBoot = stateIsWarmBoot();
+    // setup() may have restored lock and mode from lock.dbx. That restore is
+    // not a warm boot: notecardConfigure() and notecardSetupTemplates() run
+    // on every boot, including after DFU, IWDG, brownout, and PVD. GPS,
+    // tracking, and voltage are configured inside notecardConfigure().
+    if (stateLocksRestored()) {
+        s_currentConfig.mode = stateGetMode();
+    }
 
     // Check PVD flag before any long blocking operation — the flag may have been
     // set during setup() just before the scheduler started, and this is the
     // earliest point MainTask can act on it.
     if (g_pvdShutdownRequested) { pvdSafeShutdown(); }
 
-    if (!warmBoot) {
-        // Cold boot - configure Notecard (only on cold boot)
-        // Note: GPS and tracking are configured inside notecardConfigure()
-        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-            notecardConfigure(s_currentConfig.mode);
-            notecardSetupTemplates();
-            syncReleaseI2C();
-        }
-    } else {
-        // Warm boot - restore mode from state
-        s_currentConfig.mode = stateGetMode();
-
-        #ifdef SONGBIRD_REVA
-        // The voltage thresholds and the zero V+ calibration are facts about
-        // this board, not about the operating mode, so they are applied on
-        // every boot. A Notecard moved here from another carrier would
-        // otherwise keep that carrier's diode allowance.
-        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-            notecardConfigureVoltage();
-            syncReleaseI2C();
-        }
-        #endif
+    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        notecardConfigure(s_currentConfig.mode);
+        notecardSetupTemplates();
+        syncReleaseI2C();
     }
 
     // Check PVD again before notecardWaitConnection() which can block up to 30s.
@@ -734,6 +720,7 @@ void MainTask(void* pvParameters) {
             #endif
             stateSetMode(s_currentConfig.mode);
             notecardConfigure(s_currentConfig.mode);
+            statePersistLocks();
         }
 
         syncReleaseI2C();
@@ -792,6 +779,7 @@ void MainTask(void* pvParameters) {
                         notecardConfigure(newConfig.mode);
                         // Queue immediate track.qo with new mode and current readings
                         queueImmediateTrackNote(newConfig.mode);
+                        statePersistLocks();
                         syncReleaseI2C();
                     }
 
@@ -921,6 +909,7 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                         notecardConfigure(previousMode);
                         queueImmediateTrackNote(previousMode);
+                        statePersistLocks();
                         syncReleaseI2C();
                     }
 
@@ -945,6 +934,7 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                         notecardConfigure(MODE_DEMO);
                         queueImmediateTrackNote(MODE_DEMO);
+                        statePersistLocks();
                         syncReleaseI2C();
                     }
 
@@ -987,6 +977,7 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                         notecardConfigure(previousMode);
                         queueImmediateTrackNote(previousMode);
+                        statePersistLocks();
                         syncReleaseI2C();
                     }
 
@@ -1011,6 +1002,7 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                         notecardConfigure(MODE_TRANSIT);
                         queueImmediateTrackNote(MODE_TRANSIT);
+                        statePersistLocks();
                         syncReleaseI2C();
                     }
 
@@ -1062,6 +1054,22 @@ void MainTask(void* pvParameters) {
             // Sleep failed or timed out
             g_sleepRequested = false;
             syncClearSleepBits();
+        }
+
+        // A lock or mode change whose note write failed (no card.time yet,
+        // or the bus was busy) stays pending. Retry on the sync-check cadence
+        // so a later reset cannot drop it, without polling card.time every
+        // main-loop pass.
+        if (stateLockPersistPending()) {
+            static uint32_t s_lastLockPersistTry = 0;
+            uint32_t persistNow = millis();
+            if ((uint32_t)(persistNow - s_lastLockPersistTry) >= SYNC_CHECK_INTERVAL_MS) {
+                s_lastLockPersistTry = persistNow;
+                if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+                    statePersistLocks();
+                    syncReleaseI2C();
+                }
+            }
         }
 
         vTaskDelay(pdMS_TO_TICKS(MAIN_LOOP_INTERVAL_MS));
@@ -1457,6 +1465,16 @@ static void commandDrainExec(const Command* cmd, void* ctx) {
 
     CommandAck ack;
     commandsExecute(cmd, config, &ack);
+
+    // unlock clears a lock. The mutex was released before the command ran,
+    // so the overwrite of lock.dbx happens here, before the next host reset
+    // can read the old note back.
+    if (stateLockPersistPending()) {
+        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+            statePersistLocks();
+            syncReleaseI2C();
+        }
+    }
 
     if (config->cmdAckEnabled) {
         NoteQueueItem noteItem;

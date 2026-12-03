@@ -8,7 +8,9 @@
 
 #include "SongbirdNotecard.h"
 #include "SongbirdState.h"
+#include "SongbirdLockPersist.h"
 #include "SongbirdPower.h"
+#include <string.h>
 #include "SongbirdTasks.h"
 #include "SongbirdLiveness.h"
 #include "SongbirdSync.h"
@@ -1446,11 +1448,124 @@ void notecardGetWakeReason(bool* timer, bool* motion, bool* command) {
 }
 
 size_t notecardGetSleepPayload(uint8_t* buffer, size_t bufferSize) {
-    // Retrieve payload saved before sleep
-    // This would come from card.attn response after wake
-
-    // For now, return 0 indicating no payload
+    // Lock and mode state lives in lock.dbx, not the card.attn payload.
+    // This stays empty so a wake is not treated as a failed state restore.
+    (void)buffer;
+    (void)bufferSize;
     return 0;
+}
+
+bool notecardGetEpoch(uint32_t* epochOut) {
+    if (epochOut != NULL) {
+        *epochOut = 0;
+    }
+    if (!s_initialized || epochOut == NULL) {
+        return false;
+    }
+
+    J* req = s_notecard.newRequest("card.time");
+    J* rsp = notecardRequest(req);
+    if (rsp == NULL || s_notecard.responseError(rsp)) {
+        if (rsp) s_notecard.deleteResponse(rsp);
+        NC_ERROR();
+        return false;
+    }
+
+    // card.time "time" is UNIX seconds. 0 means the Notecard has no clock yet.
+    // JGetInt is int64_t. Keep the value if it fits in the uint32 stamp.
+    JINTEGER stamp = JGetInt(rsp, "time");
+    s_notecard.deleteResponse(rsp);
+    if (stamp <= 0 || (uint64_t)stamp > 0xFFFFFFFFull) {
+        *epochOut = 0;
+        return true;
+    }
+    *epochOut = (uint32_t)stamp;
+    return true;
+}
+
+static bool lockNoteWrite(const char* request, const char* hex, bool countError) {
+    J* req = s_notecard.newRequest(request);
+    JAddStringToObject(req, "file", NOTEFILE_LOCK_STATE);
+    JAddStringToObject(req, "note", NOTE_LOCK_STATE_ID);
+    if (strcmp(request, "note.add") == 0) {
+        // .dbx is local-only. sync:false keeps a transport that does sync
+        // from queueing this note.
+        JAddBoolToObject(req, "sync", false);
+    }
+    J* body = JCreateObject();
+    JAddStringToObject(body, "payload", hex);
+    JAddItemToObject(req, "body", body);
+
+    J* rsp = notecardRequest(req);
+    if (rsp == NULL || s_notecard.responseError(rsp)) {
+        if (rsp) s_notecard.deleteResponse(rsp);
+        if (countError) {
+            NC_ERROR();
+        }
+        return false;
+    }
+    s_notecard.deleteResponse(rsp);
+    return true;
+}
+
+bool notecardSaveLockRecord(const uint8_t* data, size_t len) {
+    if (!s_initialized || data == NULL || len == 0 || len > sizeof(LockPersistRecord)) {
+        return false;
+    }
+
+    char hex[LOCK_PERSIST_HEX_CHARS + 1];
+    if (lockPersistHexEncode(data, len, hex, sizeof(hex)) == 0) {
+        return false;
+    }
+
+    // note.update replaces the one note. The first save has nothing to
+    // update, so fall through to note.add. A missing note is not an error.
+    if (lockNoteWrite("note.update", hex, false)) {
+        return true;
+    }
+    return lockNoteWrite("note.add", hex, true);
+}
+
+size_t notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize) {
+    if (!s_initialized || buffer == NULL || bufferSize == 0) {
+        return 0;
+    }
+
+    J* req = s_notecard.newRequest("note.get");
+    JAddStringToObject(req, "file", NOTEFILE_LOCK_STATE);
+    JAddStringToObject(req, "note", NOTE_LOCK_STATE_ID);
+    JAddBoolToObject(req, "delete", false);
+
+    J* rsp = notecardRequest(req);
+    if (rsp == NULL) {
+        NC_ERROR();
+        return 0;
+    }
+    if (s_notecard.responseError(rsp)) {
+        // No note yet is a cold boot, not a Notecard fault.
+        s_notecard.deleteResponse(rsp);
+        return 0;
+    }
+
+    J* body = JGetObject(rsp, "body");
+    const char* hex = (body != NULL) ? JGetString(body, "payload") : NULL;
+    if (hex == NULL) {
+        s_notecard.deleteResponse(rsp);
+        return 0;
+    }
+
+    // Bound the copy of the note text before decoding it.
+    size_t hexLen = strlen(hex);
+    if (hexLen == 0 || hexLen > LOCK_PERSIST_HEX_CHARS) {
+        s_notecard.deleteResponse(rsp);
+        return 0;
+    }
+    char hexCopy[LOCK_PERSIST_HEX_CHARS + 1];
+    memcpy(hexCopy, hex, hexLen);
+    hexCopy[hexLen] = '\0';
+    s_notecard.deleteResponse(rsp);
+
+    return lockPersistHexDecode(hexCopy, buffer, bufferSize);
 }
 
 // =============================================================================

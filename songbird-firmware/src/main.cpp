@@ -162,13 +162,11 @@ void setup() {
         DEBUG_SERIAL.println("[Init] Notecard initialized");
     }
 
-    // Attempt to restore persistent state so boot-loop counter is available.
-    // This is a lightweight pre-check; MainTask will do a full restore later.
-    // If restore fails (cold boot), state is freshly initialized below.
-    bool preRestored = stateRestore();
-    if (!preRestored) {
-        stateInit();
-    }
+    // Defaults first. stateRestore() overlays lock and mode only when the
+    // lock.dbx record is valid and fresh. A miss leaves the defaults and
+    // does not skip Notecard configuration in MainTask.
+    stateInit();
+    stateRestore();
 
     // Record boot timestamp and update boot cause in state
     stateRecordBootTimestamp();
