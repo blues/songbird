@@ -40,14 +40,14 @@ import { useDevices } from '@/hooks/useDevices';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useNotehubFleets } from '@/hooks/useSettings';
 import { useIsAdmin } from '@/hooks/useAuth';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import {
   formatTemperature,
   formatBattery,
   formatMode,
   formatRelativeTime,
 } from '@/utils/formatters';
-import type { LocationSource } from '@/types';
+import type { Alert, Device, LocationSource, NotehubFleet } from '@/types';
 
 type SortField = 'name' | 'serial_number' | 'owner' | 'status' | 'temperature' | 'battery' | 'last_seen';
 type SortDirection = 'asc' | 'desc';
@@ -68,6 +68,10 @@ function getLocationSourceInfo(source?: LocationSource | string) {
       return null;
   }
 }
+
+const EMPTY_DEVICES: Device[] = [];
+const EMPTY_ALERTS: Alert[] = [];
+const EMPTY_NOTEHUB_FLEETS: NotehubFleet[] = [];
 
 export function Devices() {
   const navigate = useNavigate();
@@ -98,9 +102,9 @@ export function Devices() {
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc');
   const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
 
-  const devices = devicesData?.devices || [];
-  const activeAlerts = alertsData?.alerts || [];
-  const notehubFleets = notehubFleetsData || [];
+  const devices = devicesData?.devices ?? EMPTY_DEVICES;
+  const activeAlerts = alertsData?.alerts ?? EMPTY_ALERTS;
+  const notehubFleets = notehubFleetsData ?? EMPTY_NOTEHUB_FLEETS;
 
   // Build fleet list from Notehub API and device data
   const fleets = useMemo(() => {
@@ -167,19 +171,21 @@ export function Devices() {
       let comparison = 0;
 
       switch (sortField) {
-        case 'name':
+        case 'name': {
           const nameA = a.name || a.serial_number || a.device_uid;
           const nameB = b.name || b.serial_number || b.device_uid;
           comparison = nameA.localeCompare(nameB);
           break;
+        }
         case 'serial_number':
           comparison = (a.serial_number || a.device_uid).localeCompare(b.serial_number || b.device_uid);
           break;
-        case 'owner':
+        case 'owner': {
           const ownerA = a.assigned_to_name || a.assigned_to || '';
           const ownerB = b.assigned_to_name || b.assigned_to || '';
           comparison = ownerA.localeCompare(ownerB);
           break;
+        }
         case 'status':
           comparison = (a.status || '').localeCompare(b.status || '');
           break;
@@ -189,11 +195,12 @@ export function Devices() {
         case 'battery':
           comparison = (a.voltage || 0) - (b.voltage || 0);
           break;
-        case 'last_seen':
+        case 'last_seen': {
           const timeA = a.last_seen ? new Date(a.last_seen).getTime() : 0;
           const timeB = b.last_seen ? new Date(b.last_seen).getTime() : 0;
           comparison = timeB - timeA; // Most recent first by default
           break;
+        }
       }
 
       return sortDirection === 'asc' ? comparison : -comparison;

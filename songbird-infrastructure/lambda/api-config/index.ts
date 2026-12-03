@@ -12,6 +12,7 @@ import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { safeStringify } from '../shared/utils';
 
 const secretsClient = new SecretsManagerClient({});
 const dynamoClient = new DynamoDBClient({});
@@ -59,6 +60,66 @@ async function getNotehubToken(): Promise<string> {
   return cachedToken;
 }
 
+/**
+ * Check if the user is an admin (in 'Admin' Cognito group).
+ * Mirrors the authorization model used by the Commands API (api-commands).
+ */
+function isAdmin(event: APIGatewayProxyEvent): boolean {
+  try {
+    const claims = (event.requestContext as any)?.authorizer?.jwt?.claims;
+    if (!claims) return false;
+
+    const groups = claims['cognito:groups'];
+    if (Array.isArray(groups)) {
+      return groups.includes('Admin');
+    }
+    if (typeof groups === 'string') {
+      return groups === 'Admin' || groups.includes('Admin');
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Get the user's email from the JWT claims.
+ */
+function getUserEmail(event: APIGatewayProxyEvent): string | undefined {
+  try {
+    const claims = (event.requestContext as any)?.authorizer?.jwt?.claims;
+    return claims?.email;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Check if the user owns the device (is assigned to it).
+ */
+async function isDeviceOwner(deviceUid: string, userEmail: string): Promise<boolean> {
+  const result = await docClient.send(new GetCommand({
+    TableName: DEVICES_TABLE,
+    Key: { device_uid: deviceUid },
+    ProjectionExpression: 'assigned_to',
+  }));
+  return result.Item?.assigned_to === userEmail;
+}
+
+/**
+ * Authorize a device-level mutation: allowed for admins or the device owner.
+ */
+async function isAdminOrDeviceOwner(
+  event: APIGatewayProxyEvent,
+  deviceUid: string
+): Promise<boolean> {
+  if (isAdmin(event)) {
+    return true;
+  }
+  const userEmail = getUserEmail(event);
+  return userEmail ? await isDeviceOwner(deviceUid, userEmail) : false;
+}
+
 // Valid configuration keys and their types
 const CONFIG_SCHEMA: Record<string, { type: string; min?: number; max?: number; values?: string[] }> = {
   mode: { type: 'string', values: ['demo', 'transit', 'storage', 'sleep'] },
@@ -89,7 +150,7 @@ const CONFIG_SCHEMA: Record<string, { type: string; min?: number; max?: number; 
 };
 
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-  console.log('Request:', JSON.stringify(event));
+  console.log('Request:', safeStringify(event));
 
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -121,6 +182,21 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         };
       }
 
+      // Authorization: mutating a device's config or Wi-Fi credentials is
+      // restricted to admins and the device owner (mirrors api-commands).
+      if (method === 'PUT') {
+        const authorized = await isAdminOrDeviceOwner(event, deviceUid);
+        if (!authorized) {
+          return {
+            statusCode: 403,
+            headers: corsHeaders,
+            body: JSON.stringify({
+              error: 'Unauthorized: Only admins and device owners can modify device configuration',
+            }),
+          };
+        }
+      }
+
       if (method === 'GET') {
         return await getDeviceConfig(deviceUid, serialNumber, corsHeaders);
       } else if (method === 'PUT' && isWifiEndpoint) {
@@ -131,6 +207,16 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     }
 
     if (method === 'PUT' && fleetUid) {
+      // Authorization: fleet-wide config changes are admin-only.
+      if (!isAdmin(event)) {
+        return {
+          statusCode: 403,
+          headers: corsHeaders,
+          body: JSON.stringify({
+            error: 'Unauthorized: Only admins can modify fleet configuration',
+          }),
+        };
+      }
       return await updateFleetConfig(fleetUid, event.body, corsHeaders);
     }
 
@@ -169,7 +255,7 @@ async function getDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: response.status === 404 ? 404 : 502,
@@ -245,7 +331,7 @@ async function updateDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -331,7 +417,7 @@ async function updateFleetConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -414,8 +500,12 @@ async function setDeviceWifi(
     );
 
     if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      // Drain the body so the connection can close, but do not log it.
+      // Notehub echoes the request, and `_wifi` is a positional
+      // ["SSID","PASSWORD"] string with no field name to redact inside the
+      // error text.
+      await response.text();
+      console.error('Notehub API error setting Wi-Fi credentials:', response.status);
 
       return {
         statusCode: 502,
@@ -424,8 +514,7 @@ async function setDeviceWifi(
       };
     }
 
-    // Don't log password
-    console.log(`Wi-Fi credentials set for device ${serialNumber} (SSID: ${ssid})`);
+    console.log(`Wi-Fi credentials set for device ${serialNumber}`);
 
     return {
       statusCode: 200,
