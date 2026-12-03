@@ -13,6 +13,7 @@
 
 #include <Arduino.h>
 #include "SongbirdConfig.h"
+#include "SongbirdCommandDrain.h"  // commandsDrain(); no FreeRTOS, host-testable
 #include "SongbirdSync.h"  // For AudioEventType
 
 // =============================================================================

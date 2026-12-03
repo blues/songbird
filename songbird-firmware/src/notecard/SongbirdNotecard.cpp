@@ -267,6 +267,10 @@ bool notecardSetupTemplates(void) {
         JAddStringToObject(body, "mode", "xxxxxxxxxxxx");  // 12 char max
         JAddBoolToObject(body, "transit_locked", TBOOL);
         JAddBoolToObject(body, "demo_locked", TBOOL);
+        // gps_power_saving is emitted by notecardSendTrackNote(); it must be in
+        // the compact template or the Notecard drops it and ingest never sees
+        // body.gps_power_saving (firmware<->cloud contract H7).
+        JAddBoolToObject(body, "gps_power_saving", TBOOL);
         JAddItemToObject(req, "body", body);
 
         J* rsp = notecardRequest(req);
@@ -332,7 +336,6 @@ bool notecardSetupTemplates(void) {
         JAddStringToObject(body, "status", "xxxxxxxx");  // 8 char max
         // 64 char placeholder for message
         JAddStringToObject(body, "message", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-        JAddNumberToObject(body, "executed_at", TUINT32);
         JAddNumberToObject(body, "_time", TINT32);
         JAddItemToObject(req, "body", body);
 
@@ -462,15 +465,13 @@ bool notecardSendTrackNote(const SensorData* data, OperatingMode mode, bool forc
         case MODE_SLEEP: modeStr = "sleep"; break;
     }
     JAddStringToObject(body, "mode", modeStr);
-    if (stateIsTransitLocked()) {
-        JAddBoolToObject(body, "transit_locked", true);
-    }
-    if (stateIsDemoLocked()) {
-        JAddBoolToObject(body, "demo_locked", true);
-    }
-    if (stateIsGpsPowerSaving()) {
-        JAddBoolToObject(body, "gps_power_saving", true);
-    }
+    // Always emit the real boolean, including false (H7). Do not write
+    // _time from data->timestamp: periodic notes use 0 and immediate notes
+    // use time(NULL), which is uptime on STM32duino (a 1970 stamp). The
+    // template _time field is filled by the Notecard.
+    JAddBoolToObject(body, "transit_locked", stateIsTransitLocked());
+    JAddBoolToObject(body, "demo_locked", stateIsDemoLocked());
+    JAddBoolToObject(body, "gps_power_saving", stateIsGpsPowerSaving());
     JAddItemToObject(req, "body", body);
 
     J* rsp = notecardRequest(req);
@@ -554,7 +555,6 @@ bool notecardSendCommandAck(const CommandAck* ack) {
     }
     JAddStringToObject(body, "status", statusStr);
     JAddStringToObject(body, "message", ack->message);
-    JAddNumberToObject(body, "executed_at", ack->executedAt);
     JAddItemToObject(req, "body", body);
 
     J* rsp = notecardRequest(req);
@@ -639,6 +639,12 @@ bool notecardGetCommand(Command* cmd) {
         return false;
     }
 
+    // Zero-initialize the whole struct before parsing. notecardGetCommand only
+    // fills matched fields, so without this a caller-supplied stack Command
+    // would carry garbage in unmatched union members (e.g. play_melody with no
+    // "melody" key leaves melodyName uninitialized). Cloud-reachable input.
+    memset(cmd, 0, sizeof(*cmd));
+
     // Check for notes in command.qi
     J* req = s_notecard.newRequest("note.get");
     JAddStringToObject(req, "file", NOTEFILE_COMMAND);
@@ -696,6 +702,11 @@ bool notecardGetCommand(Command* cmd) {
                 if (melody) {
                     strncpy(cmd->params.playMelody.melodyName, melody,
                             sizeof(cmd->params.playMelody.melodyName) - 1);
+                    // strncpy does not null-terminate when the source is >= the
+                    // destination size; force termination so downstream strcmp
+                    // over cloud-supplied melody names cannot over-read.
+                    cmd->params.playMelody.melodyName[
+                        sizeof(cmd->params.playMelody.melodyName) - 1] = '\0';
                 }
             }
         } else if (strcmp(cmdStr, "test_audio") == 0) {
