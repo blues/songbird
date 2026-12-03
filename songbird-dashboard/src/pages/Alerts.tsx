@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { AlertTriangle, Check, CheckCheck, Clock, MapPin } from 'lucide-react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -23,8 +23,11 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { useAlerts, useAcknowledgeAlert, useBulkAcknowledgeAlerts } from '@/hooks/useAlerts';
+import { useDevices } from '@/hooks/useDevices';
 import { API_LIST_LIMIT_MAX } from '@/lib/apiListLimits';
+import { devicesByUid, formatAlert, resolveAlertDevice, type AlertDeviceLabel, type TemperatureUnit } from '@/lib/alertDisplay';
 import { useCanSendCommands } from '@/hooks/useAuth';
+import { usePreferences } from '@/contexts/usePreferences';
 import { useToast } from '@/components/ui/use-toast';
 import { formatRelativeTime } from '@/utils/formatters';
 import type { Alert } from '@/types';
@@ -55,72 +58,97 @@ const alertTypeColors: Record<string, string> = {
 
 interface AlertCardProps {
   alert: Alert;
+  tempUnit: TemperatureUnit;
+  device: AlertDeviceLabel;
   onAcknowledge: (alertId: string) => void;
   isAcknowledging: boolean;
-  onDeviceClick: (serialNumber: string) => void;
   canAcknowledge: boolean;
 }
 
-function AlertCard({ alert, onAcknowledge, isAcknowledging, onDeviceClick, canAcknowledge }: AlertCardProps) {
+function AlertCard({
+  alert,
+  tempUnit,
+  device,
+  onAcknowledge,
+  isAcknowledging,
+  canAcknowledge,
+}: AlertCardProps) {
   const isAcknowledged = alert.acknowledged === 'true' || alert.acknowledged === true;
+  const formatted = formatAlert(alert, tempUnit);
+  const message = formatted.message || `${alertTypeLabels[alert.type] || alert.type} alert triggered`;
+  const href = device.known && device.serialNumber
+    ? `/devices/${device.serialNumber}`
+    : undefined;
+
+  const body = (
+    <>
+      <div className={`p-3 rounded-full ${alertTypeColors[alert.type] || 'bg-gray-500'}`}>
+        <AlertTriangle className="h-5 w-5 text-white" />
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center gap-2 mb-1">
+          <h3 className="font-semibold">
+            {alertTypeLabels[alert.type] || alert.type}
+          </h3>
+          {isAcknowledged ? (
+            <Badge variant="secondary" className="text-xs">
+              <Check className="h-3 w-3 mr-1" />
+              Acknowledged
+            </Badge>
+          ) : (
+            <Badge variant="destructive" className="text-xs">Active</Badge>
+          )}
+        </div>
+
+        <p className="text-sm text-muted-foreground mb-2">
+          {message}
+        </p>
+
+        <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
+          <span className="flex items-center gap-1" title={device.title}>
+            <MapPin className="h-3 w-3" />
+            {device.label}
+          </span>
+
+          <span className="flex items-center gap-1">
+            <Clock className="h-3 w-3" />
+            {formatRelativeTime(new Date(alert.created_at))}
+          </span>
+
+          {formatted.valueLabel && (
+            <span>Value: {formatted.valueLabel}</span>
+          )}
+
+          {formatted.thresholdLabel && (
+            <span>Threshold: {formatted.thresholdLabel}</span>
+          )}
+        </div>
+
+        {isAcknowledged && alert.acknowledged_at && (
+          <p className="text-xs text-muted-foreground mt-2">
+            Acknowledged {formatRelativeTime(new Date(alert.acknowledged_at))}
+            {alert.acknowledged_by && ` by ${alert.acknowledged_by}`}
+          </p>
+        )}
+      </div>
+    </>
+  );
 
   return (
-    <Card className={isAcknowledged ? 'opacity-60' : ''}>
+    <Card className={`${isAcknowledged ? 'opacity-60' : ''} ${href ? 'transition-colors hover:bg-muted/40' : ''}`}>
       <CardContent className="pt-6">
         <div className="flex items-start gap-4">
-          <div className={`p-3 rounded-full ${alertTypeColors[alert.type] || 'bg-gray-500'}`}>
-            <AlertTriangle className="h-5 w-5 text-white" />
-          </div>
-
-          <div className="flex-1 min-w-0">
-            <div className="flex items-center gap-2 mb-1">
-              <h3 className="font-semibold">
-                {alertTypeLabels[alert.type] || alert.type}
-              </h3>
-              {isAcknowledged ? (
-                <Badge variant="secondary" className="text-xs">
-                  <Check className="h-3 w-3 mr-1" />
-                  Acknowledged
-                </Badge>
-              ) : (
-                <Badge variant="destructive" className="text-xs">Active</Badge>
-              )}
-            </div>
-
-            <p className="text-sm text-muted-foreground mb-2">
-              {alert.message || `${alertTypeLabels[alert.type]} alert triggered`}
-            </p>
-
-            <div className="flex flex-wrap gap-4 text-xs text-muted-foreground">
-              <button
-                onClick={() => onDeviceClick(alert.serial_number || alert.device_uid)}
-                className="flex items-center gap-1 hover:text-foreground transition-colors"
-              >
-                <MapPin className="h-3 w-3" />
-                {alert.serial_number || alert.device_uid}
-              </button>
-
-              <span className="flex items-center gap-1">
-                <Clock className="h-3 w-3" />
-                {formatRelativeTime(new Date(alert.created_at))}
-              </span>
-
-              {alert.value !== undefined && (
-                <span>Value: {alert.value.toFixed(2)}</span>
-              )}
-
-              {alert.threshold !== undefined && (
-                <span>Threshold: {alert.threshold}</span>
-              )}
-            </div>
-
-            {isAcknowledged && alert.acknowledged_at && (
-              <p className="text-xs text-muted-foreground mt-2">
-                Acknowledged {formatRelativeTime(new Date(alert.acknowledged_at))}
-                {alert.acknowledged_by && ` by ${alert.acknowledged_by}`}
-              </p>
-            )}
-          </div>
+          {href ? (
+            <Link
+              to={href}
+              className="flex flex-1 min-w-0 items-start gap-4 rounded-md"
+            >
+              {body}
+            </Link>
+          ) : (
+            <div className="flex flex-1 min-w-0 items-start gap-4">{body}</div>
+          )}
 
           {!isAcknowledged && canAcknowledge && (
             <Button
@@ -140,11 +168,17 @@ function AlertCard({ alert, onAcknowledge, isAcknowledging, onDeviceClick, canAc
 }
 
 export function Alerts() {
-  const navigate = useNavigate();
   const [showAcknowledged, setShowAcknowledged] = useState(false);
   const [typeFilter, setTypeFilter] = useState<string>('all');
 
   const { canSend: canAcknowledgeAlerts } = useCanSendCommands();
+  const { preferences } = usePreferences();
+  const tempUnit: TemperatureUnit = preferences.temp_unit === 'fahrenheit' ? 'F' : 'C';
+  const { data: devicesData } = useDevices();
+  const deviceIndex = useMemo(
+    () => (devicesData ? devicesByUid(devicesData.devices ?? []) : undefined),
+    [devicesData],
+  );
   const { data, isLoading, error } = useAlerts({
     acknowledged: showAcknowledged ? undefined : false,
     limit: API_LIST_LIMIT_MAX,
@@ -185,10 +219,6 @@ export function Alerts() {
         },
       }
     );
-  };
-
-  const handleDeviceClick = (serialNumber: string) => {
-    navigate(`/devices/${serialNumber}`);
   };
 
   const allAlerts = data?.alerts || [];
@@ -331,9 +361,10 @@ export function Alerts() {
             <AlertCard
               key={alert.alert_id}
               alert={alert}
+              tempUnit={tempUnit}
+              device={resolveAlertDevice(alert, deviceIndex)}
               onAcknowledge={handleAcknowledge}
               isAcknowledging={acknowledgeMutation.isPending}
-              onDeviceClick={handleDeviceClick}
               canAcknowledge={canAcknowledgeAlerts}
             />
           ))}

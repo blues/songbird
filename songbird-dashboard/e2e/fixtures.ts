@@ -103,6 +103,11 @@ export const activity: ActivityItem = {
   device_name: device.name,
   message: 'Temperature exceeded 35°C',
   timestamp: NOW,
+  data: {
+    alert_type: 'temp_high',
+    value: 42,
+    threshold: 35,
+  },
 };
 
 export const user: UserInfo = {

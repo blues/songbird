@@ -42,7 +42,7 @@ test.describe('authenticated routes', () => {
     await expect(page.getByRole('heading', { name: 'Fleet Dashboard' })).toBeVisible();
     await expect(page.getByText('Total Devices')).toBeVisible();
     await expect(page.getByText('Recent Activity')).toBeVisible();
-    await expect(page.getByText('Temperature exceeded 35°C').first()).toBeVisible();
+    await expect(page.getByText('Temperature 42.0°C exceeds 35.0°C threshold').first()).toBeVisible();
     await expect(visibleText(page, 'Field Kit Alpha')).toBeVisible();
     await expect(visibleText(page, 'e2e-admin@songbird.test')).toBeVisible();
     await expect(page.getByRole('link', { name: 'My Device' })).toBeVisible();
@@ -72,7 +72,7 @@ test.describe('authenticated routes', () => {
     await expect(page.getByRole('heading', { name: 'Field Kit Alpha' })).toBeVisible();
     await expect(page.getByText('Fleet: Demo Fleet')).toBeVisible();
     await expect(visibleText(page, 'High Temperature')).toBeVisible();
-    await expect(page.getByText('Value: 42.0')).toBeVisible();
+    await expect(page.getByText('Temperature 42.0°C exceeds 35.0°C threshold')).toBeVisible();
     await expect(page.getByTestId('mapbox-stub').first()).toBeVisible();
     await expect(page.getByRole('link', { name: 'View in Notehub' })).toHaveAttribute(
       'href',
@@ -85,8 +85,12 @@ test.describe('authenticated routes', () => {
     await page.goto('/alerts');
     await expect(page.getByRole('heading', { name: 'Alerts' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'High Temperature' })).toBeVisible();
-    await expect(page.getByText('Temperature exceeded 35°C')).toBeVisible();
-    await expect(page.getByText(device.serial_number).first()).toBeVisible();
+    await expect(page.getByText('Temperature 42.0°C exceeds 35.0°C threshold')).toBeVisible();
+    await expect(page.getByRole('link', { name: /High Temperature/ })).toHaveAttribute(
+      'href',
+      `/devices/${device.serial_number}`,
+    );
+    await expect(page.getByText('Field Kit Alpha').first()).toBeVisible();
     assertHermetic(harness);
   });
 

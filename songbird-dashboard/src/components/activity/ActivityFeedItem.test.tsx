@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import { DEFAULT_PREFERENCES } from '@/config/preferences';
+import { PreferencesContext } from '@/contexts/usePreferences';
 import { ActivityFeedItem } from './ActivityFeedItem';
 import type { ActivityItem } from '@/types';
 
@@ -61,5 +63,33 @@ describe('ActivityFeedItem', () => {
     expect(screen.getByText('Firmware 1.2.3')).toBeInTheDocument();
     expect(screen.getByTitle(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
     expect(screen.getByTitle(/<script>alert\(1\)<\/script>/)).toBeInTheDocument();
+  });
+
+  it('formats an alert in Fahrenheit and shortens a raw device uid', () => {
+    render(
+      <PreferencesContext.Provider
+        value={{
+          preferences: { ...DEFAULT_PREFERENCES, temp_unit: 'fahrenheit' },
+          isLoading: false,
+        }}
+      >
+        <ActivityFeedItem
+          item={{
+            id: 'alert-1',
+            type: 'alert',
+            device_uid: 'dev:868531061598350',
+            device_name: 'dev:868531061598350',
+            message: 'Temperature 22.0C exceeds 20.0C threshold',
+            timestamp: '2026-12-01T15:00:00.000Z',
+            data: { alert_type: 'temp_high', value: 22, threshold: 20 },
+          }}
+          onSelect={vi.fn()}
+        />
+      </PreferencesContext.Provider>,
+    );
+
+    expect(screen.getByText('Temperature 71.6°F exceeds 68.0°F threshold')).toBeInTheDocument();
+    expect(screen.queryByText(/22\.0C/)).not.toBeInTheDocument();
+    expect(screen.getByTitle('dev:868531061598350')).toHaveTextContent('...61598350');
   });
 });
