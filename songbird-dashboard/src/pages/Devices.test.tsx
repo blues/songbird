@@ -188,4 +188,30 @@ describe('Devices last activity sort', () => {
       expect.stringContaining('Newer Device'),
     ]);
   });
+
+  it('sorts an unparseable last_seen with the oldest activity', () => {
+    const older = device('dev:older');
+    const newer = device('dev:newer');
+    const invalid = device('dev:invalid');
+    older.name = 'Older';
+    newer.name = 'Newer';
+    invalid.name = 'Invalid';
+    older.last_seen = '2024-01-01T00:00:00Z';
+    newer.last_seen = '2024-06-01T00:00:00Z';
+    invalid.last_seen = 'not-a-date';
+
+    renderDevices([invalid, older, newer], []);
+
+    const rows = tableBodyRows();
+    expect(rows[0]).toHaveTextContent('Newer');
+    expect(rows[1]).toHaveTextContent('Older');
+    expect(rows[2]).toHaveTextContent('Invalid');
+
+    fireEvent.click(screen.getByRole('columnheader', { name: 'Last Seen' }));
+
+    const reversed = tableBodyRows();
+    expect(reversed[0]).toHaveTextContent('Invalid');
+    expect(reversed[1]).toHaveTextContent('Older');
+    expect(reversed[2]).toHaveTextContent('Newer');
+  });
 });

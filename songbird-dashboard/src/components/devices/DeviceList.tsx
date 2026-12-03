@@ -7,6 +7,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useIsViewerOnly } from '@/hooks/useAuth';
+import { toEpochMs } from '@/utils/epoch';
 import { DeviceCard } from './DeviceCard';
 import type { Device } from '@/types';
 
@@ -58,10 +59,12 @@ export function DeviceList({ devices, loading, alertsByDevice = {} }: DeviceList
         case 'battery':
           comparison = (a.voltage || 0) - (b.voltage || 0);
           break;
-        case 'last_seen':
-          comparison =
-            new Date(a.last_seen || 0).getTime() - new Date(b.last_seen || 0).getTime();
+        case 'last_seen': {
+          const timeA = toEpochMs(a.last_seen) ?? 0;
+          const timeB = toEpochMs(b.last_seen) ?? 0;
+          comparison = timeA - timeB;
           break;
+        }
       }
       return direction === 'asc' ? comparison : -comparison;
     });
