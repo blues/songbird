@@ -19,35 +19,14 @@
 static SongbirdState s_state;
 static bool s_warmBoot = false;
 static bool s_locksRestored = false;
-static bool s_lockPersistDirty = false;
-static uint32_t s_lockPersistGen = 0;
+static bool s_restoreIoFailed = false;
+static LockPersistDirtyState s_lockDirty;
+static uint32_t s_persistedEpoch = 0;
 static uint32_t s_bootStartTime = 0;
 
 // Called with the critical section already held.
 static void lockPersistMarkDirty(void) {
-    s_lockPersistDirty = true;
-    s_lockPersistGen++;
-}
-
-// =============================================================================
-// CRC32 Implementation (simple polynomial)
-// =============================================================================
-
-static uint32_t crc32(const uint8_t* data, size_t length) {
-    uint32_t crc = 0xFFFFFFFF;
-
-    for (size_t i = 0; i < length; i++) {
-        crc ^= data[i];
-        for (int j = 0; j < 8; j++) {
-            if (crc & 1) {
-                crc = (crc >> 1) ^ 0xEDB88320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-
-    return ~crc;
+    lockPersistDirtyMark(&s_lockDirty);
 }
 
 // =============================================================================
@@ -88,8 +67,9 @@ void stateInit(void) {
     s_bootStartTime = millis();
     s_warmBoot = false;
     s_locksRestored = false;
-    s_lockPersistDirty = false;
-    s_lockPersistGen = 0;
+    s_restoreIoFailed = false;
+    s_persistedEpoch = 0;
+    lockPersistDirtyInit(&s_lockDirty);
 
     #ifdef DEBUG_MODE
     DEBUG_SERIAL.println("[State] Initialized with defaults");
@@ -106,59 +86,85 @@ SongbirdState* stateGet(void) {
 
 bool stateRestore(void) {
     uint8_t buffer[sizeof(LockPersistRecord)];
-    size_t size = notecardLoadLockRecord(buffer, sizeof(buffer));
-
-    LockPersistRecord restored;
-    if (!lockPersistDecode(buffer, size, &restored)) {
-        #ifdef DEBUG_MODE
-        DEBUG_SERIAL.println("[State] No valid lock record");
-        #endif
-        s_locksRestored = false;
-        return false;
-    }
+    size_t size = 0;
+    NotecardLockLoadStatus loaded = notecardLoadLockRecord(buffer, sizeof(buffer), &size);
 
     uint32_t nowEpoch = 0;
-    if (!notecardGetEpoch(&nowEpoch) ||
-        lockPersistIsStale(restored.savedAtEpoch, nowEpoch, LOCK_PERSIST_MAX_AGE_SEC)) {
+    if (loaded == NOTECARD_LOCK_LOAD_OK) {
+        if (!notecardGetEpoch(&nowEpoch)) {
+            nowEpoch = 0;
+        }
+    }
+
+    LockPersistRecord restored;
+    LockRestoreAction action = lockPersistDecideRestore(
+        loaded == NOTECARD_LOCK_LOAD_IO_ERROR,
+        loaded == NOTECARD_LOCK_LOAD_OK,
+        buffer,
+        size,
+        nowEpoch,
+        LOCK_PERSIST_MAX_AGE_SEC,
+        LOCK_PERSIST_MAX_FUTURE_SEC,
+        &restored);
+
+    if (action == LOCK_RESTORE_APPLY) {
+        taskENTER_CRITICAL();
+        s_state.currentMode = (OperatingMode)restored.mode;
+        s_state.transitLocked = restored.transitLocked != 0;
+        s_state.demoLocked = restored.demoLocked != 0;
+        s_state.preTransitMode = (OperatingMode)restored.preTransitMode;
+        s_state.preDemoMode = (OperatingMode)restored.preDemoMode;
+        s_locksRestored = true;
+        s_restoreIoFailed = false;
+        s_persistedEpoch = restored.savedAtEpoch;
+        // Not a warm boot. MainTask still runs notecardConfigure() and templates.
+        s_warmBoot = false;
+        // A lock held long enough to be near the 7-day limit is rewritten
+        // with a fresh stamp. The fields just applied stay as they are.
+        if (lockPersistRefreshDue(s_state.transitLocked, s_state.demoLocked,
+                                  s_persistedEpoch, nowEpoch,
+                                  LOCK_PERSIST_REFRESH_SEC)) {
+            lockPersistMarkDirty();
+        }
+        taskEXIT_CRITICAL();
+
+        stateUpdateLockLED();
+
         #ifdef DEBUG_MODE
-        DEBUG_SERIAL.println("[State] Lock record stale");
+        DEBUG_SERIAL.print("[State] Restored lock/mode ");
+        DEBUG_SERIAL.print((int)s_state.currentMode);
+        DEBUG_SERIAL.print(" transit=");
+        DEBUG_SERIAL.print(s_state.transitLocked ? "1" : "0");
+        DEBUG_SERIAL.print(" demo=");
+        DEBUG_SERIAL.println(s_state.demoLocked ? "1" : "0");
         #endif
-        s_locksRestored = false;
-        return false;
+        return true;
     }
 
     taskENTER_CRITICAL();
-    s_state.currentMode = (OperatingMode)restored.mode;
-    s_state.transitLocked = restored.transitLocked != 0;
-    s_state.demoLocked = restored.demoLocked != 0;
-    s_state.preTransitMode = (OperatingMode)restored.preTransitMode;
-    s_state.preDemoMode = (OperatingMode)restored.preDemoMode;
-    s_locksRestored = true;
-    // Not a warm boot. MainTask still runs notecardConfigure() and templates.
-    s_warmBoot = false;
+    s_locksRestored = false;
+    s_restoreIoFailed = (action == LOCK_RESTORE_IO_ERROR);
+    // Valid record, unusable stamp: replace the note with the cold-boot
+    // state already in RAM. A missing or corrupt note is left as it is.
+    if (action == LOCK_RESTORE_REJECT_OVERWRITE) {
+        lockPersistMarkDirty();
+    }
     taskEXIT_CRITICAL();
 
-    stateUpdateLockLED();
-
     #ifdef DEBUG_MODE
-    DEBUG_SERIAL.print("[State] Restored lock/mode ");
-    DEBUG_SERIAL.print((int)s_state.currentMode);
-    DEBUG_SERIAL.print(" transit=");
-    DEBUG_SERIAL.print(s_state.transitLocked ? "1" : "0");
-    DEBUG_SERIAL.print(" demo=");
-    DEBUG_SERIAL.println(s_state.demoLocked ? "1" : "0");
+    DEBUG_SERIAL.println(s_restoreIoFailed ? "[State] Lock read failed"
+                                           : "[State] No usable lock record");
     #endif
-
-    return true;
+    return false;
 }
 
 bool statePersistLocks(void) {
     taskENTER_CRITICAL();
-    if (!s_lockPersistDirty) {
+    if (!s_lockDirty.dirty) {
         taskEXIT_CRITICAL();
         return true;
     }
-    uint32_t gen = s_lockPersistGen;
+    uint32_t gen = s_lockDirty.generation;
     taskEXIT_CRITICAL();
 
     LockPersistRecord rec;
@@ -167,26 +173,33 @@ bool statePersistLocks(void) {
     rec.version = LOCK_PERSIST_VERSION;
 
     uint32_t nowEpoch = 0;
-    if (!notecardGetEpoch(&nowEpoch) || nowEpoch == 0) {
+    if (!notecardGetEpoch(&nowEpoch)) {
+        nowEpoch = 0;
+    }
+
+    // Another task may have changed lock or mode while card.time was in
+    // flight. Don't write this snapshot over the newer one.
+    uint32_t stamp = 0;
+    taskENTER_CRITICAL();
+    if (!s_lockDirty.dirty || s_lockDirty.generation != gen) {
+        taskEXIT_CRITICAL();
+        return false;
+    }
+    bool transitLocked = s_state.transitLocked;
+    bool demoLocked = s_state.demoLocked;
+    if (!lockPersistStampForSave(transitLocked, demoLocked, nowEpoch, &stamp)) {
+        taskEXIT_CRITICAL();
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[State] Lock save deferred; card.time unavailable");
         #endif
         return false;
     }
-
-    // Another task may have changed lock or mode while card.time was in
-    // flight. Don't write this snapshot over the newer one.
-    taskENTER_CRITICAL();
-    if (!s_lockPersistDirty || s_lockPersistGen != gen) {
-        taskEXIT_CRITICAL();
-        return false;
-    }
     rec.mode = (uint8_t)s_state.currentMode;
-    rec.transitLocked = s_state.transitLocked ? 1 : 0;
-    rec.demoLocked = s_state.demoLocked ? 1 : 0;
+    rec.transitLocked = transitLocked ? 1 : 0;
+    rec.demoLocked = demoLocked ? 1 : 0;
     rec.preTransitMode = (uint8_t)s_state.preTransitMode;
     rec.preDemoMode = (uint8_t)s_state.preDemoMode;
-    rec.savedAtEpoch = nowEpoch;
+    rec.savedAtEpoch = stamp;
     taskEXIT_CRITICAL();
 
     uint8_t raw[sizeof(LockPersistRecord)];
@@ -200,8 +213,8 @@ bool statePersistLocks(void) {
 
     taskENTER_CRITICAL();
     // A lock or mode change during the Notecard write stays pending.
-    if (s_lockPersistGen == gen) {
-        s_lockPersistDirty = false;
+    if (lockPersistDirtyClear(&s_lockDirty, gen)) {
+        s_persistedEpoch = stamp;
     }
     taskEXIT_CRITICAL();
 
@@ -213,9 +226,26 @@ bool statePersistLocks(void) {
 
 bool stateLockPersistPending(void) {
     taskENTER_CRITICAL();
-    bool pending = s_lockPersistDirty;
+    bool pending = s_lockDirty.dirty;
     taskEXIT_CRITICAL();
     return pending;
+}
+
+bool stateLockRestoreIoFailed(void) {
+    taskENTER_CRITICAL();
+    bool failed = s_restoreIoFailed;
+    taskEXIT_CRITICAL();
+    return failed;
+}
+
+void stateConsiderLockRefresh(uint32_t nowEpoch) {
+    taskENTER_CRITICAL();
+    if (lockPersistRefreshDue(s_state.transitLocked, s_state.demoLocked,
+                              s_persistedEpoch, nowEpoch,
+                              LOCK_PERSIST_REFRESH_SEC)) {
+        lockPersistMarkDirty();
+    }
+    taskEXIT_CRITICAL();
 }
 
 bool stateLocksRestored(void) {
@@ -502,36 +532,6 @@ uint32_t stateGetGpsActiveStartTime(void) {
     uint32_t t = s_state.gpsActiveStartTime;
     taskEXIT_CRITICAL();
     return t;
-}
-
-// =============================================================================
-// Checksum
-// =============================================================================
-
-uint32_t stateCalculateChecksum(const SongbirdState* state) {
-    if (state == NULL) { return 0; }
-    // Copy into a zeroed buffer to normalize padding bytes between struct fields.
-    // Without this, two logically identical states can produce different CRC values
-    // because the compiler inserts padding bytes (e.g., between bool and uint32_t
-    // fields) whose values are undefined and can vary across memset vs memcpy paths.
-    // NOTE: This changes the CRC algorithm behaviour relative to any checksum
-    // computed before this fix.  Devices upgrading from older firmware will fail
-    // the checksum check on the first boot and perform a clean state reset —
-    // this is expected and correct (STATE_VERSION was also bumped for the same reason).
-    SongbirdState normalized;
-    memset(&normalized, 0, sizeof(normalized));
-    memcpy(&normalized, state, sizeof(normalized));
-    size_t checksumOffset = offsetof(SongbirdState, checksum);
-    return crc32((const uint8_t*)&normalized, checksumOffset);
-}
-
-bool stateValidateChecksum(const SongbirdState* state) {
-    if (state == NULL) {
-        return false;
-    }
-
-    uint32_t calculated = stateCalculateChecksum(state);
-    return calculated == state->checksum;
 }
 
 // =============================================================================

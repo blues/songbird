@@ -15,6 +15,7 @@
 #include "SongbirdEnv.h"
 #include "SongbirdCommands.h"
 #include "SongbirdState.h"
+#include "SongbirdLockPersist.h"
 #include "SongbirdPower.h"
 #include "SongbirdVoltage.h"
 #include "SongbirdLiveness.h"
@@ -697,12 +698,36 @@ void MainTask(void* pvParameters) {
         }
     }
 
-    // Fetch initial configuration from environment variables
+    // setup() could not read lock.dbx. One retry, before the env fetch, so a
+    // restored lock is in state when that fetch decides the mode. A second
+    // I/O failure stays a cold boot and does not overwrite the note.
+    if (stateLockRestoreIoFailed()) {
+        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+            stateRestore();
+            syncReleaseI2C();
+        }
+        if (stateLocksRestored() && s_currentConfig.mode != stateGetMode()) {
+            s_currentConfig.mode = stateGetMode();
+            if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+                notecardConfigure(s_currentConfig.mode);
+                syncReleaseI2C();
+            }
+        }
+    }
+
+    // Fetch initial configuration from environment variables.
+    // newConfig starts at DEMO. While a lock is held, the mode stays the one
+    // in state; otherwise the env result (or that DEMO default) is applied.
     OperatingMode initialMode = s_currentConfig.mode;
     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
         SongbirdConfig newConfig;
         envInitDefaults(&newConfig);
         if (envFetchConfig(&newConfig)) {
+            newConfig.mode = (OperatingMode)lockPersistModeAfterEnv(
+                (uint8_t)stateGetMode(),
+                (uint8_t)newConfig.mode,
+                stateIsTransitLocked(),
+                stateIsDemoLocked());
             if (syncAcquireConfig(100)) {
                 memcpy(&s_currentConfig, &newConfig, sizeof(SongbirdConfig));
                 syncReleaseConfig();
@@ -768,6 +793,11 @@ void MainTask(void* pvParameters) {
             // Apply new configuration
             if (syncAcquireConfig(100)) {
                 OperatingMode oldMode = s_currentConfig.mode;
+                newConfig.mode = (OperatingMode)lockPersistModeAfterEnv(
+                    (uint8_t)stateGetMode(),
+                    (uint8_t)newConfig.mode,
+                    stateIsTransitLocked(),
+                    stateIsDemoLocked());
                 memcpy(&s_currentConfig, &newConfig, sizeof(SongbirdConfig));
                 syncReleaseConfig();
 
@@ -1067,6 +1097,26 @@ void MainTask(void* pvParameters) {
                 s_lastLockPersistTry = persistNow;
                 if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                     statePersistLocks();
+                    syncReleaseI2C();
+                }
+            }
+        }
+
+        // While a lock is held, rewrite the same note about once a day so
+        // its card.time stamp does not age out at 7 days.
+        if (stateIsTransitLocked() || stateIsDemoLocked()) {
+            static uint32_t s_lastRefreshCheck = 0;
+            uint32_t refreshNow = millis();
+            if ((uint32_t)(refreshNow - s_lastRefreshCheck) >= LOCK_PERSIST_REFRESH_CHECK_MS) {
+                s_lastRefreshCheck = refreshNow;
+                if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+                    uint32_t epoch = 0;
+                    if (notecardGetEpoch(&epoch)) {
+                        stateConsiderLockRefresh(epoch);
+                    }
+                    if (stateLockPersistPending()) {
+                        statePersistLocks();
+                    }
                     syncReleaseI2C();
                 }
             }

@@ -1447,14 +1447,6 @@ void notecardGetWakeReason(bool* timer, bool* motion, bool* command) {
     if (timer) *timer = true;
 }
 
-size_t notecardGetSleepPayload(uint8_t* buffer, size_t bufferSize) {
-    // Lock and mode state lives in lock.dbx, not the card.attn payload.
-    // This stays empty so a wake is not treated as a failed state restore.
-    (void)buffer;
-    (void)bufferSize;
-    return 0;
-}
-
 bool notecardGetEpoch(uint32_t* epochOut) {
     if (epochOut != NULL) {
         *epochOut = 0;
@@ -1487,11 +1479,8 @@ static bool lockNoteWrite(const char* request, const char* hex, bool countError)
     J* req = s_notecard.newRequest(request);
     JAddStringToObject(req, "file", NOTEFILE_LOCK_STATE);
     JAddStringToObject(req, "note", NOTE_LOCK_STATE_ID);
-    if (strcmp(request, "note.add") == 0) {
-        // .dbx is local-only. sync:false keeps a transport that does sync
-        // from queueing this note.
-        JAddBoolToObject(req, "sync", false);
-    }
+    // verify asks the Notecard to confirm the note landed in lock.dbx.
+    JAddBoolToObject(req, "verify", true);
     J* body = JCreateObject();
     JAddStringToObject(body, "payload", hex);
     JAddItemToObject(req, "body", body);
@@ -1526,9 +1515,13 @@ bool notecardSaveLockRecord(const uint8_t* data, size_t len) {
     return lockNoteWrite("note.add", hex, true);
 }
 
-size_t notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize) {
-    if (!s_initialized || buffer == NULL || bufferSize == 0) {
-        return 0;
+NotecardLockLoadStatus notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize,
+                                                     size_t* outLen) {
+    if (outLen != NULL) {
+        *outLen = 0;
+    }
+    if (!s_initialized || buffer == NULL || bufferSize == 0 || outLen == NULL) {
+        return NOTECARD_LOCK_LOAD_IO_ERROR;
     }
 
     J* req = s_notecard.newRequest("note.get");
@@ -1539,33 +1532,34 @@ size_t notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize) {
     J* rsp = notecardRequest(req);
     if (rsp == NULL) {
         NC_ERROR();
-        return 0;
+        return NOTECARD_LOCK_LOAD_IO_ERROR;
     }
     if (s_notecard.responseError(rsp)) {
         // No note yet is a cold boot, not a Notecard fault.
         s_notecard.deleteResponse(rsp);
-        return 0;
+        return NOTECARD_LOCK_LOAD_ABSENT;
     }
 
     J* body = JGetObject(rsp, "body");
     const char* hex = (body != NULL) ? JGetString(body, "payload") : NULL;
     if (hex == NULL) {
         s_notecard.deleteResponse(rsp);
-        return 0;
+        return NOTECARD_LOCK_LOAD_OK;
     }
 
     // Bound the copy of the note text before decoding it.
     size_t hexLen = strlen(hex);
     if (hexLen == 0 || hexLen > LOCK_PERSIST_HEX_CHARS) {
         s_notecard.deleteResponse(rsp);
-        return 0;
+        return NOTECARD_LOCK_LOAD_OK;
     }
     char hexCopy[LOCK_PERSIST_HEX_CHARS + 1];
     memcpy(hexCopy, hex, hexLen);
     hexCopy[hexLen] = '\0';
     s_notecard.deleteResponse(rsp);
 
-    return lockPersistHexDecode(hexCopy, buffer, bufferSize);
+    *outLen = lockPersistHexDecode(hexCopy, buffer, bufferSize);
+    return NOTECARD_LOCK_LOAD_OK;
 }
 
 // =============================================================================

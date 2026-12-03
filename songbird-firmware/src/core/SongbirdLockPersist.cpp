@@ -96,6 +96,114 @@ bool lockPersistIsStale(uint32_t savedAtEpoch, uint32_t nowEpoch, uint32_t maxAg
     return (nowEpoch - savedAtEpoch) > maxAgeSec;
 }
 
+bool lockPersistIsFuture(uint32_t savedAtEpoch, uint32_t nowEpoch, uint32_t maxFutureSec) {
+    if (savedAtEpoch == 0 || nowEpoch == 0) {
+        return false;
+    }
+    if (savedAtEpoch <= nowEpoch) {
+        return false;
+    }
+    return (savedAtEpoch - nowEpoch) > maxFutureSec;
+}
+
+uint8_t lockPersistModeAfterEnv(uint8_t stateMode, uint8_t envMode,
+                                bool transitLocked, bool demoLocked) {
+    if (transitLocked || demoLocked) {
+        return stateMode;
+    }
+    return envMode;
+}
+
+LockRestoreAction lockPersistDecideRestore(bool ioError,
+                                            bool notePresent,
+                                            const uint8_t* payload,
+                                            size_t len,
+                                            uint32_t nowEpoch,
+                                            uint32_t maxAgeSec,
+                                            uint32_t maxFutureSec,
+                                            LockPersistRecord* out) {
+    if (ioError) {
+        return LOCK_RESTORE_IO_ERROR;
+    }
+    if (!notePresent) {
+        return LOCK_RESTORE_REJECT_KEEP;
+    }
+
+    LockPersistRecord decoded;
+    if (!lockPersistDecode(payload, len, &decoded)) {
+        return LOCK_RESTORE_REJECT_KEEP;
+    }
+    // A real record whose stamp we cannot trust is replaced with the
+    // cold-boot state. A bad layout is left alone.
+    if (nowEpoch == 0 ||
+        lockPersistIsFuture(decoded.savedAtEpoch, nowEpoch, maxFutureSec) ||
+        lockPersistIsStale(decoded.savedAtEpoch, nowEpoch, maxAgeSec)) {
+        return LOCK_RESTORE_REJECT_OVERWRITE;
+    }
+    if (out != NULL) {
+        *out = decoded;
+    }
+    return LOCK_RESTORE_APPLY;
+}
+
+void lockPersistDirtyInit(LockPersistDirtyState* state) {
+    if (state == NULL) {
+        return;
+    }
+    state->dirty = false;
+    state->generation = 0;
+}
+
+void lockPersistDirtyMark(LockPersistDirtyState* state) {
+    if (state == NULL) {
+        return;
+    }
+    state->dirty = true;
+    state->generation++;
+}
+
+bool lockPersistDirtyClear(LockPersistDirtyState* state, uint32_t generation) {
+    if (state == NULL) {
+        return false;
+    }
+    if (!state->dirty || state->generation != generation) {
+        return false;
+    }
+    state->dirty = false;
+    return true;
+}
+
+bool lockPersistStampForSave(bool transitLocked, bool demoLocked,
+                             uint32_t nowEpoch, uint32_t* stampOut) {
+    if (stampOut == NULL) {
+        return false;
+    }
+    if (nowEpoch != 0) {
+        *stampOut = nowEpoch;
+        return true;
+    }
+    if (!transitLocked && !demoLocked) {
+        *stampOut = 0;
+        return true;
+    }
+    return false;
+}
+
+bool lockPersistRefreshDue(bool transitLocked, bool demoLocked,
+                           uint32_t savedAtEpoch, uint32_t nowEpoch,
+                           uint32_t refreshSec) {
+    if (!transitLocked && !demoLocked) {
+        return false;
+    }
+    if (savedAtEpoch == 0 || nowEpoch == 0 || refreshSec == 0) {
+        return false;
+    }
+    if (nowEpoch < savedAtEpoch) {
+        return false;
+    }
+    return (nowEpoch - savedAtEpoch) >= refreshSec;
+}
+
 size_t lockPersistHexEncode(const uint8_t* src, size_t srcLen, char* dst, size_t dstSize) {
     static const char kHex[] = "0123456789abcdef";
     if (src == NULL || dst == NULL) {
