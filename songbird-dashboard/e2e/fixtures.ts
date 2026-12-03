@@ -42,6 +42,7 @@ export const E2E_CONFIG = {
   userPoolId: 'us-east-1_e2eE2Epool',
   userPoolClientId: 'e2eclientid00000000000000',
   mapboxToken: '',
+  notehubProjectUID: 'app:e2e-notehub-project',
 };
 
 const NOW = '2026-12-01T15:04:00.000Z';
