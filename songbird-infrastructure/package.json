@@ -11,6 +11,7 @@
     "deploy": "cdk deploy --all",
     "destroy": "cdk destroy --all",
     "synth": "cdk synth",
+    "synth:ci": "bash scripts/synth-ci.sh",
     "diff": "cdk diff"
   },
   "devDependencies": {

@@ -1,0 +1,279 @@
+name: Deploy Infrastructure
+
+# Plan on pull_request (read-only cdk diff). Deploy on main after the
+# infrastructure-production environment is approved. Role ARNs come from
+# vars, never from long-lived keys. Fork pull requests never receive a token.
+
+on:
+  pull_request:
+    paths:
+      - 'songbird-infrastructure/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'songbird-infrastructure/**'
+      - '.github/workflows/deploy-infrastructure.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: songbird-infrastructure-diff-${{ github.ref }}
+      cancel-in-progress: true
+    permissions:
+      id-token: write
+      contents: read
+      issues: write
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: songbird-infrastructure
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Decide whether this pull request can diff
+        id: plan
+        env:
+          PLAN_ROLE_ARN: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mode="diff"
+          if [ "$IS_FORK" = "true" ] || [ "$HEAD_REPO" != "$THIS_REPO" ]; then
+            mode="fork"
+          elif [ -z "$PLAN_ROLE_ARN" ]; then
+            mode="unconfigured"
+          fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+
+      - name: Fork pull requests do not get AWS credentials
+        if: steps.plan.outputs.mode == 'fork'
+        run: |
+          echo "This pull request comes from a fork."
+          echo "Skipping cdk diff and not requesting AWS credentials."
+          echo "Setup: docs/infrastructure-deploy.md"
+
+      - name: Plan role is not configured
+        if: steps.plan.outputs.mode == 'unconfigured'
+        run: |
+          echo "AWS_PLAN_ROLE_ARN is unset. Skipping cdk diff."
+          echo "The check stays green until that repository variable exists."
+          echo "Setup: docs/infrastructure-deploy.md"
+
+      - name: Setup Node.js
+        if: steps.plan.outputs.mode == 'diff'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: songbird-infrastructure/package-lock.json
+
+      - name: Install dependencies
+        if: steps.plan.outputs.mode == 'diff'
+        run: npm ci
+
+      - name: Build
+        if: steps.plan.outputs.mode == 'diff'
+        run: npm run build
+
+      - name: Assume plan role
+        if: steps.plan.outputs.mode == 'diff'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+          role-session-name: songbird-infra-plan
+          mask-aws-account-id: true
+
+      - name: Export CDK account and region
+        if: steps.plan.outputs.mode == 'diff'
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          echo "CDK_DEFAULT_ACCOUNT=${account}" >> "$GITHUB_ENV"
+          echo "CDK_DEFAULT_REGION=${AWS_REGION:-us-east-1}" >> "$GITHUB_ENV"
+
+      - name: CDK diff
+        id: cdkdiff
+        if: steps.plan.outputs.mode == 'diff'
+        env:
+          DIFF_PATH: ${{ runner.temp }}/infra-diff.txt
+        run: |
+          set -euo pipefail
+          set +e
+          npx cdk diff --all --no-change-set --no-color >"$DIFF_PATH" 2>&1
+          code=$?
+          set -e
+          echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
+          cat "$DIFF_PATH"
+
+      - name: Post or update the diff comment
+        if: always() && steps.plan.outputs.mode != 'fork' && steps.plan.outputs.mode != ''
+        continue-on-error: true
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PLAN_MODE: ${{ steps.plan.outputs.mode }}
+          DIFF_PATH: ${{ runner.temp }}/infra-diff.txt
+          DIFF_EXIT: ${{ steps.cdkdiff.outputs.exit_code }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- songbird-infrastructure-diff -->';
+            const mode = process.env.PLAN_MODE;
+            const exitCode = process.env.DIFF_EXIT || '';
+            const maxDiffChars = 45000;
+
+            function fence(text) {
+              const runs = text.match(/`+/g) || [];
+              const longest = runs.reduce((max, run) => Math.max(max, run.length), 0);
+              const ticks = '`'.repeat(Math.max(3, longest + 1));
+              return `${ticks}text\n${text}\n${ticks}`;
+            }
+
+            const lines = [
+              marker,
+              '### Infrastructure plan',
+              '',
+              `Commit \`${context.sha}\`. Read-only \`cdk diff --no-change-set\` (no CloudFormation change set).`,
+              '',
+            ];
+
+            if (mode === 'unconfigured') {
+              lines.push(
+                '`AWS_PLAN_ROLE_ARN` is not set as a repository variable, so this pull request did not assume an AWS role.',
+                'The check is green until that variable exists.',
+                'Setup: `docs/infrastructure-deploy.md`.',
+              );
+            } else if (exitCode === '0') {
+              let diff = '';
+              if (process.env.DIFF_PATH && fs.existsSync(process.env.DIFF_PATH)) {
+                diff = fs.readFileSync(process.env.DIFF_PATH, 'utf8');
+              }
+              let note = '';
+              if (diff.length > maxDiffChars) {
+                diff = diff.slice(0, maxDiffChars);
+                note = '\n\nDiff truncated to 45000 characters. The full output is in the workflow log.';
+              }
+              lines.push(fence(diff.trimEnd()) + note);
+            } else {
+              let diff = '';
+              if (process.env.DIFF_PATH && fs.existsSync(process.env.DIFF_PATH)) {
+                diff = fs.readFileSync(process.env.DIFF_PATH, 'utf8');
+              }
+              if (diff.length > maxDiffChars) {
+                diff = diff.slice(0, maxDiffChars) + '\n\n… truncated.';
+              }
+              lines.push(
+                `\`cdk diff\` failed with exit code ${exitCode}.`,
+                '',
+                fence(diff.trimEnd() || '(no output)'),
+              );
+            }
+
+            const body = lines.join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+            const existing = comments.find((comment) => comment.body && comment.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Fail the job when cdk diff errors
+        if: steps.plan.outputs.mode == 'diff' && steps.cdkdiff.outputs.exit_code != '0'
+        run: |
+          echo "cdk diff failed. The output is in the log and the pull request comment."
+          exit 1
+
+  deploy:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: infrastructure-production
+    concurrency:
+      group: songbird-infrastructure-deploy
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: songbird-infrastructure
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Require the deploy role variable
+        env:
+          DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_ROLE_ARN" ]; then
+            echo "AWS_DEPLOY_ROLE_ARN is not set on the infrastructure-production environment."
+            echo "Refusing to deploy. Setup: docs/infrastructure-deploy.md"
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: songbird-infrastructure/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Assume deploy role
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+          role-session-name: songbird-infra-deploy
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+
+      - name: Export CDK account and region
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          echo "CDK_DEFAULT_ACCOUNT=${account}" >> "$GITHUB_ENV"
+          echo "CDK_DEFAULT_REGION=${AWS_REGION:-us-east-1}" >> "$GITHUB_ENV"
+
+      - name: CDK deploy
+        run: npx cdk deploy --all --require-approval never --ci --no-color

@@ -156,6 +156,10 @@ npm run watch
 
 ## Deploy
 
+Pull requests that touch this package run a credential-free `cdk synth` (with Lambda bundling) in Test Infrastructure, and a read-only `cdk diff` when the plan role is configured. Pushes to `main` deploy only after the `infrastructure-production` environment is approved. The one-time AWS and GitHub setup is in [docs/infrastructure-deploy.md](../docs/infrastructure-deploy.md).
+
+`cdk diff` and `cdk deploy` from a laptop still use your own AWS credentials and `HostedZone.fromLookup`.
+
 ### Preview Changes
 
 See what will be deployed without making changes:
