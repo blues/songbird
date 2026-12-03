@@ -267,6 +267,10 @@ bool notecardSetupTemplates(void) {
         JAddStringToObject(body, "mode", "xxxxxxxxxxxx");  // 12 char max
         JAddBoolToObject(body, "transit_locked", TBOOL);
         JAddBoolToObject(body, "demo_locked", TBOOL);
+        // gps_power_saving is emitted by notecardSendTrackNote(); it must be in
+        // the compact template or the Notecard drops it and ingest never sees
+        // body.gps_power_saving (firmware<->cloud contract H7).
+        JAddBoolToObject(body, "gps_power_saving", TBOOL);
         JAddItemToObject(req, "body", body);
 
         J* rsp = notecardRequest(req);
@@ -461,15 +465,13 @@ bool notecardSendTrackNote(const SensorData* data, OperatingMode mode, bool forc
         case MODE_SLEEP: modeStr = "sleep"; break;
     }
     JAddStringToObject(body, "mode", modeStr);
-    if (stateIsTransitLocked()) {
-        JAddBoolToObject(body, "transit_locked", true);
-    }
-    if (stateIsDemoLocked()) {
-        JAddBoolToObject(body, "demo_locked", true);
-    }
-    if (stateIsGpsPowerSaving()) {
-        JAddBoolToObject(body, "gps_power_saving", true);
-    }
+    // Always emit the real boolean, including false (H7). Do not write
+    // _time from data->timestamp: periodic notes use 0 and immediate notes
+    // use time(NULL), which is uptime on STM32duino (a 1970 stamp). The
+    // template _time field is filled by the Notecard.
+    JAddBoolToObject(body, "transit_locked", stateIsTransitLocked());
+    JAddBoolToObject(body, "demo_locked", stateIsDemoLocked());
+    JAddBoolToObject(body, "gps_power_saving", stateIsGpsPowerSaving());
     JAddItemToObject(req, "body", body);
 
     J* rsp = notecardRequest(req);
