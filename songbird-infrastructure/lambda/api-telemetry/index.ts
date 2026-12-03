@@ -90,7 +90,25 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
 };
 
 /**
- * Query telemetry for multiple device_uids and merge results
+ * Query one series for every device_uid and keep the newest `limit` rows.
+ *
+ * Reads newest-first and pages until that cap (or the partition ends). A
+ * window can hold more rows than `limit` — demo devices log about one
+ * track.qo a minute, ~10080 in 7 days, and `limit` tops out at 5000 — so
+ * stopping an oldest-first scan at `limit` returned the oldest rows and
+ * dropped the live end of the chart.
+ *
+ * Each uid contributes at most `limit` rows. The merge then keeps the
+ * newest `limit` across uids, which is the global newest set: any row
+ * older than those cannot be in the result. The response stays newest-first
+ * (index 0 is the latest sample). Charts reverse that for chronological
+ * drawing, and the current reading / location marker use index 0.
+ *
+ * Rows beyond `limit` are dropped from the old end of the window rather
+ * than bucketed. Callers share this query (telemetry, location, power,
+ * health); averaging a bucket would blur GPS fixes and discrete health
+ * events, and the dashboard already raises `limit` when it wants more of
+ * the raw series.
  */
 async function queryForAllDeviceUids(
   deviceUids: string[],
@@ -100,14 +118,15 @@ async function queryForAllDeviceUids(
 ): Promise<Record<string, any>[]> {
   const cutoffKey = `${dataType}#${cutoffTime}`;
   const endKey = `${dataType}#${Date.now() + 1000}`;
-  const fetchAll = limit > 1000;
 
-  // Query all device_uids in parallel
   const queryPromises = deviceUids.map(async (deviceUid) => {
-    let items: Record<string, any>[] = [];
+    const items: Record<string, any>[] = [];
     let lastEvaluatedKey: Record<string, any> | undefined;
 
-    do {
+    // A 1MB page can return fewer than Limit and a LastEvaluatedKey.
+    // Keep reading until the cap or the range is exhausted, and never
+    // ask for more than the rows this uid is allowed to contribute.
+    while (items.length < limit) {
       const command = new QueryCommand({
         TableName: TELEMETRY_TABLE,
         IndexName: 'event-type-index',
@@ -117,27 +136,27 @@ async function queryForAllDeviceUids(
           ':start': cutoffKey,
           ':end': endKey,
         },
-        ScanIndexForward: true,
-        ...(fetchAll ? {} : { Limit: limit }),
+        ScanIndexForward: false,
+        Limit: limit - items.length,
         ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
       });
 
       const result = await docClient.send(command);
-      items = items.concat(result.Items || []);
+      const page = result.Items || [];
+      items.push(...page);
       lastEvaluatedKey = result.LastEvaluatedKey;
 
-      if (!fetchAll || items.length >= limit) break;
-    } while (lastEvaluatedKey);
+      if (!lastEvaluatedKey || page.length === 0) break;
+    }
 
-    return items;
+    return items.slice(0, limit);
   });
 
   const allResults = await Promise.all(queryPromises);
 
-  // Merge all results and sort by timestamp
+  // Ascending sort, then keep the tail and reverse: index 0 is newest,
+  // matching the previous response contract for distinct timestamps.
   const merged = allResults.flat().sort((a, b) => a.timestamp - b.timestamp);
-
-  // Apply limit and reverse for newest-first
   return merged.slice(-limit).reverse();
 }
 
