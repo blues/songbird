@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.11"
+#define FIRMWARE_VERSION "1.7.12"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -329,6 +329,15 @@ typedef enum {
 #define COMMAND_POLL_TRANSIT_MS         30000   // 30 seconds
 #define COMMAND_POLL_STORAGE_MS         60000   // 60 seconds
 #define COMMAND_POLL_SLEEP_MS           0       // Disabled (wake handles)
+
+// Max commands drained from command.qi in a single poll. notecardGetCommand()
+// returns one note per call; without a drain loop a backlog of queued commands
+// takes one poll interval each to clear (up to 60s apart in storage mode). Cap
+// the per-poll drain so a flood of commands cannot monopolise the I2C bus or
+// starve other CommandTask work (M7). Each iteration heartbeats before the
+// I2C mutex wait (up to I2C_MUTEX_TIMEOUT_MS) so this many waits cannot let
+// the 15s task-liveness gate go stale.
+#define COMMAND_DRAIN_MAX_PER_POLL      8
 
 // Environment variable polling
 #define ENV_POLL_INTERVAL_MS            30000   // 30 seconds

@@ -1419,6 +1419,60 @@ void AudioTask(void* pvParameters) {
 // CommandTask Implementation
 // =============================================================================
 
+// Passed to commandsDrain() for one poll. The drain loop itself stays free
+// of FreeRTOS and I2C so the native tests run it directly.
+struct CommandDrainContext {
+    const SongbirdConfig* config;
+};
+
+// Lifetime count of command acks that syncQueueNote() refused. The note
+// queue holds NOTE_QUEUE_SIZE items and the send does not block; CommandTask
+// records the drop and keeps draining.
+static volatile uint32_t s_commandAckDrops = 0;
+
+// Top of every commandsDrain() iteration, before the I2C mutex wait.
+static void commandDrainHeartbeat(void* ctx) {
+    (void)ctx;
+    tasksHeartbeatCurrent();
+}
+
+// One note.get. A mutex timeout is reported as "no command", which stops
+// the drain the same way an empty command.qi does. The mutex is released
+// before the command runs so the bus is free between notes.
+static bool commandDrainGet(Command* cmd, void* ctx) {
+    (void)ctx;
+    if (cmd == NULL) {
+        return false;
+    }
+    if (!syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        return false;
+    }
+    bool hasCommand = notecardGetCommand(cmd);
+    syncReleaseI2C();
+    return hasCommand;
+}
+
+static void commandDrainExec(const Command* cmd, void* ctx) {
+    const SongbirdConfig* config = ((const CommandDrainContext*)ctx)->config;
+
+    CommandAck ack;
+    commandsExecute(cmd, config, &ack);
+
+    if (config->cmdAckEnabled) {
+        NoteQueueItem noteItem;
+        noteItem.type = NOTE_TYPE_CMD_ACK;
+        memcpy(&noteItem.data.ack, &ack, sizeof(CommandAck));
+        if (!syncQueueNote(&noteItem)) {
+            s_commandAckDrops++;
+            #ifdef DEBUG_MODE
+            DEBUG_SERIAL.print("[CommandTask] Ack dropped, note queue full (total ");
+            DEBUG_SERIAL.print((unsigned long)s_commandAckDrops);
+            DEBUG_SERIAL.println(")");
+            #endif
+        }
+    }
+}
+
 void CommandTask(void* pvParameters) {
     (void)pvParameters;
 
@@ -1445,28 +1499,16 @@ void CommandTask(void* pvParameters) {
         SongbirdConfig config;
         tasksGetConfig(&config);
 
-        // Check for commands
-        Command cmd;
-        bool hasCommand = false;
-
-        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-            hasCommand = notecardGetCommand(&cmd);
-            syncReleaseI2C();
-        }
-
-        if (hasCommand) {
-            // Execute command
-            CommandAck ack;
-            commandsExecute(&cmd, &config, &ack);
-
-            // Send acknowledgment if enabled
-            if (config.cmdAckEnabled) {
-                NoteQueueItem noteItem;
-                noteItem.type = NOTE_TYPE_CMD_ACK;
-                memcpy(&noteItem.data.ack, &ack, sizeof(CommandAck));
-                syncQueueNote(&noteItem);
-            }
-        }
+        // Drain command.qi within a bounded budget. notecardGetCommand() returns
+        // one note per call, so a backlog previously cleared at one command per
+        // poll interval (up to 60s each in storage mode). commandsDrain() stops
+        // when the queue is empty or COMMAND_DRAIN_MAX_PER_POLL is reached.
+        // commandDrainHeartbeat() runs at the top of each iteration, before
+        // commandDrainGet() takes the I2C mutex (M7).
+        CommandDrainContext drainCtx;
+        drainCtx.config = &config;
+        commandsDrain(commandDrainGet, commandDrainExec, commandDrainHeartbeat,
+                      &drainCtx, COMMAND_DRAIN_MAX_PER_POLL);
 
         // Wait for next poll
         uint32_t interval = envGetCommandPollIntervalMs(&config);
