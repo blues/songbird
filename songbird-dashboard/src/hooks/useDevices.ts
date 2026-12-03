@@ -3,6 +3,7 @@
  */
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { isNotFoundError } from '@/api/client';
 import { getDevices, getDevice, updateDevice, mergeDevices } from '@/api/devices';
 import type { Device } from '@/types';
 
@@ -25,9 +26,9 @@ export function useDevice(serialNumber: string) {
   return useQuery({
     queryKey: ['device', serialNumber],
     queryFn: () => getDevice(serialNumber),
-    // Poll while the device is reachable. A 404 (or any other error) is terminal
-    // for this query until the page is opened again.
-    refetchInterval: (query) => (query.state.error ? false : 30_000),
+    // Keep polling through network and 5xx blips so a later success can recover.
+    // A 404 will not start existing if it is repeated, so stop that poll.
+    refetchInterval: (query) => (isNotFoundError(query.state.error) ? false : 30_000),
     staleTime: 15_000,
     enabled: !!serialNumber,
   });

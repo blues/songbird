@@ -169,7 +169,10 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     isError: deviceFailed,
     error: deviceError,
   } = useDevice(serial);
-  const dependent = { enabled: !!device };
+  const notFound = isNotFoundError(deviceError);
+  // Stale device data can outlive a later 404. Dependents stay off until a
+  // device record is actually present and the latest result is not a 404.
+  const dependent = { enabled: !!device && !notFound };
 
   // Journeys set the time window when one is selected.
   const { data: journeysData, isLoading: journeysLoading } = useJourneys(
@@ -317,9 +320,14 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
   const battery = formatBattery(device?.voltage);
 
-  // Loading first, then a terminal 404, then any other failure, then the page.
-  // `!device` alone used to stay on the loading state after a 404.
-  if (deviceLoading || (!device && !deviceFailed)) {
+  // A 404 replaces the page even if an older record is still cached.
+  // Any other failure keeps that record on screen; polling continues and the
+  // next success clears the error. With no record yet: loading, then the error.
+  if (notFound) {
+    return <DeviceNotFound serialNumber={serial} />;
+  }
+
+  if (!device && (deviceLoading || !deviceFailed)) {
     return (
       <div className="flex items-center justify-center h-96">
         <div className="text-muted-foreground">Loading device...</div>
@@ -327,11 +335,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     );
   }
 
-  if (isNotFoundError(deviceError)) {
-    return <DeviceNotFound serialNumber={serial} />;
-  }
-
-  if (deviceFailed || !device) {
+  if (!device) {
     const message = deviceError instanceof Error && deviceError.message
       ? deviceError.message
       : 'The device could not be loaded.';

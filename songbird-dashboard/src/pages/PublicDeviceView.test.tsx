@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Routes, Route } from 'react-router-dom';
+import { ApiError } from '@/api/client';
 import { PublicDeviceView } from './PublicDeviceView';
 import { isValidSerialNumber, serialNumberSchema } from './serialNumber';
 
@@ -70,5 +71,15 @@ describe('PublicDeviceView query gating', () => {
   it('enables the query for a valid serial number', async () => {
     renderAt('sb01');
     await vi.waitFor(() => expect(mockGetPublicDevice).toHaveBeenCalledWith('sb01'));
+  });
+
+  it('shows not found when a valid serial is missing', async () => {
+    mockGetPublicDevice.mockRejectedValue(new ApiError('missing', 404));
+    renderAt('nonexistent-99');
+
+    expect(await screen.findByText('Device Not Found')).toBeTruthy();
+    expect(screen.queryByText('Loading device...')).not.toBeInTheDocument();
+    expect(mockGetPublicDevice).toHaveBeenCalledTimes(1);
+    expect(mockGetPublicDevice).toHaveBeenCalledWith('nonexistent-99');
   });
 });

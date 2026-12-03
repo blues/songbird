@@ -1,6 +1,7 @@
-import { renderHook, waitFor } from '@testing-library/react';
+import { renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { type ReactNode } from 'react';
+import { ApiError } from '@/api/client';
 import { useDevices, useDevice, useUpdateDevice, useMergeDevices } from './useDevices';
 
 vi.mock('@/api/devices', () => ({
@@ -85,6 +86,65 @@ describe('useDevice', () => {
     // Should not fetch when disabled
     expect(result.current.fetchStatus).toBe('idle');
     expect(getDevice).not.toHaveBeenCalled();
+  });
+
+  it('polls again after a network error and stops after a 404', async () => {
+    vi.useFakeTimers();
+    try {
+      const device = { serial_number: 'sb01', name: 'Songbird 01' };
+      const script = [
+        () => Promise.resolve(device),
+        () => Promise.reject(new TypeError('Failed to fetch')),
+        () => Promise.resolve(device),
+        () => Promise.reject(new ApiError('missing', 404)),
+      ];
+      vi.mocked(getDevice).mockImplementation(() => {
+        const next = script.shift() ?? (() => Promise.reject(new ApiError('missing', 404)));
+        return next();
+      });
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+      );
+      renderHook(() => useDevice('sb01'), { wrapper });
+
+      const advance = async (ms: number) => {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+        // Query notifications are scheduled with a 0ms timeout after the fetch settles.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      };
+      const state = () => queryClient.getQueryState(['device', 'sb01']);
+
+      await advance(0);
+      expect(state()).toMatchObject({ status: 'success', data: device });
+
+      await advance(30_000);
+      expect(getDevice).toHaveBeenCalledTimes(2);
+      // The failed poll keeps the last device and leaves the interval running.
+      expect(state()?.data).toEqual(device);
+      expect(state()?.status).toBe('error');
+      expect(state()?.error).toBeInstanceOf(TypeError);
+
+      await advance(30_000);
+      expect(getDevice).toHaveBeenCalledTimes(3);
+      expect(state()?.status).toBe('success');
+
+      await advance(30_000);
+      expect(getDevice).toHaveBeenCalledTimes(4);
+      expect(state()?.error).toMatchObject({ status: 404 });
+
+      await advance(60_000);
+      expect(getDevice).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
