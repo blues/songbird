@@ -21,6 +21,7 @@ const ALERTS_TABLE = process.env.ALERTS_TABLE!;
 const DEVICES_TABLE = process.env.DEVICES_TABLE!;
 const COMMANDS_TABLE = process.env.COMMANDS_TABLE!;
 const JOURNEYS_TABLE = process.env.JOURNEYS_TABLE!;
+const DEVICE_ALIASES_TABLE = process.env.DEVICE_ALIASES_TABLE!;
 
 interface ActivityItem {
   id: string;
@@ -52,32 +53,23 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     const hours = parseIntParam(queryParams.hours, 24, 168); // max 168h = 1 week
     const limit = parseIntParam(queryParams.limit, 50, 500);
 
-    // Alerts, commands, journeys, and the device list do not depend on each
-    // other. Telemetry queries need the device uids from that list.
-    const [alerts, commands, journeys, devices] = await Promise.all([
+    // Alerts, commands, journeys, devices, and aliases do not depend on each
+    // other. Telemetry queries need the uids from the device and alias scans.
+    const [alerts, commands, journeys, devices, aliases] = await Promise.all([
       getRecentAlerts(hours, limit),
       getRecentCommands(hours, limit),
       getRecentJourneys(hours, limit),
       getDevices(),
+      getDeviceAliases(),
     ]);
 
-    const deviceUids: string[] = [];
-    for (const device of devices) {
-      if (typeof device.device_uid === 'string' && device.device_uid.length > 0) {
-        deviceUids.push(device.device_uid);
-      }
-    }
+    const deviceUids = telemetryDeviceUids(devices, aliases);
+    const deviceNames = deviceNamesByUid(devices, aliases);
 
     const [healthEvents, modeChanges] = await Promise.all([
       getRecentTelemetryEvents(deviceUids, 'health', hours, limit),
       getRecentTelemetryEvents(deviceUids, 'mode_change', hours, limit),
     ]);
-
-    // Create device name lookup
-    const deviceNames: Record<string, string> = {};
-    for (const device of devices) {
-      deviceNames[device.device_uid] = device.name || device.serial_number || device.device_uid;
-    }
 
     // Transform alerts to activity items
     const alertActivities: ActivityItem[] = alerts.map((alert) => ({
@@ -240,9 +232,11 @@ const TELEMETRY_ATTRIBUTES = {
  * Newest `limit` health or mode_change rows per device, from event-type-index.
  *
  * Ingest writes the sort key with an unpadded millisecond suffix
- * (`health#<ms>`, `mode_change#<ms>`). Epoch millis stay 13 digits, so a
- * lexical BETWEEN matches numeric time. ScanIndexForward false makes the
- * first page the newest rows; a short page is followed via LastEvaluatedKey.
+ * (`health#<ms>`, `mode_change#<ms>`), using Notehub `when` * 1000. The
+ * upper bound is `${dataType}#~` because `~` sorts after every digit, so a
+ * note stamped ahead of this clock stays in range. The lower bound is the
+ * cutoff. ScanIndexForward false makes the first page the newest rows; a
+ * short page is followed via LastEvaluatedKey.
  * Taking the newest `limit` per device is enough for the global top `limit`:
  * a row older than that cannot outrank `limit` newer rows from the same device.
  */
@@ -254,10 +248,9 @@ async function getRecentTelemetryEvents(
 ): Promise<Record<string, any>[]> {
   if (deviceUids.length === 0 || limit <= 0) return [];
 
-  const now = Date.now();
-  const cutoffTime = now - hours * 60 * 60 * 1000;
+  const cutoffTime = Date.now() - hours * 60 * 60 * 1000;
   const cutoffKey = `${dataType}#${cutoffTime}`;
-  const endKey = `${dataType}#${now}`;
+  const endKey = `${dataType}#~`;
   const attributes = TELEMETRY_ATTRIBUTES[dataType];
 
   const perDevice = await mapWithConcurrency(
@@ -427,6 +420,70 @@ async function getDevices(): Promise<any[]> {
   }
 
   return allItems;
+}
+
+async function getDeviceAliases(): Promise<any[]> {
+  const allItems: any[] = [];
+  let lastEvaluatedKey: Record<string, any> | undefined;
+  const seenKeys = new Set<string>();
+
+  for (;;) {
+    const result = await docClient.send(new ScanCommand({
+      TableName: DEVICE_ALIASES_TABLE,
+      ProjectionExpression: 'serial_number, device_uid, previous_device_uids',
+      ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
+    }));
+    allItems.push(...(result.Items || []));
+
+    if (!result.LastEvaluatedKey) break;
+    const key = JSON.stringify(result.LastEvaluatedKey);
+    if (seenKeys.has(key)) break;
+    seenKeys.add(key);
+    lastEvaluatedKey = result.LastEvaluatedKey;
+  }
+
+  return allItems;
+}
+
+function addUid(uids: Set<string>, uid: unknown): void {
+  if (typeof uid === 'string' && uid.length > 0) uids.add(uid);
+}
+
+function telemetryDeviceUids(devices: any[], aliases: any[]): string[] {
+  const uids = new Set<string>();
+  for (const device of devices) addUid(uids, device.device_uid);
+  for (const alias of aliases) {
+    addUid(uids, alias.device_uid);
+    if (!Array.isArray(alias.previous_device_uids)) continue;
+    for (const uid of alias.previous_device_uids) addUid(uids, uid);
+  }
+  return [...uids];
+}
+
+function deviceNamesByUid(devices: any[], aliases: any[]): Record<string, string> {
+  const names: Record<string, string> = {};
+  for (const device of devices) {
+    if (typeof device.device_uid !== 'string' || device.device_uid.length === 0) continue;
+    names[device.device_uid] = device.name || device.serial_number || device.device_uid;
+  }
+
+  for (const alias of aliases) {
+    const currentUid = typeof alias.device_uid === 'string' ? alias.device_uid : '';
+    const serial = typeof alias.serial_number === 'string' ? alias.serial_number : '';
+    // A merged-away uid has no device row. Use the surviving device's name,
+    // then the alias serial number.
+    const currentName = (currentUid && names[currentUid]) || serial;
+    if (!currentName) continue;
+    if (currentUid && !names[currentUid]) names[currentUid] = currentName;
+    if (!Array.isArray(alias.previous_device_uids)) continue;
+    for (const uid of alias.previous_device_uids) {
+      if (typeof uid === 'string' && uid.length > 0 && !names[uid]) {
+        names[uid] = currentName;
+      }
+    }
+  }
+
+  return names;
 }
 
 function formatAlertMessage(alert: any): string {

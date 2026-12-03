@@ -445,7 +445,7 @@ describe('Activity Feed API Lambda', () => {
               'device_uid = :device_uid AND event_type_timestamp BETWEEN :start AND :end'
             );
             expect(query.ExpressionAttributeValues[':start']).toBe(`${type}#${cutoff}`);
-            expect(query.ExpressionAttributeValues[':end']).toBe(`${type}#${NOW}`);
+            expect(query.ExpressionAttributeValues[':end']).toBe(`${type}#~`);
             // Ingest writes unpadded ms. A padded key would not match this.
             expect(String(query.ExpressionAttributeValues[':start'])).not.toMatch(/#0\d/);
             expect(query.ScanIndexForward).toBe(false);
@@ -475,6 +475,119 @@ describe('Activity Feed API Lambda', () => {
         vi.useRealTimers();
       }
     });
+
+    it('returns a health event stamped 5s ahead of the Lambda clock', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(NOW);
+      try {
+        const futureTs = NOW + 5000;
+        setupDdbMock({
+          devices: [{ device_uid: 'dev:1', name: 'One', serial_number: 's1' }],
+          health: [{
+            device_uid: 'dev:1',
+            timestamp: futureTs,
+            method: 'boot',
+            text: 'ahead',
+            voltage: 3.9,
+          }],
+        });
+
+        const result = await handler(makeEvent());
+        expect(result.statusCode).toBe(200);
+        const body = JSON.parse(result.body);
+        const health = body.activities.filter((activity: any) => activity.type === 'health');
+        expect(health).toHaveLength(1);
+        expect(health[0]).toMatchObject({
+          device_uid: 'dev:1',
+          device_name: 'One',
+          message: 'Device booted: ahead',
+          timestamp: new Date(futureTs).toISOString(),
+          data: { method: 'boot', voltage: 3.9 },
+        });
+
+        const healthQuery = telemetryQueries().find((query) =>
+          String(query.ExpressionAttributeValues[':start']).startsWith('health#')
+        );
+        expect(healthQuery?.ExpressionAttributeValues[':end']).toBe('health#~');
+        expect(healthQuery?.ExpressionAttributeValues[':start']).toBe(`health#${NOW - 24 * 60 * 60 * 1000}`);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('returns health for a merged-away uid under the current device name', async () => {
+      let devicesStarted!: () => void;
+      let aliasesStarted!: () => void;
+      const devicesGate = new Promise<void>((resolve) => { devicesStarted = resolve; });
+      const aliasesGate = new Promise<void>((resolve) => { aliasesStarted = resolve; });
+
+      ddbMock.on(ScanCommand).callsFake(async (input) => {
+        if (input.TableName === 'test-devices') {
+          devicesStarted();
+          await aliasesGate;
+          return {
+            Items: [{ device_uid: 'dev:new', name: 'Songbird Alpha', serial_number: 'songbird01-bds' }],
+          };
+        }
+        if (input.TableName === 'test-device-aliases') {
+          expect(input.ProjectionExpression).toBe('serial_number, device_uid, previous_device_uids');
+          if (!input.ExclusiveStartKey) {
+            aliasesStarted();
+            await devicesGate;
+            return {
+              Items: [{ serial_number: 'other', device_uid: 'dev:other' }],
+              LastEvaluatedKey: { serial_number: 'other' },
+            };
+          }
+          expect(input.ExclusiveStartKey).toEqual({ serial_number: 'other' });
+          return {
+            Items: [{
+              serial_number: 'songbird01-bds',
+              device_uid: 'dev:new',
+              previous_device_uids: ['dev:old'],
+            }],
+          };
+        }
+        return { Items: [] };
+      });
+      ddbMock.on(QueryCommand).callsFake((input) => {
+        const uid = input.ExpressionAttributeValues?.[':device_uid'];
+        const start = String(input.ExpressionAttributeValues?.[':start'] ?? '');
+        if (uid === 'dev:old' && start.startsWith('health#')) {
+          return {
+            Items: [{
+              device_uid: 'dev:old',
+              timestamp: NOW - 1000,
+              method: 'boot',
+              text: 'from retired card',
+            }],
+          };
+        }
+        return { Items: [] };
+      });
+
+      const result = await handler(makeEvent());
+      expect(result.statusCode).toBe(200);
+      const body = JSON.parse(result.body);
+      const health = body.activities.find((activity: any) => activity.type === 'health');
+      expect(health).toMatchObject({
+        device_uid: 'dev:old',
+        device_name: 'Songbird Alpha',
+        message: 'Device booted: from retired card',
+      });
+
+      const queriesFor = (uid: string) => telemetryQueries().filter((query) =>
+        query.ExpressionAttributeValues[':device_uid'] === uid
+      );
+      expect(queriesFor('dev:old')).toHaveLength(2);
+      expect(queriesFor('dev:new')).toHaveLength(2);
+      expect(telemetryScans()).toHaveLength(0);
+
+      const aliasScans = ddbMock.commandCalls(ScanCommand)
+        .filter((call) => call.args[0].input.TableName === 'test-device-aliases');
+      expect(aliasScans).toHaveLength(2);
+      expect(aliasScans[1].args[0].input.ExclusiveStartKey).toEqual({ serial_number: 'other' });
+    }, 2000);
 
     it('paginates the device list and queries telemetry only after every uid is known', async () => {
       const calls: string[] = [];
