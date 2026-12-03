@@ -39,4 +39,24 @@ describe('deviceConnectionState', () => {
     expect(deviceConnectionState({ status: 'offline', now: NOW })).toBe('offline');
     expect(deviceConnectionState({ status: 'unknown', now: NOW })).toBe('offline');
   });
+
+  it('treats epoch seconds and milliseconds as the same last_seen instant', () => {
+    const seenSeconds = Math.floor((NOW - 10 * 60 * 1000) / 1000);
+    expect(deviceConnectionState({ lastSeen: seenSeconds, status: 'offline', now: NOW })).toBe('connected');
+    expect(deviceConnectionState({ lastSeen: seenSeconds * 1000, status: 'offline', now: NOW })).toBe('connected');
+    expect(deviceConnectionState({ lastSeen: String(seenSeconds), status: 'offline', now: NOW })).toBe('connected');
+  });
+
+  it('is offline for zero or a small last_seen even when status is online', () => {
+    expect(deviceConnectionState({ lastSeen: 0, status: 'online', now: NOW })).toBe('offline');
+    expect(deviceConnectionState({ lastSeen: '0', status: 'online', now: NOW })).toBe('offline');
+    expect(deviceConnectionState({ lastSeen: 60, status: 'online', now: NOW })).toBe('offline');
+    expect(deviceConnectionState({ lastSeen: null, status: 'online', now: NOW })).toBe('connected');
+  });
+
+  it('treats a future last_seen inside the window as connected in either unit', () => {
+    const futureSeconds = Math.floor(NOW / 1000) + 5 * 60;
+    expect(deviceConnectionState({ lastSeen: futureSeconds, status: 'offline', now: NOW })).toBe('connected');
+    expect(deviceConnectionState({ lastSeen: futureSeconds * 1000, status: 'offline', now: NOW })).toBe('connected');
+  });
 });

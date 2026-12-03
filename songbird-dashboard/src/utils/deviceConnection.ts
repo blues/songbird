@@ -10,27 +10,12 @@
  */
 
 import type { DeviceStatus } from '@/types';
+import { toEpochMs } from '@/utils/epoch';
 
 /** Online if seen strictly within this window. Matches api-devices. */
 export const DEVICE_ONLINE_THRESHOLD_MS = 15 * 60 * 1000;
 
-const EPOCH_MS_THRESHOLD = 1e11;
-
 export type DeviceConnection = 'connected' | 'offline';
-
-function lastSeenToMs(lastSeen: string | number): number | null {
-  if (typeof lastSeen === 'number') {
-    if (!Number.isFinite(lastSeen)) return null;
-    return Math.abs(lastSeen) < EPOCH_MS_THRESHOLD ? lastSeen * 1000 : lastSeen;
-  }
-  const trimmed = lastSeen.trim();
-  if (trimmed === '') return null;
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-    return lastSeenToMs(Number(trimmed));
-  }
-  const parsed = Date.parse(trimmed);
-  return Number.isNaN(parsed) ? null : parsed;
-}
 
 export function deviceConnectionState(input: {
   status?: DeviceStatus | string | null;
@@ -40,7 +25,7 @@ export function deviceConnectionState(input: {
   const now = input.now ?? Date.now();
 
   if (input.lastSeen != null && input.lastSeen !== '') {
-    const seenMs = lastSeenToMs(input.lastSeen);
+    const seenMs = toEpochMs(input.lastSeen);
     if (seenMs != null) {
       return now - seenMs < DEVICE_ONLINE_THRESHOLD_MS ? 'connected' : 'offline';
     }

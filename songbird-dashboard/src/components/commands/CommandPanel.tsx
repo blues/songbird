@@ -26,6 +26,7 @@ import { useCanUnlockDevice } from '@/hooks/useAuth';
 import { useToast } from '@/components/ui/use-toast';
 import { formatRelativeTime } from '@/utils/formatters';
 import { deviceConnectionState } from '@/utils/deviceConnection';
+import { toEpochMs } from '@/utils/epoch';
 import type { Command, DeviceStatus } from '@/types';
 import type { UnlockType } from '@/api/commands';
 
@@ -75,6 +76,10 @@ export function CommandPanel({
   const isLocked = transitLocked || demoLocked;
   const connected =
     deviceConnectionState({ status: connectionStatus, lastSeen }) === 'connected';
+  // Normalise seconds vs milliseconds before display. formatRelativeTime
+  // treats a numeric string as milliseconds, which would render epoch seconds
+  // as 1970 while the threshold above already scaled them.
+  const seenMs = lastSeen != null && lastSeen !== '' ? toEpochMs(lastSeen) : null;
 
   const isLoading =
     pingMutation.isPending ||
@@ -136,7 +141,7 @@ export function CommandPanel({
             </span>
             {!connected && (
               <span className="text-sm text-muted-foreground">
-                Last seen {lastSeen ? formatRelativeTime(lastSeen) : 'unknown'}
+                Last seen {lastSeen ? formatRelativeTime(seenMs ?? lastSeen) : 'unknown'}
               </span>
             )}
           </div>

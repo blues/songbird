@@ -20,7 +20,7 @@
  * "In progress".
  */
 
-const EPOCH_MS_THRESHOLD = 1e11;
+import { toEpochMs } from '@/utils/epoch';
 
 export interface JourneyDurationInput {
   startTime?: string | number | null;
@@ -29,29 +29,24 @@ export interface JourneyDurationInput {
   pointTimes?: Array<string | number | null | undefined>;
 }
 
-/** Epoch milliseconds. Numeric values below 1e11 are Unix seconds. */
-export function toEpochMs(value: string | number | null | undefined): number | null {
-  if (value == null || value === '') return null;
+/**
+ * Instants before 2000 are not Songbird journeys. Zero and small numbers
+ * (unix seconds near the epoch, or a stray count) would otherwise become the
+ * minimum and paint a multi-decade duration. The unit conversion itself stays
+ * in `toEpochMs`; this only decides which instants belong in a span.
+ */
+const EARLIEST_JOURNEY_MS = Date.UTC(2000, 0, 1);
 
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return null;
-    return Math.abs(value) < EPOCH_MS_THRESHOLD ? value * 1000 : value;
-  }
-
-  const trimmed = value.trim();
-  if (trimmed === '') return null;
-  if (/^-?\d+(\.\d+)?$/.test(trimmed)) {
-    return toEpochMs(Number(trimmed));
-  }
-
-  const parsed = Date.parse(trimmed);
-  return Number.isNaN(parsed) ? null : parsed;
+function plausibleMs(value: string | number | null | undefined): number | null {
+  const ms = toEpochMs(value);
+  if (ms == null || ms < EARLIEST_JOURNEY_MS) return null;
+  return ms;
 }
 
 function finiteTimes(values: Array<string | number | null | undefined>): number[] {
   const times: number[] = [];
   for (const value of values) {
-    const ms = toEpochMs(value);
+    const ms = plausibleMs(value);
     if (ms != null) times.push(ms);
   }
   return times;
@@ -79,7 +74,8 @@ export function formatJourneyDuration(input: JourneyDurationInput): string {
   const times = pointTimes.length > 0 ? pointTimes : recordTimes;
 
   // No finish marker and no points yet: the trip has not closed.
-  if (pointTimes.length === 0 && toEpochMs(input.endTime) == null) {
+  // A zero or pre-2000 end is not a finish time.
+  if (pointTimes.length === 0 && plausibleMs(input.endTime) == null) {
     return 'In progress';
   }
 

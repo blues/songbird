@@ -112,6 +112,29 @@ describe('useJourneyTimeframeSeries', () => {
     expect(result.current).toEqual([early, later]);
   });
 
+  it('keeps points when end_time is earlier than start_time', () => {
+    const series = [
+      point('2025-06-01T10:00:00.000Z', 1),
+      point('2025-06-01T10:01:00.000Z', 2),
+      point('2025-06-01T10:02:00.000Z', 3),
+      point('2025-06-01T10:05:00.000Z', 4),
+    ];
+    const journey: JourneyTimeWindow = {
+      start_time: '2025-06-01T10:02:00.000Z',
+      end_time: '2025-06-01T10:00:00.000Z',
+    };
+    const { result } = renderHook(() => useJourneyTimeframeSeries(series, true, journey));
+    expect(result.current.map((entry) => entry.id)).toEqual([1, 2, 3]);
+  });
+
+  it('does not swap an open journey whose start is still in the future', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2025-06-01T10:00:00.000Z'));
+    const series = [point('2025-06-01T09:59:00.000Z', 1), point('2025-06-01T10:30:00.000Z', 2)];
+    const journey: JourneyTimeWindow = { start_time: '2025-06-01T10:30:00.000Z' };
+    const { result } = renderHook(() => useJourneyTimeframeSeries(series, true, journey));
+    expect(result.current).toEqual([]);
+  });
+
   it('rescans when the journey changes and returns the original series when viewing stops', () => {
     const series = [point(INSIDE, 1), point(AFTER_CLOSED, 2)];
     const closed: JourneyTimeWindow = { start_time: START, end_time: ON_END };

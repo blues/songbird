@@ -74,4 +74,43 @@ describe('formatJourneyDuration', () => {
       })
     ).toBe('In progress');
   });
+
+  it('ignores null, zero, and near-epoch timestamps instead of spanning back to 1970', () => {
+    expect(
+      formatJourneyDuration({
+        status: 'completed',
+        startTime: '2025-06-01T10:00:00.000Z',
+        endTime: 0,
+        pointTimes: [null, undefined, '0', 60, '1970-01-01T00:01:00.000Z'],
+      })
+    ).toBe('In progress');
+
+    expect(
+      formatJourneyDuration({
+        status: 'completed',
+        startTime: '2025-06-01T10:00:00.000Z',
+        endTime: '2025-06-01T10:02:00.000Z',
+        pointTimes: [0, 60, null, '1970-01-01T00:01:00.000Z', '2025-06-01T10:00:00.000Z', '2025-06-01T10:02:00.000Z'],
+      })
+    ).toBe('2m');
+  });
+
+  it('accepts a future instant in seconds or milliseconds', () => {
+    const startSeconds = 4_102_444_800; // 2100-01-01T00:00:00.000Z
+    const endMs = startSeconds * 1000 + 2 * 60 * 60 * 1000 + 30 * 60 * 1000;
+    expect(
+      formatJourneyDuration({
+        status: 'completed',
+        startTime: startSeconds,
+        endTime: endMs,
+      })
+    ).toBe('2h 30m');
+    expect(
+      formatJourneyDuration({
+        status: 'completed',
+        startTime: '2100-01-01T00:00:00.000Z',
+        endTime: '2100-01-01T02:30:00.000Z',
+      })
+    ).toBe('2h 30m');
+  });
 });
