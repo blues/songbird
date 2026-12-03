@@ -218,6 +218,7 @@ function installIdempotencyStore(options?: {
   initial?: Record<string, any> | null;
   failComplete?: boolean;
   failDelete?: boolean;
+  onDataUpdate?: (input: any) => unknown;
 }) {
   const items = new Map<string, Record<string, any>>();
   if (options?.initial?.event_id) {
@@ -250,6 +251,9 @@ function installIdempotencyStore(options?: {
 
   ddbMock.on(UpdateCommand).callsFake((input: any) => {
     if (input.TableName !== process.env.IDEMPOTENCY_TABLE) {
+      if (options?.onDataUpdate) {
+        return options.onDataUpdate(input);
+      }
       return Promise.resolve({});
     }
     if (options?.failComplete) {
@@ -718,6 +722,236 @@ describe('handler - _track.qo events (GPS tracking)', () => {
       c => c.args[0].input.Item?.type === 'gps_no_sat'
     );
     expect(alertRecord).toBeDefined();
+  });
+});
+
+describe('handler - journey time monotonicity', () => {
+  // Journey rows store Unix milliseconds. where_when and the journey id are seconds.
+  const journeyId = 1700000000;
+  const startSeedMs = journeyId * 1000;
+
+  function trackPoint(options: {
+    eventId: string;
+    jcount: number;
+    whereWhen: number;
+    distance?: number;
+  }) {
+    return makeEvent(makeNotehubEvent({
+      event: options.eventId,
+      file: '_track.qo',
+      when: 1700000300,
+      where_when: options.whereWhen,
+      body: {
+        journey: journeyId,
+        jcount: options.jcount,
+        velocity: 10,
+        distance: options.distance ?? 0,
+      },
+    }));
+  }
+
+  function journeyUpdates() {
+    return ddbMock.commandCalls(UpdateCommand).filter(
+      (call) => call.args[0].input.TableName === process.env.JOURNEYS_TABLE
+    );
+  }
+
+  it('does not move end_time backward when an earlier point arrives later', async () => {
+    const laterMs = 1700000200 * 1000;
+    const earlierMs = 1700000050 * 1000;
+    let storedEnd: number | undefined;
+
+    ddbMock.on(UpdateCommand).callsFake(async (input) => {
+      if (input.TableName !== process.env.JOURNEYS_TABLE) {
+        return {};
+      }
+      const values = input.ExpressionAttributeValues ?? {};
+      const condition = input.ConditionExpression ?? '';
+      if (condition.includes('#end_time')) {
+        const next = values[':t'];
+        // attribute_not_exists(end_time) OR end_time < :t
+        if (storedEnd !== undefined && !(storedEnd < next)) {
+          return Promise.reject(conditionalCheckFailed());
+        }
+        storedEnd = next;
+        return {};
+      }
+      // The pre-fix upsert assigned end_time unconditionally.
+      if (values[':end_time'] !== undefined) {
+        storedEnd = values[':end_time'];
+      }
+      return {};
+    });
+
+    const later = await handler(trackPoint({
+      eventId: 'evt-later',
+      jcount: 4,
+      whereWhen: 1700000200,
+    }));
+    expect(later.statusCode).toBe(200);
+    expect(storedEnd).toBe(laterMs);
+
+    const earlier = await handler(trackPoint({
+      eventId: 'evt-earlier',
+      jcount: 7,
+      whereWhen: 1700000050,
+      distance: 12.5,
+    }));
+    expect(earlier.statusCode).toBe(200);
+    expect(storedEnd).toBe(laterMs);
+
+    const backwardWrites = journeyUpdates().filter((call) => {
+      const values = call.args[0].input.ExpressionAttributeValues ?? {};
+      return values[':t'] === earlierMs || values[':end_time'] === earlierMs;
+    });
+    expect(backwardWrites.length).toBeGreaterThan(0);
+    for (const call of backwardWrites) {
+      expect(call.args[0].input.ConditionExpression).toBe(
+        'attribute_not_exists(#end_time) OR #end_time < :t'
+      );
+      expect(call.args[0].input.ExpressionAttributeValues?.[':t']).toBe(earlierMs);
+    }
+
+    const pointUpdate = journeyUpdates().find(
+      (call) => call.args[0].input.ExpressionAttributeValues?.[':point_count'] === 7
+    );
+    expect(pointUpdate).toBeDefined();
+    expect(pointUpdate!.args[0].input.ConditionExpression).toBeUndefined();
+    expect(pointUpdate!.args[0].input.UpdateExpression).not.toContain('#end_time');
+    expect(pointUpdate!.args[0].input.UpdateExpression).toContain('#total_distance');
+    expect(pointUpdate!.args[0].input.ExpressionAttributeValues?.[':distance']).toBe(12.5);
+  });
+
+  it('extends start_time backward for an earlier point and does not move it forward', async () => {
+    const earlierMs = 1699999900 * 1000;
+    const laterMs = 1700000500 * 1000;
+
+    const earlier = await handler(trackPoint({
+      eventId: 'evt-start-earlier',
+      jcount: 1,
+      whereWhen: 1699999900,
+    }));
+    expect(earlier.statusCode).toBe(200);
+
+    const retreat = journeyUpdates().find((call) =>
+      (call.args[0].input.ConditionExpression ?? '').includes('#start_time')
+    );
+    expect(retreat).toBeDefined();
+    expect(retreat!.args[0].input.ConditionExpression).toBe(
+      'attribute_not_exists(#start_time) OR #start_time > :t'
+    );
+    expect(retreat!.args[0].input.ExpressionAttributeValues?.[':t']).toBe(earlierMs);
+
+    const seed = journeyUpdates().find((call) =>
+      (call.args[0].input.UpdateExpression ?? '').includes('if_not_exists(#start_time')
+    );
+    expect(seed!.args[0].input.ExpressionAttributeValues?.[':start_time']).toBe(startSeedMs);
+
+    ddbMock.resetHistory();
+
+    const later = await handler(trackPoint({
+      eventId: 'evt-start-later',
+      jcount: 2,
+      whereWhen: 1700000500,
+    }));
+    expect(later.statusCode).toBe(200);
+
+    for (const call of journeyUpdates()) {
+      const input = call.args[0].input;
+      const condition = input.ConditionExpression ?? '';
+      expect(condition).not.toContain('#start_time');
+      if (input.ExpressionAttributeValues?.[':start_time'] !== undefined) {
+        expect(input.ExpressionAttributeValues[':start_time']).toBe(startSeedMs);
+      }
+      if (input.ExpressionAttributeValues?.[':t'] !== undefined) {
+        expect(input.ExpressionAttributeValues[':t']).toBe(laterMs);
+        expect(condition).toBe('attribute_not_exists(#end_time) OR #end_time < :t');
+      }
+    }
+  });
+
+  it('sets end_time on the first write when the attribute is missing', async () => {
+    const whereWhen = 1700000100;
+    const result = await handler(trackPoint({
+      eventId: 'evt-first',
+      jcount: 1,
+      whereWhen,
+    }));
+    expect(result.statusCode).toBe(200);
+
+    const endUpdate = journeyUpdates().find((call) =>
+      (call.args[0].input.ConditionExpression ?? '').includes('#end_time')
+    );
+    expect(endUpdate).toBeDefined();
+    expect(endUpdate!.args[0].input.UpdateExpression).toBe('SET #end_time = :t');
+    expect(endUpdate!.args[0].input.ConditionExpression).toBe(
+      'attribute_not_exists(#end_time) OR #end_time < :t'
+    );
+    // Milliseconds, matching start_time (journey id × 1000) and telemetry rows.
+    expect(endUpdate!.args[0].input.ExpressionAttributeValues?.[':t']).toBe(whereWhen * 1000);
+    expect(endUpdate!.args[0].input.ExpressionAttributeValues?.[':t']).not.toBe(whereWhen);
+
+    const stats = journeyUpdates().find((call) =>
+      (call.args[0].input.UpdateExpression ?? '').includes('#point_count')
+    );
+    expect(stats!.args[0].input.UpdateExpression).not.toContain('#end_time');
+    expect(stats!.args[0].input.ExpressionAttributeValues?.[':end_time']).toBeUndefined();
+  });
+
+  it('completes the claim when the end_time condition fails', async () => {
+    const eventId = 'evt-end-condition';
+    const items = installIdempotencyStore({
+      onDataUpdate: (input) => {
+        if (
+          input.TableName === process.env.JOURNEYS_TABLE &&
+          String(input.ConditionExpression ?? '').includes('#end_time')
+        ) {
+          return Promise.reject(conditionalCheckFailed());
+        }
+        return Promise.resolve({});
+      },
+    });
+
+    const result = await handler(trackPoint({
+      eventId,
+      jcount: 3,
+      whereWhen: 1700000100,
+    }));
+
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ok');
+    expect(items.get(eventId)?.status).toBe('complete');
+    const releases = ddbMock.commandCalls(DeleteCommand).filter(
+      (call) => call.args[0].input.TableName === process.env.IDEMPOTENCY_TABLE
+    );
+    expect(releases).toHaveLength(0);
+  });
+
+  it('releases the claim and returns 500 when a journey timestamp update fails', async () => {
+    const eventId = 'evt-end-throttle';
+    const items = installIdempotencyStore({
+      onDataUpdate: (input) => {
+        if (
+          input.TableName === process.env.JOURNEYS_TABLE &&
+          String(input.ConditionExpression ?? '').includes('#end_time')
+        ) {
+          const error = new Error('provisioned throughput exceeded');
+          error.name = 'ProvisionedThroughputExceededException';
+          return Promise.reject(error);
+        }
+        return Promise.resolve({});
+      },
+    });
+
+    const result = await handler(trackPoint({
+      eventId,
+      jcount: 3,
+      whereWhen: 1700000100,
+    }));
+
+    expect(result.statusCode).toBe(500);
+    expect(JSON.parse(result.body).error).toBe('Internal server error');
+    expect(items.has(eventId)).toBe(false);
   });
 });
 

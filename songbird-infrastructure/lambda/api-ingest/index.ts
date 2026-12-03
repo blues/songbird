@@ -1786,11 +1786,69 @@ async function writeTrackingEvent(event: SongbirdEvent): Promise<void> {
   console.log(`Wrote tracking event for ${event.device_uid} (journey: ${event.body.journey}, jcount: ${event.body.jcount})`);
 }
 
+function isConditionalCheckFailed(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { name?: string }).name === 'ConditionalCheckFailedException'
+  );
+}
+
+/**
+ * Set one journey timestamp only when it moves in the allowed direction.
+ *
+ * Stored journey times are Unix milliseconds. `comparison` is `<` for
+ * end_time (only forward) and `>` for start_time (only backward).
+ * ConditionalCheckFailedException is a no-op: the point is out of order,
+ * the rest of the upsert still runs, and the handler still acks the event
+ * so Notehub does not retry it.
+ */
+async function updateJourneyTimestamp(
+  deviceUid: string,
+  journeyId: number,
+  alias: '#end_time' | '#start_time',
+  attribute: 'end_time' | 'start_time',
+  timestampMs: number,
+  comparison: '<' | '>'
+): Promise<void> {
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: JOURNEYS_TABLE,
+      Key: {
+        device_uid: deviceUid,
+        journey_id: journeyId,
+      },
+      UpdateExpression: `SET ${alias} = :t`,
+      ConditionExpression: `attribute_not_exists(${alias}) OR ${alias} ${comparison} :t`,
+      ExpressionAttributeNames: {
+        [alias]: attribute,
+      },
+      ExpressionAttributeValues: {
+        ':t': timestampMs,
+      },
+    }));
+  } catch (error) {
+    if (isConditionalCheckFailed(error)) {
+      return;
+    }
+    throw error;
+  }
+}
+
 /**
  * Upsert journey record
  * - Creates new journey when jcount === 1
- * - Updates existing journey with new end_time and point_count
+ * - Updates point_count and distance on every point (unconditional)
+ * - Moves end_time forward only. _track.qo uses where_when, which can
+ *   arrive out of order or earlier than the journey id.
+ * - Moves start_time backward when a point is earlier than the journey-id
+ *   seed. Later points do not move it forward.
  * - Marks previous journey as completed when a new one starts
+ *
+ * Times are Unix milliseconds: start is seeded from journey_id * 1000
+ * (device clock when transit started) and end_time is where_when * 1000.
+ * The monotonic updates run before the distance update so a retry after a
+ * failed distance write does not apply the same point's timestamp twice.
  */
 async function upsertJourney(event: SongbirdEvent): Promise<void> {
   const journeyId = event.body.journey;
@@ -1803,17 +1861,43 @@ async function upsertJourney(event: SongbirdEvent): Promise<void> {
 
   const now = Date.now();
   const ttl = Math.floor(Date.now() / 1000) + TTL_SECONDS;
+  // event.timestamp is Unix seconds (where_when for _track.qo). Rows store ms.
   const timestampMs = event.timestamp * 1000;
+  const startSeedMs = journeyId * 1000;
 
   // If this is the first point of a new journey, mark previous journey as completed
   if (jcount === 1) {
     await markPreviousJourneyCompleted(event.device_uid, journeyId);
   }
 
+  await updateJourneyTimestamp(
+    event.device_uid,
+    journeyId,
+    '#end_time',
+    'end_time',
+    timestampMs,
+    '<'
+  );
+
+  // The seed is the journey id, not the GPS fix. Only an earlier fix extends
+  // the window. A point at or after the seed cannot be a new minimum, because
+  // start_time is never moved forward from that seed.
+  if (timestampMs < startSeedMs) {
+    await updateJourneyTimestamp(
+      event.device_uid,
+      journeyId,
+      '#start_time',
+      'start_time',
+      timestampMs,
+      '>'
+    );
+  }
+
   // Calculate cumulative distance
   const distance = event.body.distance || 0;
 
-  // Upsert journey record
+  // Point count and distance stay unconditional. end_time is not in this
+  // update — a late point must not overwrite a later end_time.
   const command = new UpdateCommand({
     TableName: JOURNEYS_TABLE,
     Key: {
@@ -1823,7 +1907,6 @@ async function upsertJourney(event: SongbirdEvent): Promise<void> {
     UpdateExpression: `
       SET #status = :status,
           #start_time = if_not_exists(#start_time, :start_time),
-          #end_time = :end_time,
           #point_count = :point_count,
           #total_distance = if_not_exists(#total_distance, :zero) + :distance,
           #ttl = :ttl,
@@ -1832,7 +1915,6 @@ async function upsertJourney(event: SongbirdEvent): Promise<void> {
     ExpressionAttributeNames: {
       '#status': 'status',
       '#start_time': 'start_time',
-      '#end_time': 'end_time',
       '#point_count': 'point_count',
       '#total_distance': 'total_distance',
       '#ttl': 'ttl',
@@ -1840,8 +1922,7 @@ async function upsertJourney(event: SongbirdEvent): Promise<void> {
     },
     ExpressionAttributeValues: {
       ':status': 'active',
-      ':start_time': journeyId * 1000, // Convert to milliseconds
-      ':end_time': timestampMs,
+      ':start_time': startSeedMs,
       ':point_count': jcount,
       ':distance': distance,
       ':zero': 0,
