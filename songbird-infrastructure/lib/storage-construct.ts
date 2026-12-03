@@ -96,6 +96,28 @@ export class StorageConstruct extends Construct {
       projectionType: dynamodb.ProjectionType.ALL,
     });
 
+    // GSI for querying devices assigned to a specific user (by email).
+    // Replaces a full-table Scan with FilterExpression on `assigned_to`,
+    // which is run on every user listing (once per user) and on each
+    // device (re)assignment.
+    //
+    // Hash-only on assigned_to. A last_seen sort key would make the index
+    // sparse: DynamoDB omits any item that lacks a key attribute, so a
+    // device with assigned_to but no last_seen would disappear from the
+    // query. The caller never sorts or filters on last_seen.
+    //
+    // KEYS_ONLY is enough. getDevicesAssignedToUser reads only device_uid,
+    // and device_uid is the table primary key, which every index projects.
+    // ALL would copy every device attribute into the index for no reader.
+    this.devicesTable.addGlobalSecondaryIndex({
+      indexName: 'assigned-to-index',
+      partitionKey: {
+        name: 'assigned_to',
+        type: dynamodb.AttributeType.STRING,
+      },
+      projectionType: dynamodb.ProjectionType.KEYS_ONLY,
+    });
+
     // ==========================================================================
     // DynamoDB Table for Telemetry Data
     // ==========================================================================

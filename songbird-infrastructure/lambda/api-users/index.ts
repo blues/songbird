@@ -21,7 +21,7 @@ import {
   type GroupType,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, UpdateCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, UpdateCommand, ScanCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
 import { safeStringify } from '../shared/utils';
 
@@ -31,6 +31,14 @@ const docClient = DynamoDBDocumentClient.from(dynamoClient);
 
 const USER_POOL_ID = process.env.USER_POOL_ID || '';
 const DEVICES_TABLE = process.env.DEVICES_TABLE || 'songbird-devices';
+const ASSIGNED_TO_INDEX = 'assigned-to-index';
+
+/**
+ * CloudFormation reports the stack update complete while a new GSI is still
+ * backfilling. Reset at the start of each invocation so the fallback below
+ * warns once per request, not once per user and not once per warm container.
+ */
+let loggedAssignedIndexFallback = false;
 
 const headers = {
   'Content-Type': 'application/json',
@@ -102,17 +110,102 @@ async function listUsers(): Promise<UserInfo[]> {
   return users;
 }
 
-async function getDevicesAssignedToUser(userEmail: string): Promise<string[]> {
-  const result = await docClient.send(new ScanCommand({
-    TableName: DEVICES_TABLE,
-    FilterExpression: 'assigned_to = :email',
-    ExpressionAttributeValues: {
-      ':email': userEmail,
-    },
-    ProjectionExpression: 'device_uid',
-  }));
+/**
+ * Query fails while assigned-to-index is missing or still backfilling.
+ * Other ValidationExceptions (bad expressions, etc.) must still throw.
+ *
+ * DynamoDB messages this covers:
+ * - "Cannot read from backfilling global secondary index: …"
+ * - index "not yet available" / "being created"
+ * - "The table does not have the specified index"
+ * ResourceNotFoundException is the missing-index (or missing-table) case.
+ */
+function isAssignedToIndexUnavailable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
 
-  return (result.Items || []).map((item: Record<string, unknown>) => item.device_uid as string);
+  if (error.name === 'ResourceNotFoundException') {
+    return true;
+  }
+
+  if (error.name !== 'ValidationException') return false;
+
+  return /backfill|not yet available|being created|does not have the specified index/i.test(
+    error.message,
+  );
+}
+
+function collectDeviceUids(items: Record<string, unknown>[] | undefined): string[] {
+  return (items || []).map((item) => item.device_uid as string);
+}
+
+async function queryDevicesAssignedToUser(userEmail: string): Promise<string[]> {
+  const deviceUids: string[] = [];
+  let lastEvaluatedKey: Record<string, any> | undefined;
+
+  do {
+    const result = await docClient.send(new QueryCommand({
+      TableName: DEVICES_TABLE,
+      IndexName: ASSIGNED_TO_INDEX,
+      KeyConditionExpression: 'assigned_to = :email',
+      ExpressionAttributeValues: {
+        ':email': userEmail,
+      },
+      ProjectionExpression: 'device_uid',
+      ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
+    }));
+
+    deviceUids.push(...collectDeviceUids(result.Items as Record<string, unknown>[] | undefined));
+    lastEvaluatedKey = result.LastEvaluatedKey;
+  } while (lastEvaluatedKey);
+
+  return deviceUids;
+}
+
+/**
+ * Previous full-table scan. Temporary: used only until assigned-to-index
+ * exists and has finished backfilling. Remove once the index is ACTIVE.
+ */
+async function scanDevicesAssignedToUser(userEmail: string): Promise<string[]> {
+  const deviceUids: string[] = [];
+  let lastEvaluatedKey: Record<string, any> | undefined;
+
+  do {
+    const result = await docClient.send(new ScanCommand({
+      TableName: DEVICES_TABLE,
+      FilterExpression: 'assigned_to = :email',
+      ExpressionAttributeValues: {
+        ':email': userEmail,
+      },
+      ProjectionExpression: 'device_uid',
+      ...(lastEvaluatedKey ? { ExclusiveStartKey: lastEvaluatedKey } : {}),
+    }));
+
+    deviceUids.push(...collectDeviceUids(result.Items as Record<string, unknown>[] | undefined));
+    lastEvaluatedKey = result.LastEvaluatedKey;
+  } while (lastEvaluatedKey);
+
+  return deviceUids;
+}
+
+async function getDevicesAssignedToUser(userEmail: string): Promise<string[]> {
+  try {
+    return await queryDevicesAssignedToUser(userEmail);
+  } catch (error) {
+    if (!isAssignedToIndexUnavailable(error)) {
+      throw error;
+    }
+
+    if (!loggedAssignedIndexFallback) {
+      loggedAssignedIndexFallback = true;
+      const name = error instanceof Error ? error.name : 'Error';
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn(
+        `assigned-to-index unavailable (${name}: ${message}); falling back to Scan on assigned_to`,
+      );
+    }
+
+    return scanDevicesAssignedToUser(userEmail);
+  }
 }
 
 async function assignDeviceToUser(deviceUid: string, userEmail: string, userName?: string): Promise<void> {
@@ -178,6 +271,7 @@ async function unassignDevicesFromUser(deviceUids: string[]): Promise<void> {
 }
 
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
+  loggedAssignedIndexFallback = false;
   console.log('Event:', safeStringify(event, 2));
 
   const method = event.requestContext.http.method;

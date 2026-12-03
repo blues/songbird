@@ -210,7 +210,7 @@ describe('StorageConstruct', () => {
     }
   });
 
-  it('devices table has fleet-index and status-index GSIs', () => {
+  it('devices table has fleet-index, status-index and assigned-to-index GSIs', () => {
     template.hasResourceProperties('AWS::DynamoDB::Table', {
       TableName: 'test-devices',
       GlobalSecondaryIndexes: Match.arrayWith([
@@ -227,6 +227,18 @@ describe('StorageConstruct', () => {
             { AttributeName: 'status', KeyType: 'HASH' },
             { AttributeName: 'last_seen', KeyType: 'RANGE' },
           ]),
+        }),
+        Match.objectLike({
+          IndexName: 'assigned-to-index',
+          // Hash-only: no last_seen RANGE key, so items with assigned_to
+          // but no last_seen are still indexed. KEYS_ONLY projects the
+          // table key (device_uid), which is all the query reads.
+          KeySchema: [
+            { AttributeName: 'assigned_to', KeyType: 'HASH' },
+          ],
+          Projection: {
+            ProjectionType: 'KEYS_ONLY',
+          },
         }),
       ]),
     });
