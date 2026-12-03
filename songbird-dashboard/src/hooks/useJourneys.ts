@@ -4,6 +4,7 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { getJourneys, getJourneyDetail, getLocationHistoryFull, matchJourney, deleteJourney } from '@/api/journeys';
+import { isEnabled, type QueryEnabledOptions } from '@/lib/queryEnabled';
 
 /**
  * Hook to fetch all journeys for a device
@@ -11,14 +12,15 @@ import { getJourneys, getJourneyDetail, getLocationHistoryFull, matchJourney, de
 export function useJourneys(
   serialNumber: string,
   status?: 'active' | 'completed',
-  limit: number = 50
+  limit: number = 50,
+  options?: QueryEnabledOptions,
 ) {
   return useQuery({
     queryKey: ['journeys', serialNumber, status, limit],
     queryFn: () => getJourneys(serialNumber, status, limit),
     refetchInterval: 30_000, // Poll every 30 seconds
     staleTime: 15_000,
-    enabled: !!serialNumber,
+    enabled: isEnabled(!!serialNumber, options),
   });
 }
 
@@ -27,14 +29,15 @@ export function useJourneys(
  */
 export function useJourneyDetail(
   serialNumber: string,
-  journeyId: number | null
+  journeyId: number | null,
+  options?: QueryEnabledOptions,
 ) {
   return useQuery({
     queryKey: ['journey', serialNumber, journeyId],
     queryFn: () => getJourneyDetail(serialNumber, journeyId!),
     refetchInterval: 30_000, // Poll every 30 seconds for active journeys
     staleTime: 15_000,
-    enabled: !!serialNumber && journeyId !== null,
+    enabled: isEnabled(!!serialNumber && journeyId !== null, options),
   });
 }
 
@@ -44,22 +47,23 @@ export function useJourneyDetail(
 export function useLocationHistoryFull(
   serialNumber: string,
   hours: number = 24,
-  source?: 'gps' | 'cell' | 'triangulation'
+  source?: 'gps' | 'cell' | 'triangulation',
+  options?: QueryEnabledOptions,
 ) {
   return useQuery({
     queryKey: ['locations', serialNumber, hours, source],
     queryFn: () => getLocationHistoryFull(serialNumber, hours, source),
     refetchInterval: 30_000,
     staleTime: 15_000,
-    enabled: !!serialNumber,
+    enabled: isEnabled(!!serialNumber, options),
   });
 }
 
 /**
  * Hook to get the most recent journey
  */
-export function useLatestJourney(serialNumber: string) {
-  const { data, ...rest } = useJourneys(serialNumber, undefined, 1);
+export function useLatestJourney(serialNumber: string, options?: QueryEnabledOptions) {
+  const { data, ...rest } = useJourneys(serialNumber, undefined, 1, options);
 
   return {
     ...rest,

@@ -25,7 +25,9 @@ export function useDevice(serialNumber: string) {
   return useQuery({
     queryKey: ['device', serialNumber],
     queryFn: () => getDevice(serialNumber),
-    refetchInterval: 30_000, // Poll every 30 seconds
+    // Poll while the device is reachable. A 404 (or any other error) is terminal
+    // for this query until the page is opened again.
+    refetchInterval: (query) => (query.state.error ? false : 30_000),
     staleTime: 15_000,
     enabled: !!serialNumber,
   });

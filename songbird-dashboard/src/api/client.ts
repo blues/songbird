@@ -19,6 +19,29 @@ interface FetchOptions extends RequestInit {
   skipAuth?: boolean;
 }
 
+/** HTTP failure from the API. `status` is what query retry and pages branch on. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+export function getHttpStatus(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null || !('status' in error)) {
+    return undefined;
+  }
+  const status = (error as { status: unknown }).status;
+  return typeof status === 'number' ? status : undefined;
+}
+
+export function isNotFoundError(error: unknown): boolean {
+  return getHttpStatus(error) === 404;
+}
+
 /**
  * Authenticated fetch wrapper
  */
@@ -55,7 +78,7 @@ export async function apiFetch<T>(
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({ error: 'Request failed' }));
-    throw new Error(error.error || `HTTP ${response.status}`);
+    throw new ApiError(error.error || `HTTP ${response.status}`, response.status);
   }
 
   return response.json();

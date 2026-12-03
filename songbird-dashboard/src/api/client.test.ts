@@ -98,6 +98,20 @@ describe('API Client', () => {
       await expect(apiFetch('/test')).rejects.toThrow('Bad request data');
     });
 
+    it('attaches the HTTP status to the thrown error', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 404,
+        json: () => Promise.resolve({ error: 'missing' }),
+      });
+
+      await expect(apiFetch('/missing')).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 404,
+        message: 'missing',
+      });
+    });
+
     it('throws with fallback message when error body is not JSON', async () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
