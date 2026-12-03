@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { CommandPanel } from './CommandPanel';
+import { useCanUnlockDevice } from '@/hooks/useAuth';
 import type { Command } from '@/types';
 
 const mockPingMutate = vi.fn();
@@ -23,6 +24,11 @@ vi.mock('@/utils/formatters', () => ({
   formatRelativeTime: vi.fn(() => '2 minutes ago'),
 }));
 
+const mockToast = vi.fn();
+vi.mock('@/components/ui/use-toast', () => ({
+  useToast: () => ({ toast: mockToast }),
+}));
+
 // Radix UI Slider uses ResizeObserver which is not available in jsdom
 globalThis.ResizeObserver = class ResizeObserver {
   observe() {}
@@ -31,10 +37,14 @@ globalThis.ResizeObserver = class ResizeObserver {
 };
 
 beforeEach(() => {
-  mockPingMutate.mockClear();
-  mockLocateMutate.mockClear();
-  mockMelodyMutate.mockClear();
-  mockUnlockMutate.mockClear();
+  // mockReset drops a previous mockImplementation. mockClear would leave the
+  // failure handler from the error-toast cases attached to later tests.
+  mockPingMutate.mockReset();
+  mockLocateMutate.mockReset();
+  mockMelodyMutate.mockReset();
+  mockUnlockMutate.mockReset();
+  mockToast.mockReset();
+  vi.mocked(useCanUnlockDevice).mockReturnValue({ canUnlock: false });
 });
 
 describe('CommandPanel', () => {
@@ -53,7 +63,75 @@ describe('CommandPanel', () => {
 
     const pingButton = screen.getByRole('button', { name: /ping/i });
     fireEvent.click(pingButton);
-    expect(mockPingMutate).toHaveBeenCalledWith('songbird01-bds');
+    expect(mockPingMutate).toHaveBeenCalledWith(
+      'songbird01-bds',
+      expect.objectContaining({ onError: expect.any(Function) })
+    );
+  });
+
+  it.each([
+    {
+      command: 'ping',
+      mutate: mockPingMutate,
+      trigger: () => {
+        fireEvent.click(screen.getByRole('button', { name: /ping/i }));
+      },
+    },
+    {
+      command: 'locate',
+      mutate: mockLocateMutate,
+      trigger: () => {
+        fireEvent.click(screen.getByRole('button', { name: /locate/i }));
+      },
+    },
+    {
+      command: 'melody',
+      mutate: mockMelodyMutate,
+      trigger: () => {
+        const row = screen.getByText('Play Melody').nextElementSibling;
+        if (!row) throw new Error('melody controls missing');
+        const buttons = within(row as HTMLElement).getAllByRole('button');
+        fireEvent.click(buttons[buttons.length - 1]);
+      },
+    },
+    {
+      command: 'unlock',
+      mutate: mockUnlockMutate,
+      props: { transitLocked: true, assignedTo: 'user@test.com' },
+      prepare: () => {
+        vi.mocked(useCanUnlockDevice).mockReturnValue({ canUnlock: true });
+      },
+      trigger: () => {
+        fireEvent.click(screen.getByRole('button', { name: /override lock/i }));
+        fireEvent.click(screen.getByRole('button', { name: /confirm unlock/i }));
+      },
+    },
+  ])(
+    'shows a destructive toast when the $command command fails',
+    ({ command, mutate, trigger, props, prepare }) => {
+      prepare?.();
+      mutate.mockImplementation((_vars: unknown, opts?: { onError?: (error: unknown) => void }) => {
+        opts?.onError?.(new Error('network down'));
+      });
+
+      render(<CommandPanel {...defaultProps} {...props} />);
+      trigger();
+
+      expect(mockToast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          variant: 'destructive',
+          title: `Failed to send ${command} command`,
+          description: 'network down',
+        })
+      );
+    }
+  );
+
+  it('does not toast when a later command click has no failure handler', () => {
+    render(<CommandPanel {...defaultProps} />);
+    fireEvent.click(screen.getByRole('button', { name: /ping/i }));
+    fireEvent.click(screen.getByRole('button', { name: /locate/i }));
+    expect(mockToast).not.toHaveBeenCalled();
   });
 
   it('ping button is disabled when audioEnabled is false', () => {
@@ -72,8 +150,7 @@ describe('CommandPanel', () => {
     expect(screen.queryByText('Device Lock Override')).not.toBeInTheDocument();
   });
 
-  it('shows lock override when device is locked and canUnlock is true', async () => {
-    const { useCanUnlockDevice } = await import('@/hooks/useAuth');
+  it('shows lock override when device is locked and canUnlock is true', () => {
     vi.mocked(useCanUnlockDevice).mockReturnValue({ canUnlock: true });
 
     render(

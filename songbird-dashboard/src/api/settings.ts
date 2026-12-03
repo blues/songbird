@@ -15,7 +15,7 @@ interface FleetDefaultsResponse {
   updated_by?: string;
 }
 
-interface AllFleetDefaultsResponse {
+export interface AllFleetDefaultsResponse {
   fleet_defaults: FleetDefaults[];
 }
 

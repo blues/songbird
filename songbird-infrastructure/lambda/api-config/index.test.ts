@@ -36,6 +36,13 @@ beforeEach(() => {
 });
 
 function makeEvent(overrides: Partial<APIGatewayProxyEvent> = {}): APIGatewayProxyEvent {
+  const { requestContext: rcOverride, ...rest } = overrides;
+  // Default to an Admin caller so existing behavioral tests exercise the
+  // happy path; individual tests override the authorizer to assert 403s.
+  const baseHttp = (rcOverride as any)?.http ?? { method: 'GET', path: '/devices/songbird01-bds/config' };
+  const authorizer = (rcOverride as any)?.authorizer ?? {
+    jwt: { claims: { 'cognito:groups': 'Admin', email: 'admin@test.com' } },
+  };
   return {
     body: null,
     headers: {},
@@ -48,10 +55,11 @@ function makeEvent(overrides: Partial<APIGatewayProxyEvent> = {}): APIGatewayPro
     multiValueQueryStringParameters: null,
     stageVariables: null,
     requestContext: {
-      http: { method: 'GET', path: '/devices/songbird01-bds/config' },
+      http: baseHttp,
+      authorizer,
     } as any,
     resource: '',
-    ...overrides,
+    ...rest,
   };
 }
 
@@ -295,22 +303,75 @@ describe('Config API Lambda', () => {
         body: JSON.stringify({ ssid: 'MyNetwork', password: 'secret123' }),
       });
 
-      const result = await handler(event);
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const result = await handler(event);
 
-      expect(result.statusCode).toBe(200);
-      const body = JSON.parse(result.body);
-      expect(body.success).toBe(true);
+        expect(result.statusCode).toBe(200);
+        const body = JSON.parse(result.body);
+        expect(body.success).toBe(true);
 
-      // Verify fetch was called with correct _wifi env var
-      expect(mockFetch).toHaveBeenCalledWith(
-        expect.stringContaining('/environment_variables'),
-        expect.objectContaining({
-          method: 'PUT',
-          body: JSON.stringify({
-            environment_variables: { _wifi: '["MyNetwork","secret123"]' },
-          }),
-        })
-      );
+        // Verify fetch was called with correct _wifi env var
+        expect(mockFetch).toHaveBeenCalledWith(
+          expect.stringContaining('/environment_variables'),
+          expect.objectContaining({
+            method: 'PUT',
+            body: JSON.stringify({
+              environment_variables: { _wifi: '["MyNetwork","secret123"]' },
+            }),
+          })
+        );
+
+        const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+          .map((args) => args.map((part) => (typeof part === 'string' ? part : JSON.stringify(part))).join(' '))
+          .join('\n');
+        expect(logged).not.toContain('MyNetwork');
+        expect(logged).not.toContain('secret123');
+        expect(logged).toContain('songbird01-bds');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
+
+    it('does not log Wi-Fi credentials when Notehub returns an error', async () => {
+      mockDeviceAlias('songbird01-bds', 'dev:1234');
+      const password = 'w1f1-password';
+      const ssid = 'HomeSSID';
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        json: async () => ({}),
+        text: async () => `invalid _wifi value ["${ssid}","${password}"]`,
+      });
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const event = makeEvent({
+          httpMethod: 'PUT',
+          path: '/devices/songbird01-bds/wifi',
+          headers: { Authorization: 'Bearer eyJwifi-handler.super-secret-jwt.sig' },
+          requestContext: { http: { method: 'PUT', path: '/devices/songbird01-bds/wifi' } } as any,
+          body: JSON.stringify({ ssid, password }),
+        });
+
+        const result = await handler(event);
+
+        expect(result.statusCode).toBe(502);
+        const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+          .map((args) => args.map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '))
+          .join('\n');
+        expect(logged).not.toContain(password);
+        expect(logged).not.toContain(ssid);
+        expect(logged).not.toContain('super-secret-jwt');
+        expect(logged).toContain('502');
+        expect(logged).toContain('/devices/songbird01-bds/wifi');
+        expect(logged).toContain('PUT');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
     });
 
     it('escapes quotes/backslashes in SSID and password instead of breaking out of the array', async () => {
@@ -414,6 +475,123 @@ describe('Config API Lambda', () => {
       expect(result.statusCode).toBe(400);
       const body = JSON.parse(result.body);
       expect(body.errors).toContain('mode must be one of: demo, transit, storage, sleep');
+    });
+  });
+
+  describe('authorization (C1)', () => {
+    it('rejects device config PUT for a non-admin non-owner (403)', async () => {
+      mockDeviceAlias('songbird01-bds', 'dev:1234');
+      // Device is assigned to someone else
+      ddbMock.on(GetCommand, {
+        TableName: 'test-devices',
+        Key: { device_uid: 'dev:1234' },
+      }).resolves({
+        Item: { device_uid: 'dev:1234', assigned_to: 'other@test.com' },
+      });
+
+      const event = makeEvent({
+        httpMethod: 'PUT',
+        requestContext: {
+          http: { method: 'PUT', path: '/devices/songbird01-bds/config' },
+          authorizer: { jwt: { claims: { 'cognito:groups': 'Viewer', email: 'attacker@test.com' } } },
+        } as any,
+        body: JSON.stringify({ mode: 'demo' }),
+      });
+
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(403);
+      expect(JSON.parse(result.body).error).toMatch(/Unauthorized/);
+      // The update must never reach Notehub.
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('rejects Wi-Fi provisioning for a non-admin non-owner (403)', async () => {
+      mockDeviceAlias('songbird01-bds', 'dev:1234');
+      ddbMock.on(GetCommand, {
+        TableName: 'test-devices',
+        Key: { device_uid: 'dev:1234' },
+      }).resolves({
+        Item: { device_uid: 'dev:1234', assigned_to: 'other@test.com' },
+      });
+
+      const event = makeEvent({
+        httpMethod: 'PUT',
+        path: '/devices/songbird01-bds/wifi',
+        requestContext: {
+          http: { method: 'PUT', path: '/devices/songbird01-bds/wifi' },
+          authorizer: { jwt: { claims: { 'cognito:groups': 'Viewer', email: 'attacker@test.com' } } },
+        } as any,
+        body: JSON.stringify({ ssid: 'Evil', password: 'pw' }),
+      });
+
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(403);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('allows device config PUT for the device owner (200)', async () => {
+      mockDeviceAlias('songbird01-bds', 'dev:1234');
+      ddbMock.on(GetCommand, {
+        TableName: 'test-devices',
+        Key: { device_uid: 'dev:1234' },
+      }).resolves({
+        Item: { device_uid: 'dev:1234', assigned_to: 'owner@test.com' },
+      });
+      mockNotehubPutEnvVars(200);
+
+      const event = makeEvent({
+        httpMethod: 'PUT',
+        requestContext: {
+          http: { method: 'PUT', path: '/devices/songbird01-bds/config' },
+          authorizer: { jwt: { claims: { 'cognito:groups': 'Sales', email: 'owner@test.com' } } },
+        } as any,
+        body: JSON.stringify({ mode: 'demo' }),
+      });
+
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(200);
+    });
+
+    it('rejects fleet config PUT for a non-admin (403)', async () => {
+      const event = makeEvent({
+        httpMethod: 'PUT',
+        path: '/fleets/fleet:1234/config',
+        pathParameters: { fleet_uid: 'fleet:1234' },
+        requestContext: {
+          http: { method: 'PUT', path: '/fleets/fleet:1234/config' },
+          authorizer: { jwt: { claims: { 'cognito:groups': 'Sales', email: 'user@test.com' } } },
+        } as any,
+        body: JSON.stringify({ mode: 'storage' }),
+      });
+      event.pathParameters = { fleet_uid: 'fleet:1234' };
+
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(403);
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    it('allows fleet config PUT for an admin (200)', async () => {
+      mockNotehubPutEnvVars(200);
+
+      const event = makeEvent({
+        httpMethod: 'PUT',
+        path: '/fleets/fleet:1234/config',
+        pathParameters: { fleet_uid: 'fleet:1234' },
+        requestContext: {
+          http: { method: 'PUT', path: '/fleets/fleet:1234/config' },
+          authorizer: { jwt: { claims: { 'cognito:groups': 'Admin', email: 'admin@test.com' } } },
+        } as any,
+        body: JSON.stringify({ mode: 'storage' }),
+      });
+      event.pathParameters = { fleet_uid: 'fleet:1234' };
+
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(200);
     });
   });
 });
