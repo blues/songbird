@@ -1,100 +1,174 @@
 /**
  * @file test_command_drain.cpp
- * @brief Native tests for the CommandTask per-poll drain-loop logic (M7)
+ * @brief Native tests for commandsDrain() (M7)
  *
- * CommandTask must drain command.qi within a bounded budget rather than
- * processing a single command per poll. This re-implements the drain-loop
- * control flow (get-until-empty, capped at COMMAND_DRAIN_MAX_PER_POLL) against
- * a mock command source, avoiding the FreeRTOS/I2C hardware dependencies in
- * SongbirdTasks.cpp while exercising the same branch logic.
+ * The production drain loop lives in SongbirdCommandDrain.cpp. These tests
+ * drive it with a mock queue: stop on empty, stop at the cap, execute in
+ * order, return the count, and invoke the per-iteration hook before each get.
  */
 
 #include <unity.h>
 #include "native_stubs.h"
 #include "SongbirdConfig.h"
+#include "SongbirdCommandDrain.h"
+#include "SongbirdCommandDrain.cpp"
 
-// ---------------------------------------------------------------------------
-// Mock command source: models notecardGetCommand() returning one note per call
-// and returning false once command.qi is empty.
-// ---------------------------------------------------------------------------
-static int s_available;    // commands still queued in the mock
-static int s_getCalls;     // number of times the mock getter was invoked
+static Command s_queue[COMMAND_DRAIN_MAX_PER_POLL + 8];
+static int s_queued;
+static int s_next;
+static int s_getCalls;
+static int s_hookCalls;
+static int s_execCalls;
+static CommandType s_execTypes[COMMAND_DRAIN_MAX_PER_POLL + 8];
+static char s_execIds[COMMAND_DRAIN_MAX_PER_POLL + 8][32];
+static char s_trace[64];
+static int s_traceLen;
 
-static bool mockGetCommand(void) {
-    s_getCalls++;
-    if (s_available > 0) {
-        s_available--;
-        return true;
+static void trace(char mark) {
+    if (s_traceLen < (int)sizeof(s_trace) - 1) {
+        s_trace[s_traceLen++] = mark;
+        s_trace[s_traceLen] = '\0';
     }
-    return false;
 }
 
-// Re-implementation of the CommandTask drain loop. Returns the number of
-// commands actually processed this poll. Mirrors the production loop:
-//   for (drained = 0; drained < MAX; drained++) {
-//       if (!getCommand()) break;
-//       ...execute...
-//   }
-static int drainCommands(int maxPerPoll) {
-    int processed = 0;
-    for (int drained = 0; drained < maxPerPoll; drained++) {
-        if (!mockGetCommand()) {
-            break;
-        }
-        processed++;
+static void enqueue(CommandType type, const char* id) {
+    Command* cmd = &s_queue[s_queued++];
+    memset(cmd, 0, sizeof(*cmd));
+    cmd->type = type;
+    if (id != NULL) {
+        strncpy(cmd->commandId, id, sizeof(cmd->commandId) - 1);
     }
-    return processed;
+}
+
+static void onIteration(void* ctx) {
+    (void)ctx;
+    s_hookCalls++;
+    trace('H');
+}
+
+static bool mockGet(Command* cmd, void* ctx) {
+    (void)ctx;
+    s_getCalls++;
+    trace('G');
+    if (s_next >= s_queued) {
+        return false;
+    }
+    *cmd = s_queue[s_next++];
+    return true;
+}
+
+static void mockExec(const Command* cmd, void* ctx) {
+    (void)ctx;
+    trace('E');
+    if (s_execCalls < (int)(sizeof(s_execTypes) / sizeof(s_execTypes[0]))) {
+        s_execTypes[s_execCalls] = cmd->type;
+        strncpy(s_execIds[s_execCalls], cmd->commandId, sizeof(s_execIds[0]) - 1);
+    }
+    s_execCalls++;
+}
+
+static uint8_t drain(uint8_t max) {
+    return commandsDrain(mockGet, mockExec, onIteration, NULL, max);
 }
 
 void setUp(void) {
-    s_available = 0;
+    memset(s_queue, 0, sizeof(s_queue));
+    memset(s_execTypes, 0, sizeof(s_execTypes));
+    memset(s_execIds, 0, sizeof(s_execIds));
+    s_queued = 0;
+    s_next = 0;
     s_getCalls = 0;
+    s_hookCalls = 0;
+    s_execCalls = 0;
+    s_traceLen = 0;
+    s_trace[0] = '\0';
 }
+
 void tearDown(void) {}
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-// An empty queue processes nothing and makes exactly one probe.
+// An empty queue processes nothing. The hook still runs once, before the
+// probe that finds the queue empty.
 void test_drain_empty_queue_processes_none(void) {
-    s_available = 0;
-    int processed = drainCommands(COMMAND_DRAIN_MAX_PER_POLL);
-    TEST_ASSERT_EQUAL_INT(0, processed);
-    TEST_ASSERT_EQUAL_INT(1, s_getCalls);  // one probe, then break
+    uint8_t processed = drain(COMMAND_DRAIN_MAX_PER_POLL);
+    TEST_ASSERT_EQUAL_UINT8(0, processed);
+    TEST_ASSERT_EQUAL_INT(0, s_execCalls);
+    TEST_ASSERT_EQUAL_INT(1, s_getCalls);
+    TEST_ASSERT_EQUAL_INT(1, s_hookCalls);
+    TEST_ASSERT_EQUAL_STRING("HG", s_trace);
 }
 
-// A backlog smaller than the budget drains fully in a single poll.
-void test_drain_backlog_below_budget_drains_all(void) {
-    s_available = 3;
-    int processed = drainCommands(COMMAND_DRAIN_MAX_PER_POLL);
-    TEST_ASSERT_EQUAL_INT(3, processed);
-    // 3 successful gets + 1 empty get that breaks the loop
+// A backlog smaller than the budget drains fully, in order, then stops
+// on the empty probe. Hook, get, exec on every success; hook, get on the stop.
+void test_drain_backlog_below_budget_drains_in_order(void) {
+    enqueue(CMD_PING, "one");
+    enqueue(CMD_LOCATE, "two");
+    enqueue(CMD_UNLOCK, "three");
+
+    uint8_t processed = drain(COMMAND_DRAIN_MAX_PER_POLL);
+
+    TEST_ASSERT_EQUAL_UINT8(3, processed);
+    TEST_ASSERT_EQUAL_INT(3, s_execCalls);
     TEST_ASSERT_EQUAL_INT(4, s_getCalls);
+    TEST_ASSERT_EQUAL_INT(4, s_hookCalls);
+    TEST_ASSERT_EQUAL(CMD_PING, s_execTypes[0]);
+    TEST_ASSERT_EQUAL(CMD_LOCATE, s_execTypes[1]);
+    TEST_ASSERT_EQUAL(CMD_UNLOCK, s_execTypes[2]);
+    TEST_ASSERT_EQUAL_STRING("one", s_execIds[0]);
+    TEST_ASSERT_EQUAL_STRING("two", s_execIds[1]);
+    TEST_ASSERT_EQUAL_STRING("three", s_execIds[2]);
+    TEST_ASSERT_EQUAL_STRING("HGEHGEHGEHG", s_trace);
 }
 
-// A backlog larger than the budget is capped at COMMAND_DRAIN_MAX_PER_POLL.
+// A backlog larger than the budget is capped. No empty probe past the cap,
+// and the hook fires once per iteration that did run.
 void test_drain_respects_max_per_poll_cap(void) {
-    s_available = COMMAND_DRAIN_MAX_PER_POLL + 5;
-    int processed = drainCommands(COMMAND_DRAIN_MAX_PER_POLL);
-    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, processed);
-    // Loop exits on the count cap, so no extra "empty" probe is made.
+    for (int i = 0; i < COMMAND_DRAIN_MAX_PER_POLL + 5; i++) {
+        enqueue(CMD_PING, "x");
+    }
+
+    uint8_t processed = drain(COMMAND_DRAIN_MAX_PER_POLL);
+
+    TEST_ASSERT_EQUAL_UINT8(COMMAND_DRAIN_MAX_PER_POLL, processed);
+    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, s_execCalls);
     TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, s_getCalls);
-    // Remaining commands are left for the next poll.
-    TEST_ASSERT_EQUAL_INT(5, s_available);
+    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, s_hookCalls);
+    TEST_ASSERT_EQUAL_INT(5, s_queued - s_next);
+    TEST_ASSERT_EQUAL_STRING("HGEHGEHGEHGEHGEHGEHGEHGE", s_trace);
 }
 
-// A backlog exactly equal to the budget drains fully without exceeding it.
+// A backlog exactly equal to the budget drains fully without an extra probe.
 void test_drain_backlog_equals_budget(void) {
-    s_available = COMMAND_DRAIN_MAX_PER_POLL;
-    int processed = drainCommands(COMMAND_DRAIN_MAX_PER_POLL);
-    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, processed);
-    TEST_ASSERT_EQUAL_INT(0, s_available);
+    for (int i = 0; i < COMMAND_DRAIN_MAX_PER_POLL; i++) {
+        enqueue(CMD_LOCATE, "y");
+    }
+
+    uint8_t processed = drain(COMMAND_DRAIN_MAX_PER_POLL);
+
+    TEST_ASSERT_EQUAL_UINT8(COMMAND_DRAIN_MAX_PER_POLL, processed);
+    TEST_ASSERT_EQUAL_INT(0, s_queued - s_next);
+    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, s_getCalls);
+    TEST_ASSERT_EQUAL_INT(COMMAND_DRAIN_MAX_PER_POLL, s_hookCalls);
 }
 
-// The configured budget must be a sane positive cap.
-void test_drain_budget_constant_is_positive(void) {
-    TEST_ASSERT_GREATER_THAN_INT(0, COMMAND_DRAIN_MAX_PER_POLL);
+// The hook is per iteration, including when the caller passes a smaller max.
+void test_drain_hook_called_once_per_iteration(void) {
+    enqueue(CMD_PING, "a");
+    enqueue(CMD_PING, "b");
+    enqueue(CMD_PING, "c");
+
+    uint8_t processed = drain(2);
+
+    TEST_ASSERT_EQUAL_UINT8(2, processed);
+    TEST_ASSERT_EQUAL_INT(2, s_hookCalls);
+    TEST_ASSERT_EQUAL_INT(2, s_getCalls);
+    TEST_ASSERT_EQUAL_INT(2, s_execCalls);
+    TEST_ASSERT_EQUAL_STRING("HGEHGE", s_trace);
+    TEST_ASSERT_EQUAL_INT(1, s_queued - s_next);
+}
+
+// The configured budget stays the M7 cap.
+void test_drain_budget_constant_is_eight(void) {
+    TEST_ASSERT_EQUAL_INT(8, COMMAND_DRAIN_MAX_PER_POLL);
 }
 
 int main(int argc, char** argv) {
@@ -102,9 +176,10 @@ int main(int argc, char** argv) {
     (void)argv;
     UNITY_BEGIN();
     RUN_TEST(test_drain_empty_queue_processes_none);
-    RUN_TEST(test_drain_backlog_below_budget_drains_all);
+    RUN_TEST(test_drain_backlog_below_budget_drains_in_order);
     RUN_TEST(test_drain_respects_max_per_poll_cap);
     RUN_TEST(test_drain_backlog_equals_budget);
-    RUN_TEST(test_drain_budget_constant_is_positive);
+    RUN_TEST(test_drain_hook_called_once_per_iteration);
+    RUN_TEST(test_drain_budget_constant_is_eight);
     return UNITY_END();
 }
