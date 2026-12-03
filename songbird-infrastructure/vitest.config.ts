@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
-    include: ['lambda/**/*.test.ts', 'lib/**/*.test.ts'],
+    include: ['lambda/**/*.test.ts', 'lib/**/*.test.ts', 'scripts/**/*.test.ts'],
     setupFiles: ['./test-setup.ts'],
   },
 });

@@ -794,9 +794,13 @@ async function getJourneyPowerConsumption(
   consumed_mah: number;
   reading_count: number;
 } | null> {
-  // Query power telemetry using the event-type-index GSI
-  const startKey = `power#${startTime}`;
-  const endKey = `power#${endTime}`;
+  // Rows written before end_time was monotonic can have end_time < start_time.
+  // DynamoDB BETWEEN returns nothing when the sort-key bounds are reversed,
+  // which dropped power data for those journeys. Query the ordered window.
+  const windowStart = Math.min(startTime, endTime);
+  const windowEnd = Math.max(startTime, endTime);
+  const startKey = `power#${windowStart}`;
+  const endKey = `power#${windowEnd}`;
 
   const command = new QueryCommand({
     TableName: TELEMETRY_TABLE,

@@ -247,6 +247,66 @@ describe('GET /devices/{serial_number}/journeys/{journey_id} - journey detail', 
     const result = await handler(event);
     expect(result.statusCode).toBe(404);
   });
+
+  it('returns power readings when stored start_time and end_time are swapped', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    const earlierMs = 1700000000000;
+    const laterMs = 1700003600000;
+
+    ddbMock.on(QueryCommand).callsFake(async (input) => {
+      if (input.TableName === process.env.JOURNEYS_TABLE) {
+        return {
+          Items: [makeJourney({ start_time: laterMs, end_time: earlierMs })],
+        };
+      }
+      if (input.TableName === process.env.LOCATIONS_TABLE) {
+        return { Items: [] };
+      }
+      if (input.IndexName === 'event-type-index') {
+        const start = input.ExpressionAttributeValues?.[':start'];
+        const end = input.ExpressionAttributeValues?.[':end'];
+        if (typeof start === 'string' && typeof end === 'string' && start > end) {
+          return { Items: [] };
+        }
+        return {
+          Items: [
+            { milliamp_hours: 100, event_type_timestamp: `power#${earlierMs + 100000}` },
+            { milliamp_hours: 140, event_type_timestamp: `power#${earlierMs + 200000}` },
+          ],
+        };
+      }
+      return { Items: [] };
+    });
+
+    const event = makeEvent({
+      pathParameters: { serial_number: 'sb01', journey_id: '1700000000' },
+      path: '/devices/sb01/journeys/1700000000',
+      requestContext: { http: { method: 'GET', path: '/devices/sb01/journeys/1700000000' } } as any,
+    });
+
+    const result = await handler(event);
+    expect(result.statusCode).toBe(200);
+
+    const powerQuery = ddbMock.commandCalls(QueryCommand).find(
+      (call) => call.args[0].input.IndexName === 'event-type-index'
+    );
+    expect(powerQuery).toBeDefined();
+    expect(powerQuery!.args[0].input.ExpressionAttributeValues?.[':start']).toBe(`power#${earlierMs}`);
+    expect(powerQuery!.args[0].input.ExpressionAttributeValues?.[':end']).toBe(`power#${laterMs}`);
+
+    const body = JSON.parse(result.body);
+    expect(body.power).toEqual({
+      start_mah: 100,
+      end_mah: 140,
+      consumed_mah: 40,
+      reading_count: 2,
+    });
+  });
 });
 
 describe('DELETE /devices/{serial_number}/journeys/{journey_id}', () => {

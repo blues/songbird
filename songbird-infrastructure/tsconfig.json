@@ -23,6 +23,6 @@
     "esModuleInterop": true,
     "resolveJsonModule": true
   },
-  "include": ["bin/**/*", "lib/**/*", "lambda/**/*"],
+  "include": ["bin/**/*", "lib/**/*", "lambda/**/*", "scripts/backfill-journey-times.ts"],
   "exclude": ["node_modules", "cdk.out", "**/*.test.ts", "test-setup.ts", "vitest.config.ts"]
 }

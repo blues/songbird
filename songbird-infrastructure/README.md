@@ -399,6 +399,28 @@ The journey detail endpoint returns power consumption data when Mojo power monit
 
 Dashboard API endpoints require a valid Cognito JWT token in the `Authorization` header.
 
+## Scripts
+
+### Backfill journey start and end times
+
+`scripts/backfill-journey-times.ts` repairs `songbird-journeys` rows whose `end_time` moved backward. Times in that table are Unix **milliseconds**.
+
+The scan is paginated. For each journey it queries location points on the `journey-index` GSI (also paginated) and recomputes bounds from those points: `start_time` only moves earlier, `end_time` only moves later. Rows with `end_time < start_time` and no points are un-swapped. Dry-run is the default and prints counts plus a sample of ids.
+
+```bash
+# Preview. Table names and region fall back to JOURNEYS_TABLE, LOCATIONS_TABLE, and AWS_REGION.
+npx ts-node scripts/backfill-journey-times.ts \
+  --region us-east-1 \
+  --journeys-table songbird-journeys \
+  --locations-table songbird-locations
+
+# Write the repaired bounds.
+npx ts-node scripts/backfill-journey-times.ts --apply
+
+# Only un-swap end_time < start_time, without reading location points.
+npx ts-node scripts/backfill-journey-times.ts --no-points
+```
+
 ## Useful Commands
 
 | Command | Description |
