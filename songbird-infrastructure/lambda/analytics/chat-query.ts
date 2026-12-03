@@ -13,9 +13,11 @@ initializeTracing('songbird-analytics-chat-query');
 
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient } from '@aws-sdk/client-rds-data';
+import { executeGuardedQuery, validateChatSQL } from './guarded-query';
+import { resolveAssignedSerials } from './device-scope';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, ScanCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand } from '@aws-sdk/lib-dynamodb';
 import { getPromptTemplate, renderTemplate, toBedrockModelId, type PromptConfig } from '../shared/phoenix-prompts';
 import { retrieveRelevantContext, formatRetrievedContext } from '../shared/rag-retrieval';
 
@@ -25,6 +27,7 @@ const ddbClient = new DynamoDBClient({});
 const ddb = DynamoDBDocumentClient.from(ddbClient);
 
 const CLUSTER_ARN = process.env.CLUSTER_ARN!;
+// chat_session login. Not the cluster master secret used by sync and seed.
 const SECRET_ARN = process.env.SECRET_ARN!;
 const DATABASE_NAME = process.env.DATABASE_NAME!;
 const CHAT_HISTORY_TABLE = process.env.CHAT_HISTORY_TABLE!;
@@ -109,31 +112,7 @@ interface QueryResult {
 }
 
 function validateSQL(sql: string): void {
-  const lowerSQL = sql.toLowerCase();
-
-  // Only allow SELECT statements
-  if (!lowerSQL.trim().startsWith('select') && !lowerSQL.trim().startsWith('with')) {
-    throw new Error('Only SELECT queries are allowed');
-  }
-
-  // Block dangerous keywords
-  const dangerousKeywords = [
-    'insert', 'update', 'delete', 'drop', 'truncate', 'alter',
-    'create', 'grant', 'revoke', 'exec', 'execute'
-  ];
-
-  for (const keyword of dangerousKeywords) {
-    if (new RegExp(`\\b${keyword}\\b`).test(lowerSQL)) {
-      throw new Error(`Keyword '${keyword}' is not allowed`);
-    }
-  }
-
-  // Must include device filter — either the :deviceFilter placeholder or a
-  // literal serial_number filter (used when the model scopes to "my device")
-  const hasDeviceFilter = sql.includes(':deviceFilter') || /serial_number\s*=\s*'[^']+'/.test(sql);
-  if (!hasDeviceFilter) {
-    throw new Error('Query must include device filter (:deviceFilter)');
-  }
+  validateChatSQL(sql);
 }
 
 /**
@@ -154,8 +133,13 @@ function calculateCost(modelId: string, inputTokens: number, outputTokens: numbe
   };
 }
 
-async function generateSQL(question: string, assignedDevice?: string): Promise<{ sql: string; visualizationType: string; explanation: string }> {
-  // Retrieve relevant context via RAG (falls back gracefully on error)
+async function generateSQL(
+  question: string,
+  deviceSerialNumbers: string[],
+  assignedDevice?: string,
+): Promise<{ sql: string; visualizationType: string; explanation: string }> {
+  // Retrieve relevant context via RAG (falls back gracefully on error).
+  // Uses the chat_session secret inside a bound chat_reader transaction.
   let retrievedContext = '';
   try {
     const docs = await retrieveRelevantContext(
@@ -164,6 +148,7 @@ async function generateSQL(question: string, assignedDevice?: string): Promise<{
       CLUSTER_ARN,
       SECRET_ARN,
       DATABASE_NAME,
+      deviceSerialNumbers,
       5
     );
     retrievedContext = formatRetrievedContext(docs);
@@ -296,65 +281,16 @@ async function generateSQL(question: string, assignedDevice?: string): Promise<{
 }
 
 async function executeQuery(sql: string, deviceSerialNumbers: string[]): Promise<any[]> {
-  // Replace device filter placeholder
-  const deviceList = deviceSerialNumbers.map(sn => `'${sn.replace(/'/g, "''")}'`).join(', ');
-  let finalSQL = sql.replaceAll(':deviceFilter', deviceList);
-
-  // Reject SQL containing $N positional parameters — RDS Data API treats these as
-  // prepared statement params and errors when none are supplied.
-  if (/\$\d+/.test(finalSQL)) {
-    throw new Error('Generated SQL contains unsupported positional parameters ($1, $2, ...). Please rephrase your question.');
-  }
-
-  // Auto-fix missing analytics. schema prefix for known tables
-  const knownTables = ['devices', 'telemetry', 'locations', 'alerts', 'journeys'];
-  for (const table of knownTables) {
-    // Match table name not already prefixed with analytics.
-    finalSQL = finalSQL.replace(
-      new RegExp(`(?<!analytics\\.)\\b(${table})\\b`, 'gi'),
-      'analytics.$1'
-    );
-  }
-
-  console.log('Executing SQL:', finalSQL);
-
-  const response = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql: finalSQL,
-    includeResultMetadata: true,
-  }));
-
-  if (!response.records) {
-    return [];
-  }
-
-  // Convert RDS Data API format to JSON
-  const columnMetadata = response.columnMetadata || [];
-  const records = response.records.map(record => {
-    const row: any = {};
-    record.forEach((field, index) => {
-      const columnName = columnMetadata[index]?.name || `column_${index}`;
-      // Check each field type explicitly to handle 0 and false values correctly
-      let value: any = null;
-      if (field.stringValue !== undefined) {
-        value = field.stringValue;
-      } else if (field.longValue !== undefined) {
-        value = field.longValue;
-      } else if (field.doubleValue !== undefined) {
-        value = field.doubleValue;
-      } else if (field.booleanValue !== undefined) {
-        value = field.booleanValue;
-      } else if (field.isNull) {
-        value = null;
-      }
-      row[columnName] = value;
-    });
-    return row;
-  });
-
-  return records;
+  return executeGuardedQuery(
+    rds,
+    {
+      resourceArn: CLUSTER_ARN,
+      secretArn: SECRET_ARN,
+      database: DATABASE_NAME,
+    },
+    sql,
+    deviceSerialNumbers,
+  );
 }
 
 async function generateInsights(question: string, sql: string, data: any[]): Promise<string> {
@@ -486,20 +422,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     // widen their access by supplying serials they are not assigned.
     let deviceSerialNumbers: string[] = [];
     try {
-      // Try exact match first, then case-insensitive
-      const assignedResult = await ddb.send(new ScanCommand({
-        TableName: DEVICES_TABLE,
-        FilterExpression: 'assigned_to = :email OR assigned_to = :emailLower OR assigned_to = :emailUpper',
-        ExpressionAttributeValues: {
-          ':email': userEmail,
-          ':emailLower': userEmail.toLowerCase(),
-          ':emailUpper': userEmail.toUpperCase(),
-        },
-        ProjectionExpression: 'serial_number',
-      }));
-      deviceSerialNumbers = (assignedResult.Items || [])
-        .map((item) => item.serial_number as string | undefined)
-        .filter((s): s is string => typeof s === 'string' && s.length > 0);
+      deviceSerialNumbers = await resolveAssignedSerials(ddb, DEVICES_TABLE, userEmail);
     } catch (error: any) {
       console.warn('Could not look up assigned devices:', error.message);
     }
@@ -539,7 +462,11 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         if (assignedDevice) chainSpan.setAttribute('user.assigned_device', assignedDevice);
 
         // Step 1: Generate SQL using Bedrock
-        const { sql, visualizationType, explanation } = await generateSQL(request.question, assignedDevice);
+        const { sql, visualizationType, explanation } = await generateSQL(
+          request.question,
+          deviceSerialNumbers,
+          assignedDevice,
+        );
 
         // Step 2: Validate SQL
         await traceAsyncFn(
@@ -627,3 +554,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     };
   }
 };
+
+// Re-exported for unit tests. The database role and RLS policy are the boundary.
+export { validateSQL };

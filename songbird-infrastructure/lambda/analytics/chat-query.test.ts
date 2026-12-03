@@ -1,21 +1,34 @@
 /**
- * Tests for chat-query identity handling (finding H1).
+ * Tests for analytics chat-query identity.
  *
- * The handler must derive the user identity from the verified JWT claims and
- * must never trust a client-supplied `userEmail` or `deviceSerialNumbers`.
+ * SQL shape checks and the chat_reader transaction live in guarded-query.test.ts.
+ * H1: the handler derives identity from the verified JWT and never trusts a
+ * client-supplied userEmail or deviceSerialNumbers.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// --- Mock all heavy AWS / tracing deps before importing the handler ---------
-
+// The chat-query module initializes Phoenix tracing and constructs AWS SDK
+// clients at import time. Stub the heavy/external pieces so the module can be
+// imported in a unit-test context without real credentials or network access.
 const scanMock = vi.fn();
 const putMock = vi.fn();
 
 vi.mock('../shared/tracing', () => ({
   initializeTracing: vi.fn(),
-  // Run the traced fn immediately so the pipeline executes in tests.
+  // Run the traced fn immediately so the handler pipeline executes in tests.
   traceAsyncFn: vi.fn(async (_name: string, fn: any) => fn({ setAttribute: vi.fn() })),
-  flushSpans: vi.fn(async () => {}),
+  flushSpans: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../shared/phoenix-prompts', () => ({
+  getPromptTemplate: vi.fn(),
+  renderTemplate: vi.fn(),
+  toBedrockModelId: vi.fn(),
+}));
+
+vi.mock('../shared/rag-retrieval', () => ({
+  retrieveRelevantContext: vi.fn(),
+  formatRetrievedContext: vi.fn(),
 }));
 
 vi.mock('@opentelemetry/api', () => ({
@@ -30,6 +43,8 @@ vi.mock('@aws-sdk/client-bedrock-runtime', () => ({
 vi.mock('@aws-sdk/client-rds-data', () => ({
   RDSDataClient: class { send = vi.fn(); },
   ExecuteStatementCommand: class {},
+  BeginTransactionCommand: class {},
+  RollbackTransactionCommand: class {},
 }));
 
 vi.mock('@aws-sdk/client-dynamodb', () => ({
@@ -98,5 +113,28 @@ describe('chat-query handler — H1 identity trust', () => {
     const scanInput = scanMock.mock.calls[0][0].input;
     expect(scanInput.ExpressionAttributeValues[':email']).toBe('real.user@example.com');
     expect(JSON.stringify(scanInput.ExpressionAttributeValues)).not.toContain('attacker@evil.com');
+  });
+
+  it('passes the verified device scope into RAG retrieval on the chat secret', async () => {
+    scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'SN-1' }] });
+    const rag = await import('../shared/rag-retrieval');
+    vi.mocked(rag.retrieveRelevantContext).mockResolvedValueOnce([]);
+    vi.mocked(rag.formatRetrievedContext).mockReturnValue('');
+
+    const { handler } = await import('./chat-query');
+    await handler(makeEvent('real.user@example.com', {
+      question: 'temps',
+      sessionId: 'sess-1',
+    }));
+
+    expect(rag.retrieveRelevantContext).toHaveBeenCalledWith(
+      'temps',
+      expect.anything(),
+      'arn:cluster',
+      'arn:secret',
+      'analytics',
+      ['SN-1'],
+      5,
+    );
   });
 });
