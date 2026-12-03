@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { formatRelativeTime } from '@/utils/formatters';
+import { formatJourneyDuration } from '@/utils/journeyDuration';
 import { usePreferences } from '@/contexts/usePreferences';
 import type { Journey } from '@/types';
 
@@ -23,6 +24,8 @@ interface JourneySelectorProps {
   canDelete?: boolean;
   onDelete?: (journeyId: number) => void;
   isDeleting?: boolean;
+  /** Point timestamps for the selected journey, when its detail has loaded. */
+  selectedPointTimes?: Array<string | number | null | undefined>;
 }
 
 export function JourneySelector({
@@ -33,6 +36,7 @@ export function JourneySelector({
   canDelete = false,
   onDelete,
   isDeleting = false,
+  selectedPointTimes,
 }: JourneySelectorProps) {
   const { preferences } = usePreferences();
   const [journeyToDelete, setJourneyToDelete] = useState<Journey | null>(null);
@@ -56,22 +60,13 @@ export function JourneySelector({
     return `${Math.round(meters)} m`;
   };
 
-  // Format duration for display
-  const formatDuration = (startTime: string, endTime?: string) => {
-    if (!endTime) return 'In progress';
-
-    const start = new Date(startTime).getTime();
-    const end = new Date(endTime).getTime();
-    const durationMs = end - start;
-
-    const hours = Math.floor(durationMs / (1000 * 60 * 60));
-    const minutes = Math.floor((durationMs % (1000 * 60 * 60)) / (1000 * 60));
-
-    if (hours > 0) {
-      return `${hours}h ${minutes}m`;
-    }
-    return `${minutes}m`;
-  };
+  const formatDuration = (journey: Journey) =>
+    formatJourneyDuration({
+      startTime: journey.start_time,
+      endTime: journey.end_time,
+      status: journey.status,
+      pointTimes: selectedJourneyId === journey.journey_id ? selectedPointTimes : undefined,
+    });
 
   if (isLoading) {
     return (
@@ -165,7 +160,7 @@ export function JourneySelector({
 
                   {/* Stats row */}
                   <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
-                    <span className="whitespace-nowrap">{formatDuration(journey.start_time, journey.end_time)}</span>
+                    <span className="whitespace-nowrap">{formatDuration(journey)}</span>
                     <span className="text-border">·</span>
                     <span className="whitespace-nowrap">{formatDistance(journey.total_distance)}</span>
                     <span className="text-border">·</span>
@@ -207,7 +202,7 @@ export function JourneySelector({
                   <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm text-muted-foreground">
                     <div className="flex items-center gap-1">
                       <Clock className="h-3 w-3 flex-shrink-0" />
-                      <span className="whitespace-nowrap">{formatDuration(journey.start_time, journey.end_time)}</span>
+                      <span className="whitespace-nowrap">{formatDuration(journey)}</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <Route className="h-3 w-3 flex-shrink-0" />
@@ -258,7 +253,7 @@ export function JourneySelector({
                   <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm text-muted-foreground">
                     <div className="flex items-center gap-1">
                       <Clock className="h-3 w-3 flex-shrink-0" />
-                      <span className="whitespace-nowrap">{formatDuration(journey.start_time, journey.end_time)}</span>
+                      <span className="whitespace-nowrap">{formatDuration(journey)}</span>
                     </div>
                     <div className="flex items-center gap-1">
                       <Route className="h-3 w-3 flex-shrink-0" />

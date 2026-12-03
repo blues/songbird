@@ -129,6 +129,60 @@ describe('JourneySelector', () => {
     expect(trashButtons.length).toBe(0);
   });
 
+  it('shows a positive duration when start and end are swapped', () => {
+    const swapped: Journey = {
+      ...mockJourney,
+      start_time: '2025-06-01T10:02:00.000Z',
+      end_time: '2025-06-01T10:00:00.000Z',
+    };
+    render(
+      <JourneySelector
+        journeys={[swapped]}
+        selectedJourneyId={null}
+        onSelect={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText('2m').length).toBeGreaterThan(0);
+    expect(screen.queryByText('-2m')).not.toBeInTheDocument();
+  });
+
+  it('uses out-of-order point timestamps for the selected journey', () => {
+    const swapped: Journey = {
+      ...mockJourney,
+      start_time: '2025-06-01T10:08:00.000Z',
+      end_time: '2025-06-01T10:01:00.000Z',
+    };
+    render(
+      <JourneySelector
+        journeys={[swapped]}
+        selectedJourneyId={swapped.journey_id}
+        onSelect={vi.fn()}
+        selectedPointTimes={[
+          '2025-06-01T10:12:00.000Z',
+          '2025-06-01T10:00:00.000Z',
+          '2025-06-01T10:05:00.000Z',
+        ]}
+      />
+    );
+    expect(screen.getAllByText('12m').length).toBeGreaterThan(0);
+  });
+
+  it('shows In progress for an active journey whose last point is before the start', () => {
+    const activeWithEarlierEnd: Journey = {
+      ...activeJourney,
+      end_time: '2025-01-15T13:58:00Z',
+    };
+    render(
+      <JourneySelector
+        journeys={[activeWithEarlierEnd]}
+        selectedJourneyId={null}
+        onSelect={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText('In progress').length).toBeGreaterThan(0);
+    expect(screen.queryByText(/^-/)).not.toBeInTheDocument();
+  });
+
   it('highlights selected journey with border-primary class', () => {
     render(
       <JourneySelector
