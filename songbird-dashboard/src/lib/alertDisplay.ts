@@ -4,8 +4,10 @@
  * Ingest stores firmware alert.qo fields as-is: `type`, `value`, `threshold`,
  * and a `message` the device already formatted in Celsius (`api-ingest`
  * `storeAlert`). There is no separate metric column; `type` names the metric.
- * GPS and some battery alerts omit `value` or `threshold` and keep only
- * `message`.
+ * GPS alerts and ingest low-battery alerts omit `value` or `threshold` and
+ * keep `message`. Firmware `low_battery` notes do send both numbers, and the
+ * message is the instruction "Battery voltage low. Charge now." The numbers
+ * are shown in volts and that instruction is kept.
  *
  * Firmware raises temperature and humidity with a strict inequality
  * (`value > threshold` for high, `value < threshold` for low) and prints both
@@ -87,13 +89,6 @@ const COMPARABLE: Record<string, ComparableAlert> = {
     suffix: () => '%',
     convert: (value) => value,
   },
-  low_battery: {
-    metric: 'Battery voltage',
-    direction: 'low',
-    places: 2,
-    suffix: () => 'V',
-    convert: (value) => value,
-  },
 };
 
 function finite(value: number | undefined): value is number {
@@ -141,6 +136,55 @@ function sentence(
   return `${metric} ${valueText} exceeds ${thresholdText} threshold`;
 }
 
+const FIRMWARE_CHARGE_NOW = /charge now/i;
+
+/**
+ * Firmware low-battery notes carry volts in `value`/`threshold` and an
+ * instruction in `message`. Rebuilding the sentence must keep "Charge now."
+ * Ingest notes usually have a voltage and no threshold; their message names
+ * shutdown versus restart and is kept. Voltage is never converted.
+ */
+function formatLowBattery(alert: AlertMessageInput, stored: string): FormattedAlert {
+  const value = alert.value;
+  const threshold = alert.threshold;
+  const label = (reading: number, places: number) => `${reading.toFixed(places)}V`;
+
+  if (!finite(value) || !finite(threshold)) {
+    return {
+      message: stored,
+      valueLabel: finite(value) ? label(value, 2) : undefined,
+      thresholdLabel: finite(threshold) ? label(threshold, 2) : undefined,
+    };
+  }
+
+  const places = decimalPlaces(value, threshold, 2);
+  const valueText = label(value, places);
+  const thresholdText = label(threshold, places);
+  const rebuilt = sentence(
+    'Battery voltage',
+    valueText,
+    thresholdText,
+    comparisonWord('low', value, threshold),
+  );
+  // Activity rows replace the firmware sentence with "Low battery alert: 3.2".
+  // That label has neither the threshold nor the charge instruction, so the
+  // comparison is an improvement. Any other stored sentence (ingest shutdown
+  // or restart text) is kept.
+  const genericActivityLabel = /^low battery alert\b/i.test(stored);
+  let message = rebuilt;
+  if (FIRMWARE_CHARGE_NOW.test(stored)) {
+    message = `${rebuilt}. Charge now.`;
+  } else if (stored && !genericActivityLabel) {
+    message = stored;
+  }
+
+  return {
+    message,
+    valueLabel: valueText,
+    thresholdLabel: thresholdText,
+  };
+}
+
 /**
  * Build the sentence from `type`, `value`, and `threshold`.
  * Pressure alerts store the current pressure in `value` and a delta in
@@ -152,6 +196,9 @@ export function formatAlert(
   unit: TemperatureUnit = 'C',
 ): FormattedAlert {
   const stored = alert.message?.trim() ?? '';
+  if (alert.type === 'low_battery') {
+    return formatLowBattery(alert, stored);
+  }
   const spec = alert.type ? COMPARABLE[alert.type] : undefined;
   const value = alert.value;
   const threshold = alert.threshold;
@@ -249,25 +296,53 @@ export function devicesByUid(
 }
 
 /**
+ * Uid lookup, then serial. The device list does not include
+ * `device_uid_history` (only the single-device response does). After a
+ * Notecard swap the alert still carries the old uid and the stable serial,
+ * which is enough to find the current row. History entries are still honored
+ * when a caller has them.
+ */
+function deviceForAlert(
+  alert: { device_uid: string; serial_number?: string },
+  index: ReadonlyMap<string, AlertDeviceSource>,
+): AlertDeviceSource | undefined {
+  const byUid = index.get(alert.device_uid);
+  if (byUid) return byUid;
+
+  const serial = usableSerial(alert.serial_number);
+  if (!serial) return undefined;
+  for (const device of index.values()) {
+    if (usableSerial(device.serial_number) === serial) return device;
+  }
+  return undefined;
+}
+
+/**
  * Resolve a display name from the device list.
  *
  * `index` undefined means the list has not loaded yet: a real serial on the
- * alert is shown so the card does not flash a shortened uid. Once the list
- * is in hand, a uid with no device row is an orphan.
+ * alert is shown so the card does not flash a shortened uid. With `pending`,
+ * an alert that has no usable serial stays blank until the list settles,
+ * instead of showing the uid and then replacing it with the device name.
+ * Once the list is in hand, a uid with no device row is an orphan.
  */
 export function resolveAlertDevice(
   alert: { device_uid: string; serial_number?: string },
   index: ReadonlyMap<string, AlertDeviceSource> | undefined,
+  options?: { pending?: boolean },
 ): AlertDeviceLabel {
   if (!index) {
     const serial = usableSerial(alert.serial_number);
     if (serial) {
       return { label: serial, serialNumber: serial, known: true };
     }
+    if (options?.pending) {
+      return { label: '', known: false };
+    }
     return orphanLabel(alert.device_uid);
   }
 
-  const device = index.get(alert.device_uid);
+  const device = deviceForAlert(alert, index);
   if (!device) return orphanLabel(alert.device_uid);
 
   const serial = usableSerial(device.serial_number);

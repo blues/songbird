@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   devicesByUid,
   displayDeviceName,
+  formatAlert,
+  formatActivityAlertMessage,
   formatAlertMessage,
   resolveAlertDevice,
 } from './alertDisplay';
@@ -69,6 +71,12 @@ describe('formatAlertMessage', () => {
         'F',
       ),
     ).toBe('Humidity 90.0% exceeds 80.0% threshold');
+    expect(
+      formatAlertMessage(
+        { type: 'humidity_low', value: 10, threshold: 20, message: 'Humidity 10.0% below 20.0% threshold' },
+        'F',
+      ),
+    ).toBe('Humidity 10.0% below 20.0% threshold');
   });
 
   it('falls back to the stored message when value or threshold is missing', () => {
@@ -101,9 +109,39 @@ describe('formatAlertMessage', () => {
 
   it('keeps an ingest battery message that has a voltage but no threshold', () => {
     const message = 'Device shut down due to low battery (2.80V)';
+    expect(formatAlert({ type: 'low_battery', value: 2.8, message }, 'F')).toEqual({
+      message,
+      valueLabel: '2.80V',
+      thresholdLabel: undefined,
+    });
+  });
+
+  it('formats firmware low battery in volts and keeps the charge instruction', () => {
+    // 3.2°C would be 37.8°F. Voltage is not a temperature.
     expect(
-      formatAlertMessage({ type: 'low_battery', value: 2.8, message }, 'C'),
-    ).toBe(message);
+      formatAlertMessage(
+        {
+          type: 'low_battery',
+          value: 3.2,
+          threshold: 3.4,
+          message: 'Battery voltage low. Charge now.',
+        },
+        'F',
+      ),
+    ).toBe('Battery voltage 3.20V below 3.40V threshold. Charge now.');
+  });
+
+  it('rebuilds a generic activity low-battery label from the stored numbers', () => {
+    expect(
+      formatActivityAlertMessage(
+        {
+          type: 'alert',
+          message: 'Low battery alert: 3.2',
+          data: { alert_type: 'low_battery', value: 3.2, threshold: 3.4 },
+        },
+        'C',
+      ),
+    ).toBe('Battery voltage 3.20V below 3.40V threshold');
   });
 });
 
@@ -148,6 +186,23 @@ describe('resolveAlertDevice', () => {
     expect(resolveAlertDevice({ device_uid: 'dev:old' }, index).label).toBe('Swapped Kit');
   });
 
+  it('resolves a swapped notecard by serial when the list has no uid history', () => {
+    const list = devicesByUid([
+      {
+        device_uid: 'dev:new',
+        name: 'Swapped Kit',
+        serial_number: 'songbird-20',
+      },
+    ]);
+    expect(
+      resolveAlertDevice({ device_uid: 'dev:old', serial_number: 'songbird-20' }, list),
+    ).toEqual({
+      label: 'Swapped Kit',
+      serialNumber: 'songbird-20',
+      known: true,
+    });
+  });
+
   it('shortens an orphan uid and keeps the full uid for a tooltip', () => {
     expect(
       resolveAlertDevice(
@@ -163,12 +218,22 @@ describe('resolveAlertDevice', () => {
 
   it('shows a serial already on the alert while the device list is still loading', () => {
     expect(
-      resolveAlertDevice({ device_uid: 'dev:1', serial_number: 'sb-01' }, undefined),
+      resolveAlertDevice({ device_uid: 'dev:1', serial_number: 'sb-01' }, undefined, { pending: true }),
     ).toEqual({
       label: 'sb-01',
       serialNumber: 'sb-01',
       known: true,
     });
+  });
+
+  it('does not shorten a uid while the device list is still loading', () => {
+    expect(
+      resolveAlertDevice(
+        { device_uid: 'dev:868531061598350', serial_number: 'dev:868531061598350' },
+        undefined,
+        { pending: true },
+      ),
+    ).toEqual({ label: '', known: false });
   });
 });
 

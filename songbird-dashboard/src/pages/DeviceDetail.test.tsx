@@ -131,6 +131,24 @@ beforeEach(() => {
   mockUseDeviceAlerts.mockReset();
 });
 
+describe('DeviceDetail alert text', () => {
+  it('keeps the firmware low-battery charge instruction and shows volts', () => {
+    renderDetail([
+      {
+        ...makeAlert('alert-battery'),
+        type: 'low_battery',
+        value: 3.2,
+        threshold: 3.4,
+        message: 'Battery voltage low. Charge now.',
+      },
+    ]);
+
+    expect(
+      screen.getByText('Battery voltage 3.20V below 3.40V threshold. Charge now.'),
+    ).toBeInTheDocument();
+  });
+});
+
 describe('DeviceDetail acknowledge errors', () => {
   it('shows a destructive toast when acknowledging an alert fails', () => {
     failMutation(mockAckMutate, 'network down');

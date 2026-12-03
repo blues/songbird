@@ -174,7 +174,11 @@ export function Alerts() {
   const { canSend: canAcknowledgeAlerts } = useCanSendCommands();
   const { preferences } = usePreferences();
   const tempUnit: TemperatureUnit = preferences.temp_unit === 'fahrenheit' ? 'F' : 'C';
-  const { data: devicesData } = useDevices();
+  const { data: devicesData, isError: devicesError } = useDevices();
+  // One shared devices query (same key as the fleet and devices pages). The
+  // index is undefined until that query settles so a card does not flash a
+  // shortened uid and then replace it with the device name.
+  const devicesPending = devicesData === undefined && !devicesError;
   const deviceIndex = useMemo(
     () => (devicesData ? devicesByUid(devicesData.devices ?? []) : undefined),
     [devicesData],
@@ -362,7 +366,7 @@ export function Alerts() {
               key={alert.alert_id}
               alert={alert}
               tempUnit={tempUnit}
-              device={resolveAlertDevice(alert, deviceIndex)}
+              device={resolveAlertDevice(alert, deviceIndex, { pending: devicesPending })}
               onAcknowledge={handleAcknowledge}
               isAcknowledging={acknowledgeMutation.isPending}
               canAcknowledge={canAcknowledgeAlerts}

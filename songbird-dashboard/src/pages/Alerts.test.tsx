@@ -192,6 +192,44 @@ describe('Alerts device link and units', () => {
     expect(screen.queryByText(/22\.0C/)).not.toBeInTheDocument();
   });
 
+  it('links a swapped notecard by serial when the device list has no uid history', () => {
+    mockUseDevices.mockReturnValue({
+      data: {
+        devices: [
+          { device_uid: 'dev:new', name: 'Swapped Kit', serial_number: 'songbird-20' },
+        ],
+      },
+      isLoading: false,
+    });
+    renderAlerts([
+      {
+        ...makeAlert('alert-swap'),
+        device_uid: 'dev:old',
+        serial_number: 'songbird-20',
+      },
+    ]);
+
+    const link = screen.getByRole('link', { name: /High Temperature/ });
+    expect(link).toHaveAttribute('href', '/devices/songbird-20');
+    expect(link).toHaveTextContent('Swapped Kit');
+    expect(screen.queryByText('dev:old')).not.toBeInTheDocument();
+  });
+
+  it('does not flash a shortened uid while devices are still loading', () => {
+    mockUseDevices.mockReturnValue({ data: undefined, isLoading: true });
+    renderAlerts([
+      {
+        ...makeAlert('alert-loading'),
+        device_uid: 'dev:868531061598350',
+        serial_number: 'dev:868531061598350',
+      },
+    ]);
+
+    expect(screen.queryByTitle('dev:868531061598350')).not.toBeInTheDocument();
+    expect(screen.queryByText('...61598350')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
   it('shows a shortened uid with a tooltip and no device link for an orphan alert', () => {
     mockUseDevices.mockReturnValue({ data: { devices: [] }, isLoading: false });
     renderAlerts([
