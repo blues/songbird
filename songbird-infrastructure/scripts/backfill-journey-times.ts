@@ -8,7 +8,11 @@
  * start_time. This scan finds those rows and rows whose end is earlier than
  * the latest location point (or whose start is later than the earliest
  * point). Repaired start_time only moves earlier and repaired end_time only
- * moves later. With no location points, a swapped pair is un-swapped.
+ * moves later. With no location points, a swapped pair is un-swapped; a
+ * journey with no points and no swapped pair is left alone (never written
+ * as zero). --apply writes each bound in its own conditional update, so a
+ * live ingest that already moved end_time later or start_time earlier is
+ * not overwritten.
  *
  * Dry-run is the default. It prints counts and a sample of journey ids.
  *
@@ -104,6 +108,63 @@ export function planJourneyTimeFix(
 
 export function journeySampleId(deviceUid: string, journeyId: number): string {
   return `${deviceUid}#${journeyId}`;
+}
+
+export interface JourneyTimeAttributeWrite {
+  attribute: 'start_time' | 'end_time';
+  alias: '#start_time' | '#end_time';
+  valueName: ':start_time' | ':end_time';
+  value: number;
+  updateExpression: string;
+  /**
+   * Item must still exist. start_time is written only when missing or
+   * strictly later than `value` (move earlier). end_time is written only
+   * when missing or strictly earlier than `value` (move later).
+   */
+  conditionExpression: string;
+}
+
+const START_TIME_CONDITION =
+  'attribute_exists(device_uid) AND (attribute_not_exists(#start_time) OR #start_time > :start_time)';
+const END_TIME_CONDITION =
+  'attribute_exists(device_uid) AND (attribute_not_exists(#end_time) OR #end_time < :end_time)';
+
+/**
+ * Conditional updates for one planned repair.
+ *
+ * A bound that already matches the plan is omitted. The conditions compare
+ * against the row at write time, in milliseconds, so a live ingest that
+ * moved the bound further in the allowed direction is not clobbered.
+ */
+export function journeyTimeAttributeWrites(
+  current: JourneyTimes,
+  fix: JourneyTimeFix
+): JourneyTimeAttributeWrite[] {
+  const writes: JourneyTimeAttributeWrite[] = [];
+  const start = finiteNumber(current.start_time) ? current.start_time : undefined;
+  const end = finiteNumber(current.end_time) ? current.end_time : undefined;
+
+  if (start === undefined || fix.start_time < start) {
+    writes.push({
+      attribute: 'start_time',
+      alias: '#start_time',
+      valueName: ':start_time',
+      value: fix.start_time,
+      updateExpression: 'SET #start_time = :start_time',
+      conditionExpression: START_TIME_CONDITION,
+    });
+  }
+  if (end === undefined || fix.end_time > end) {
+    writes.push({
+      attribute: 'end_time',
+      alias: '#end_time',
+      valueName: ':end_time',
+      value: fix.end_time,
+      updateExpression: 'SET #end_time = :end_time',
+      conditionExpression: END_TIME_CONDITION,
+    });
+  }
+  return writes;
 }
 
 export interface BackfillArgs {
@@ -289,32 +350,45 @@ async function backfill(args: BackfillArgs): Promise<void> {
           continue;
         }
 
-        await docClient.send(new UpdateCommand({
-          TableName: args.journeysTable,
-          Key: {
-            device_uid: item.device_uid,
-            journey_id: item.journey_id,
-          },
-          UpdateExpression: 'SET #start_time = :start_time, #end_time = :end_time',
-          ConditionExpression: 'attribute_exists(device_uid)',
-          ExpressionAttributeNames: {
-            '#start_time': 'start_time',
-            '#end_time': 'end_time',
-          },
-          ExpressionAttributeValues: {
-            ':start_time': fix.start_time,
-            ':end_time': fix.end_time,
-          },
-        }));
-        stats.updated += 1;
-      } catch (error) {
-        if (isConditionalCheckFailed(error)) {
-          stats.skipped += 1;
-          console.log(`SKIP ${sampleId}: journey disappeared before update`);
-        } else {
-          stats.errors += 1;
-          console.error(`ERROR ${sampleId}:`, error);
+        const writes = journeyTimeAttributeWrites(item, fix);
+        let wrote = false;
+        let conditionalSkips = 0;
+        for (const write of writes) {
+          try {
+            await docClient.send(new UpdateCommand({
+              TableName: args.journeysTable,
+              Key: {
+                device_uid: item.device_uid,
+                journey_id: item.journey_id,
+              },
+              UpdateExpression: write.updateExpression,
+              ConditionExpression: write.conditionExpression,
+              ExpressionAttributeNames: {
+                [write.alias]: write.attribute,
+              },
+              ExpressionAttributeValues: {
+                [write.valueName]: write.value,
+              },
+            }));
+            wrote = true;
+          } catch (error) {
+            if (!isConditionalCheckFailed(error)) {
+              throw error;
+            }
+            conditionalSkips += 1;
+            console.log(
+              `SKIP ${sampleId} ${write.attribute}: live bound already moved or the journey was deleted`
+            );
+          }
         }
+        if (wrote) {
+          stats.updated += 1;
+        } else if (conditionalSkips > 0) {
+          stats.skipped += 1;
+        }
+      } catch (error) {
+        stats.errors += 1;
+        console.error(`ERROR ${sampleId}:`, error);
       }
     }
 

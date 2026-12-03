@@ -405,7 +405,9 @@ Dashboard API endpoints require a valid Cognito JWT token in the `Authorization`
 
 `scripts/backfill-journey-times.ts` repairs `songbird-journeys` rows whose `end_time` moved backward. Times in that table are Unix **milliseconds**.
 
-The scan is paginated. For each journey it queries location points on the `journey-index` GSI (also paginated) and recomputes bounds from those points: `start_time` only moves earlier, `end_time` only moves later. Rows with `end_time < start_time` and no points are un-swapped. Dry-run is the default and prints counts plus a sample of ids.
+The scan is paginated. For each journey it queries location points on the `journey-index` GSI (also paginated) and recomputes bounds from those points: `start_time` only moves earlier, `end_time` only moves later. Rows with `end_time < start_time` and no points are un-swapped. A journey with no points and an ordered window is skipped, not written as zero. Dry-run is the default and prints counts plus a sample of ids.
+
+`--apply` writes each bound with its own condition, in milliseconds: `end_time` only when the attribute is missing or strictly earlier than the new value, `start_time` only when missing or strictly later. A live update that already moved the bound further is left in place. The item must still exist, so a deleted journey is not recreated.
 
 ```bash
 # Preview. Table names and region fall back to JOURNEYS_TABLE, LOCATIONS_TABLE, and AWS_REGION.

@@ -218,6 +218,7 @@ function installIdempotencyStore(options?: {
   initial?: Record<string, any> | null;
   failComplete?: boolean;
   failDelete?: boolean;
+  onDataUpdate?: (input: any) => unknown;
 }) {
   const items = new Map<string, Record<string, any>>();
   if (options?.initial?.event_id) {
@@ -250,6 +251,9 @@ function installIdempotencyStore(options?: {
 
   ddbMock.on(UpdateCommand).callsFake((input: any) => {
     if (input.TableName !== process.env.IDEMPOTENCY_TABLE) {
+      if (options?.onDataUpdate) {
+        return options.onDataUpdate(input);
+      }
       return Promise.resolve({});
     }
     if (options?.failComplete) {
@@ -892,6 +896,62 @@ describe('handler - journey time monotonicity', () => {
     );
     expect(stats!.args[0].input.UpdateExpression).not.toContain('#end_time');
     expect(stats!.args[0].input.ExpressionAttributeValues?.[':end_time']).toBeUndefined();
+  });
+
+  it('completes the claim when the end_time condition fails', async () => {
+    const eventId = 'evt-end-condition';
+    const items = installIdempotencyStore({
+      onDataUpdate: (input) => {
+        if (
+          input.TableName === process.env.JOURNEYS_TABLE &&
+          String(input.ConditionExpression ?? '').includes('#end_time')
+        ) {
+          return Promise.reject(conditionalCheckFailed());
+        }
+        return Promise.resolve({});
+      },
+    });
+
+    const result = await handler(trackPoint({
+      eventId,
+      jcount: 3,
+      whereWhen: 1700000100,
+    }));
+
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('ok');
+    expect(items.get(eventId)?.status).toBe('complete');
+    const releases = ddbMock.commandCalls(DeleteCommand).filter(
+      (call) => call.args[0].input.TableName === process.env.IDEMPOTENCY_TABLE
+    );
+    expect(releases).toHaveLength(0);
+  });
+
+  it('releases the claim and returns 500 when a journey timestamp update fails', async () => {
+    const eventId = 'evt-end-throttle';
+    const items = installIdempotencyStore({
+      onDataUpdate: (input) => {
+        if (
+          input.TableName === process.env.JOURNEYS_TABLE &&
+          String(input.ConditionExpression ?? '').includes('#end_time')
+        ) {
+          const error = new Error('provisioned throughput exceeded');
+          error.name = 'ProvisionedThroughputExceededException';
+          return Promise.reject(error);
+        }
+        return Promise.resolve({});
+      },
+    });
+
+    const result = await handler(trackPoint({
+      eventId,
+      jcount: 3,
+      whereWhen: 1700000100,
+    }));
+
+    expect(result.statusCode).toBe(500);
+    expect(JSON.parse(result.body).error).toBe('Internal server error');
+    expect(items.has(eventId)).toBe(false);
   });
 });
 

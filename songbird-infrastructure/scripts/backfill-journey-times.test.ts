@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { parseBackfillArgs, planJourneyTimeFix } from './backfill-journey-times';
+import {
+  journeyTimeAttributeWrites,
+  parseBackfillArgs,
+  planJourneyTimeFix,
+} from './backfill-journey-times';
 
 describe('planJourneyTimeFix', () => {
   it('un-swaps end_time and start_time when the journey has no points', () => {
@@ -82,6 +86,83 @@ describe('planJourneyTimeFix', () => {
   it('returns null when there is nothing to repair', () => {
     expect(planJourneyTimeFix({ start_time: 10, end_time: 10 }, [])).toBeNull();
     expect(planJourneyTimeFix({}, null)).toBeNull();
+  });
+});
+
+describe('journeyTimeAttributeWrites', () => {
+  it('writes end_time only when the new value is later, and only under that condition', () => {
+    const writes = journeyTimeAttributeWrites(
+      { start_time: 1_700_000_000_000, end_time: 1_700_000_400_000 },
+      {
+        start_time: 1_700_000_000_000,
+        end_time: 1_700_000_800_000,
+        reasons: ['end_before_max_point'],
+      }
+    );
+    expect(writes).toEqual([
+      {
+        attribute: 'end_time',
+        alias: '#end_time',
+        valueName: ':end_time',
+        value: 1_700_000_800_000,
+        updateExpression: 'SET #end_time = :end_time',
+        conditionExpression:
+          'attribute_exists(device_uid) AND (attribute_not_exists(#end_time) OR #end_time < :end_time)',
+      },
+    ]);
+  });
+
+  it('writes start_time only when the new value is earlier', () => {
+    const writes = journeyTimeAttributeWrites(
+      { start_time: 1_700_000_000_000, end_time: 1_700_000_800_000 },
+      {
+        start_time: 1_699_999_000_000,
+        end_time: 1_700_000_800_000,
+        reasons: ['start_after_min_point'],
+      }
+    );
+    expect(writes.map((write) => write.attribute)).toEqual(['start_time']);
+    expect(writes[0]?.value).toBe(1_699_999_000_000);
+    expect(writes[0]?.conditionExpression).toBe(
+      'attribute_exists(device_uid) AND (attribute_not_exists(#start_time) OR #start_time > :start_time)'
+    );
+  });
+
+  it('splits an un-swap so a live later end_time is not pulled backward', () => {
+    const writes = journeyTimeAttributeWrites(
+      { start_time: 1_700_003_600_000, end_time: 1_700_000_000_000 },
+      {
+        start_time: 1_700_000_000_000,
+        end_time: 1_700_003_600_000,
+        reasons: ['end_before_start'],
+      }
+    );
+    expect(writes.map((write) => [write.attribute, write.value])).toEqual([
+      ['start_time', 1_700_000_000_000],
+      ['end_time', 1_700_003_600_000],
+    ]);
+    expect(writes.every((write) => write.conditionExpression.includes('attribute_exists(device_uid)'))).toBe(true);
+  });
+
+  it('does not emit a write that would move end backward or start forward', () => {
+    expect(journeyTimeAttributeWrites(
+      { start_time: 100, end_time: 900 },
+      { start_time: 400, end_time: 500, reasons: ['end_before_start'] }
+    )).toEqual([]);
+  });
+
+  it('fills a missing end_time and does not emit a write that would not move the bound', () => {
+    const writes = journeyTimeAttributeWrites(
+      { start_time: 1_700_000_000_000 },
+      {
+        start_time: 1_700_000_000_000,
+        end_time: 1_700_000_400_000,
+        reasons: ['end_before_max_point'],
+      }
+    );
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.attribute).toBe('end_time');
+    expect(writes[0]?.conditionExpression).toContain('attribute_not_exists(#end_time)');
   });
 });
 
