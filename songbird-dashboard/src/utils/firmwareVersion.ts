@@ -42,6 +42,15 @@ export type FirmwareTextPart =
   | { type: 'firmware'; info: FirmwareVersionInfo };
 
 export function splitFirmwareText(input: string): FirmwareTextPart[] {
+  if (typeof input !== 'string' || input.length === 0) return [];
+  try {
+    return splitFirmwareTextInner(input);
+  } catch {
+    return [{ type: 'text', text: input }];
+  }
+}
+
+function splitFirmwareTextInner(input: string): FirmwareTextPart[] {
   const spans = findObjectSpans(input);
   if (spans.length === 0) {
     return input ? [{ type: 'text', text: input }] : [];
@@ -267,7 +276,15 @@ function pythonishToJson(input: string): string {
           else body += next;
           continue;
         }
-        if (ch === quote) break;
+        if (ch === quote) {
+          // An apostrophe inside a value ("Blues Inc.'s") is not the closer.
+          // A real closer is followed by a dict delimiter or the end of input.
+          if (quote === "'" && !singleQuoteCloses(input, i)) {
+            body += ch;
+            continue;
+          }
+          break;
+        }
         body += ch;
       }
       out.push(JSON.stringify(body));
@@ -284,9 +301,27 @@ function pythonishToJson(input: string): string {
       else out.push(JSON.stringify(ident));
       continue;
     }
+    if (c === ',') {
+      let j = i + 1;
+      while (j < input.length && isSpace(input[j])) j++;
+      if (j < input.length && (input[j] === '}' || input[j] === ']')) continue;
+    }
     out.push(c);
   }
-  return out.join('').replace(/,\s*([}\]])/g, '$1');
+  return out.join('');
+}
+
+/** True when a `'` at `index` ends a single-quoted dict string. */
+function singleQuoteCloses(input: string, index: number): boolean {
+  let j = index + 1;
+  while (j < input.length && isSpace(input[j])) j++;
+  if (j >= input.length) return true;
+  const next = input[j];
+  return next === ',' || next === '}' || next === ']' || next === ':';
+}
+
+function isSpace(ch: string): boolean {
+  return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t';
 }
 
 function looksLikeFirmwareAttempt(raw: string): boolean {
@@ -311,7 +346,10 @@ function findObjectSpans(input: string): ObjectSpan[] {
         i++;
         continue;
       }
-      if (c === quote) quote = null;
+      if (c === quote) {
+        if (quote === "'" && !singleQuoteCloses(input, i)) continue;
+        quote = null;
+      }
       continue;
     }
     if ((c === '"' || c === "'") && depth > 0) {

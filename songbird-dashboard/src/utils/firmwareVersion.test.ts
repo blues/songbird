@@ -80,6 +80,18 @@ describe('parseFirmwareVersion', () => {
   it('parses a plain version string', () => {
     expect(parseFirmwareVersion('  1.2.3  ')).toEqual({ version: '1.2.3' });
     expect(parseFirmwareVersion('notecard-7.2.2')).toEqual({ version: 'notecard-7.2.2' });
+    expect(parseFirmwareVersion('notecard-7.5.2.17004')).toEqual({ version: 'notecard-7.5.2.17004' });
+    expect(parseFirmwareVersion('1.7.17-reva')).toEqual({ version: '1.7.17-reva' });
+  });
+
+  it('keeps an apostrophe inside a single-quoted value', () => {
+    expect(
+      parseFirmwareVersion("{'org':'Blues Inc.'s', 'product':'Songbird', 'version':'1.2.3'}"),
+    ).toMatchObject({
+      version: '1.2.3',
+      org: "Blues Inc.'s",
+      product: 'Songbird',
+    });
   });
 
   it('returns null for garbage, missing version, and empty input', () => {
@@ -142,5 +154,65 @@ describe('splitFirmwareText', () => {
     expect(parts.map((part) => (part.type === 'text' ? part.text : part.info.version)).join('')).not.toContain(
       '{',
     );
+  });
+
+  it('keeps a prefix and suffix when a value contains an apostrophe', () => {
+    const message =
+      "Firmware update: {'org':'Blues Inc.'s', 'product':'Songbird', 'version':'1.2.3', 'built':'Jan 1 2026'} (applied)";
+    const parts = splitFirmwareText(message);
+    expect(parts.map((part) => (part.type === 'text' ? part.text : part.info.version))).toEqual([
+      'Firmware update: ',
+      '1.2.3',
+      ' (applied)',
+    ]);
+    const firmware = parts.find((part) => part.type === 'firmware');
+    expect(firmware && firmware.type === 'firmware' ? firmware.info.org : undefined).toBe("Blues Inc.'s");
+  });
+
+  it('leaves non-firmware health text unchanged, including braces', () => {
+    for (const text of ['device restarted due to low power', 'Temperature {C} is fine', "Device's version is current"]) {
+      const joined = splitFirmwareText(text)
+        .map((part) => (part.type === 'text' ? part.text : part.info.version))
+        .join('');
+      expect(joined).toBe(text);
+    }
+  });
+
+  it('does not throw or hang on hostile inputs', () => {
+    const samples: unknown[] = [
+      null,
+      undefined,
+      0,
+      1.2,
+      [],
+      ['1.2.3'],
+      { version: ['1.2.3'] },
+      "'notecard-7.5.2.17004'",
+      '"notecard-7.5.2.17004"',
+      "{'version':",
+      "{'org':'Blues Inc.'s', 'version':'1.2.3', 'product':",
+      '{'.repeat(2000) + "'version':'1.2.3'" + '}'.repeat(2000),
+      "{'version':'" + '\\'.repeat(20000),
+      "{'org':'" + 'A'.repeat(20000) + "', 'version':'9.9.9'}",
+      "{'version':'1.2.3','debug':True,'beta':False,'extra':None,}",
+      {
+        organization: 'Blues Wireless',
+        product: 'Notecard',
+        version: 'notecard-7.5.2.17004',
+        ver_major: 7,
+        ver_minor: 5,
+        ver_patch: 2,
+        ver_build: 17004,
+        built: 'Jan 01 2024 12:00:00',
+      },
+    ];
+    const started = Date.now();
+    for (const sample of samples) {
+      expect(() => parseFirmwareVersion(sample)).not.toThrow();
+      parseFirmwareVersion(sample);
+    }
+    expect(() => splitFirmwareText("Health: {'version':'1.2.3'} tail")).not.toThrow();
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(parseFirmwareVersion('notecard-7.5.2.17004')?.version).toBe('notecard-7.5.2.17004');
   });
 });

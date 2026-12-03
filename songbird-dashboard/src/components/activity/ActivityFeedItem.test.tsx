@@ -38,4 +38,28 @@ describe('ActivityFeedItem', () => {
     expect(screen.getByText('Journey started')).toBeInTheDocument();
     expect(screen.queryByText(/Firmware/)).not.toBeInTheDocument();
   });
+
+  it('keeps prefix and suffix around a dict that contains an apostrophe', () => {
+    const message =
+      "Firmware update: {'org':'Blues Inc.'s', 'product':'Songbird', 'version':'1.2.3'} (applied)";
+    const { container } = render(<ActivityFeedItem item={item(message)} onSelect={vi.fn()} />);
+
+    expect(container.textContent).toContain('Firmware update:');
+    expect(container.textContent).toContain('(applied)');
+    expect(container.textContent).not.toContain('{');
+    expect(screen.getByText('Firmware 1.2.3')).toBeInTheDocument();
+    expect(screen.getByTitle(/Blues Inc\.'s/)).toBeInTheDocument();
+  });
+
+  it('renders markup in a firmware field as text', () => {
+    const message =
+      "Firmware update: {'org':'<img src=x onerror=alert(1)>', 'description':'<script>alert(1)</script>', 'version':'1.2.3'}";
+    const { container } = render(<ActivityFeedItem item={item(message)} onSelect={vi.fn()} />);
+
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('script')).toBeNull();
+    expect(screen.getByText('Firmware 1.2.3')).toBeInTheDocument();
+    expect(screen.getByTitle(/<img src=x onerror=alert\(1\)>/)).toBeInTheDocument();
+    expect(screen.getByTitle(/<script>alert\(1\)<\/script>/)).toBeInTheDocument();
+  });
 });
