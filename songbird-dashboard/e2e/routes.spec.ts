@@ -6,6 +6,37 @@ test.describe('authenticated routes', () => {
     await signInForE2E(page);
   });
 
+  test('header fleet selection filters the dashboard device list', async ({ page, harness }) => {
+    const deviceListUrls: string[] = [];
+    page.on('request', (request) => {
+      const url = new URL(request.url());
+      if (request.method() === 'GET' && url.pathname === '/v1/devices') {
+        deviceListUrls.push(`${url.pathname}${url.search}`);
+      }
+    });
+
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: 'Fleet Dashboard' })).toBeVisible();
+    await expect(visibleText(page, 'Field Kit Alpha')).toBeVisible();
+    await expect(visibleText(page, 'Field Kit Beta')).toBeVisible();
+
+    const fleetSelect = page.locator('header').getByRole('combobox');
+    await fleetSelect.click();
+    await page.getByRole('option', { name: 'Demo Fleet' }).click();
+
+    await expect(visibleText(page, 'Field Kit Alpha')).toBeVisible();
+    await expect(page.getByText('Field Kit Beta')).toHaveCount(0);
+    expect(deviceListUrls.some((url) => url.includes('fleet=fleet-demo'))).toBe(true);
+    expect(deviceListUrls.some((url) => url.includes('fleet_uid='))).toBe(false);
+
+    await fleetSelect.click();
+    await page.getByRole('option', { name: 'All Fleets' }).click();
+    await expect(visibleText(page, 'Field Kit Alpha')).toBeVisible();
+    await expect(visibleText(page, 'Field Kit Beta')).toBeVisible();
+
+    assertHermetic(harness);
+  });
+
   test('dashboard shows the fleet summary', async ({ page, harness }) => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: 'Fleet Dashboard' })).toBeVisible();

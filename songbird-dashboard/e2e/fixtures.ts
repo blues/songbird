@@ -121,6 +121,24 @@ export const fleet: NotehubFleet = {
   created: NOW,
 };
 
+export const warehouseFleet: NotehubFleet = {
+  uid: 'fleet-warehouse',
+  name: 'Warehouse',
+  created: NOW,
+};
+
+/** Second device so a header fleet selection can hide one of the two. */
+export const warehouseDevice: Device = {
+  ...device,
+  serial_number: 'songbird02-bds',
+  device_uid: 'dev:864475040000002',
+  name: 'Field Kit Beta',
+  fleet_uid: warehouseFleet.uid,
+  fleet_name: warehouseFleet.name,
+};
+
+const e2eDevices: Device[] = [device, warehouseDevice];
+
 const telemetryPoint = {
   time: NOW,
   temperature: 21.5,
@@ -208,7 +226,12 @@ export function fixtureFor(method: string, url: URL): unknown | undefined {
   const path = url.pathname;
 
   if (path === '/v1/devices') {
-    return { devices: [device], total: 1 } satisfies DevicesResponse;
+    // The devices Lambda filters on `fleet` (Notehub fleet UID), not `fleet_uid`.
+    const fleetParam = url.searchParams.get('fleet');
+    const devices = fleetParam
+      ? e2eDevices.filter((item) => item.fleet_uid === fleetParam)
+      : e2eDevices;
+    return { devices, total: devices.length } satisfies DevicesResponse;
   }
   if (path === '/v1/devices/unassigned') {
     return { devices: [] } satisfies UnassignedDevicesResponse;
@@ -245,7 +268,7 @@ export function fixtureFor(method: string, url: URL): unknown | undefined {
     return { commands: [command], total: 1 } satisfies AllCommandsResponse;
   }
   if (path === '/v1/notehub/fleets') {
-    return { fleets: [fleet] } satisfies NotehubFleetsResponse;
+    return { fleets: [fleet, warehouseFleet] } satisfies NotehubFleetsResponse;
   }
   if (path === '/v1/notehub/status') {
     return {
