@@ -93,7 +93,7 @@ export const command: Command = {
   status: 'ok',
   created_at: NOW,
   ack_status: 'ok',
-  ack_message: 'pong',
+  message: 'pong',
 };
 
 export const activity: ActivityItem = {

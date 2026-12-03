@@ -151,7 +151,8 @@ function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete
         <StatusBadge status={command.status} />
       </TableCell>
       <TableCell className="text-muted-foreground">
-        {command.ack_message || '-'}
+        {/* Ingest writes the device ack on `message`. `ack_message` is legacy. */}
+        {command.message || command.ack_message || '-'}
       </TableCell>
       <TableCell className="text-muted-foreground">
         {formatRelativeTime(command.created_at)}

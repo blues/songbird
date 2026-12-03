@@ -154,6 +154,11 @@ export interface Command {
   sent_at?: string;
   acknowledged_at?: string;
   ack_status?: 'ok' | 'error' | 'ignored';
+  /**
+   * Device acknowledgement text. Ingest stores this as `message`.
+   * `ack_message` is only a fallback for older rows.
+   */
+  message?: string;
   ack_message?: string;
 }
 
