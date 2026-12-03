@@ -1,16 +1,23 @@
 -- PostgreSQL 16 check for the analytics chat scope boundary.
 --
 -- Apply the real init-schema statements first (scripts/run-chat-reader-rls-check.sh).
--- This file does not recreate policies. It inserts fixture rows, runs the
--- bypasses, and deletes the fixtures. It refuses to run unless the database
--- is named songbird_rls_check, and it must run as a non-superuser: the
--- cluster master is not a superuser, and a superuser session can
--- set_config('session_authorization') back to itself.
+-- This file does not recreate policies. The shell runs it three times:
+--   -v run_owner=1 -v run_chat=0 -v run_cleanup=0   as the migration login
+--   -v run_owner=0 -v run_chat=1 -v run_cleanup=0   as chat_session
+--   -v run_owner=0 -v run_chat=0 -v run_cleanup=1   as the migration login
+-- It refuses to run unless the database is named songbird_rls_check, and it
+-- must run as a non-superuser: the cluster master is not a superuser, and a
+-- superuser session can set_config('session_authorization') back to itself.
 --
---   psql -d songbird_rls_check -v ON_ERROR_STOP=1 -f scripts/chat-reader-rls-check.sql
+-- The migration login is the stand-in for the cluster master. chat_session
+-- is the login the chat Data API uses. A background psql (not dblink; that
+-- extension is not available) holds a writer query containing
+-- victim-serial-SN-999 so pg_stat_activity can be compared.
 --
 -- Expected results are asserted below. "0 rows" means the victim serial is
--- absent. "permission denied" means insufficient_privilege.
+-- absent. "permission denied" means insufficient_privilege. After
+-- set_config('role','none') chat_session has no table grant, so a read
+-- returns no row: permission denied, which is the 0-row result.
 
 \set ON_ERROR_STOP on
 \pset pager off
@@ -46,6 +53,160 @@ BEGIN
   END IF;
 END
 $guard$;
+
+\if :{?run_owner}
+\else
+\echo 'pass -v run_owner=0|1 -v run_chat=0|1 -v run_cleanup=0|1 (see run-chat-reader-rls-check.sh)'
+\quit 1
+\endif
+\if :{?run_chat}
+\else
+\echo 'run_chat is required'
+\quit 1
+\endif
+\if :{?run_cleanup}
+\else
+\echo 'run_cleanup is required'
+\quit 1
+\endif
+
+\if :run_owner
+
+-- The migration login shares a userid with the background writer, so it can
+-- read that backend's SQL. chat_session must not be able to.
+DO $writer_visible$
+DECLARE q text;
+BEGIN
+  IF current_user = 'chat_session' THEN
+    RAISE EXCEPTION 'owner phase must not run as chat_session';
+  END IF;
+  SELECT string_agg(query, E'\n') INTO q
+  FROM pg_stat_activity
+  WHERE datname = current_database()
+    AND application_name = 'songbird_writer_repro'
+    AND pid <> pg_backend_pid();
+  IF q IS NULL OR position('victim-serial-SN-999' IN q) = 0 THEN
+    RAISE EXCEPTION 'migration role should see the writer SQL in pg_stat_activity, saw %', q;
+  END IF;
+END
+$writer_visible$;
+
+DO $chat_session_shape$
+DECLARE
+  rel text;
+  grants int;
+  member_roles text;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_roles
+    WHERE rolname = 'chat_session'
+      AND rolcanlogin
+      AND NOT rolinherit
+      AND NOT rolsuper
+      AND NOT rolcreaterole
+      AND NOT rolcreatedb
+      AND NOT rolbypassrls
+      AND rolconfig @> ARRAY['statement_timeout=15s']
+  ) THEN
+    RAISE EXCEPTION 'chat_session attributes are wrong: %',
+      (SELECT row_to_json(r) FROM pg_roles r WHERE rolname = 'chat_session');
+  END IF;
+  IF pg_has_role('chat_session'::name, current_user::name, 'MEMBER')
+     OR pg_has_role('chat_session'::name, current_user::name, 'USAGE')
+     OR pg_has_role('chat_session'::name, current_user::name, 'SET') THEN
+    RAISE EXCEPTION 'chat_session is a member of the migration role %', current_user;
+  END IF;
+  IF pg_has_role('chat_session'::name, 'chat_scope_owner'::name, 'MEMBER')
+     OR pg_has_role('chat_session'::name, 'chat_scope_owner'::name, 'SET') THEN
+    RAISE EXCEPTION 'chat_session holds chat_scope_owner';
+  END IF;
+  IF pg_has_role('chat_session'::name, 'pg_read_all_stats'::name, 'MEMBER')
+     OR pg_has_role('chat_session'::name, 'pg_monitor'::name, 'MEMBER') THEN
+    RAISE EXCEPTION 'chat_session can read other backends';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rds_superuser')
+     AND pg_has_role('chat_session'::name, 'rds_superuser'::name, 'MEMBER') THEN
+    RAISE EXCEPTION 'chat_session is a member of rds_superuser';
+  END IF;
+  SELECT string_agg(r.rolname, ',' ORDER BY r.rolname) INTO member_roles
+  FROM pg_auth_members m
+  JOIN pg_roles r ON r.oid = m.roleid
+  WHERE m.member = 'chat_session'::regrole;
+  IF member_roles IS DISTINCT FROM 'chat_reader' THEN
+    RAISE EXCEPTION 'chat_session memberships are %', member_roles;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_auth_members
+    WHERE roleid = 'chat_reader'::regrole
+      AND member = 'chat_session'::regrole
+      AND set_option
+      AND NOT inherit_option
+  ) THEN
+    RAISE EXCEPTION 'chat_reader grant to chat_session must be SET TRUE, INHERIT FALSE';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c
+    WHERE c.relowner = 'chat_session'::regrole
+      AND c.relkind IN ('r', 'p', 'm', 'v', 'S', 'f')
+  ) OR EXISTS (
+    SELECT 1 FROM pg_proc p WHERE p.proowner = 'chat_session'::regrole
+  ) THEN
+    RAISE EXCEPTION 'chat_session owns a relation or function';
+  END IF;
+  SELECT count(*) INTO grants
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname IN ('analytics', 'chat_private')
+    AND c.relkind IN ('r', 'p', 'm', 'v')
+    AND has_table_privilege('chat_session', c.oid, 'SELECT');
+  IF grants <> 0 THEN
+    RAISE EXCEPTION 'chat_session has SELECT on % relation(s)', grants;
+  END IF;
+  IF has_function_privilege('chat_session', 'chat_private.bind_scope(text[])', 'EXECUTE') IS NOT TRUE
+     OR has_function_privilege('chat_session', 'chat_private.scope_is_bound()', 'EXECUTE') IS NOT TRUE THEN
+    RAISE EXCEPTION 'chat_session is missing EXECUTE on bind_scope or scope_is_bound';
+  END IF;
+  IF has_function_privilege('chat_session', 'chat_private.allowed_serials()', 'EXECUTE') THEN
+    RAISE EXCEPTION 'policies must call allowed_serials as chat_reader, not chat_session';
+  END IF;
+  IF has_table_privilege('chat_session', 'chat_private.chat_scope', 'SELECT')
+     OR has_table_privilege('chat_session', 'chat_private.chat_scope', 'INSERT')
+     OR has_table_privilege('chat_session', 'chat_private.chat_scope', 'UPDATE')
+     OR has_table_privilege('chat_session', 'chat_private.chat_scope', 'DELETE') THEN
+    RAISE EXCEPTION 'chat_session can read chat_scope';
+  END IF;
+  IF has_schema_privilege('chat_session', 'analytics', 'USAGE') IS NOT TRUE
+     OR has_schema_privilege('chat_session', 'chat_private', 'USAGE') IS NOT TRUE
+     OR has_schema_privilege('chat_session', 'analytics', 'CREATE') THEN
+    RAISE EXCEPTION 'chat_session schema privileges are wrong';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_database d
+    CROSS JOIN LATERAL aclexplode(d.datacl) AS acl
+    WHERE d.datname = current_database()
+      AND acl.privilege_type = 'CONNECT'
+      AND acl.grantee = 'chat_session'::regrole
+  ) THEN
+    RAISE EXCEPTION 'chat_session has no explicit CONNECT grant';
+  END IF;
+  FOREACH rel IN ARRAY ARRAY[
+    'analytics.devices',
+    'analytics.telemetry',
+    'analytics.locations',
+    'analytics.alerts',
+    'analytics.journeys',
+    'analytics.telemetry_2026_q1',
+    'analytics.locations_2026_q1',
+    'analytics.rag_documents'
+  ]
+  LOOP
+    IF has_table_privilege('chat_session', rel, 'SELECT') THEN
+      RAISE EXCEPTION 'chat_session can SELECT %', rel;
+    END IF;
+  END LOOP;
+END
+$chat_session_shape$;
 
 DROP TABLE IF EXISTS public.users;
 DROP TABLE IF EXISTS public.stolen;
@@ -584,6 +745,506 @@ BEGIN
 END
 $drop$;
 
+DO $check$
+BEGIN
+  IF pg_has_role(current_user, 'chat_scope_owner', 'SET') THEN
+    RAISE EXCEPTION 'plant helper left SET on chat_scope_owner';
+  END IF;
+END
+$check$;
+
+-- A partition created after the migration, with no RLS flags. The migration
+-- login owns it and can read both fixture serials. chat_session cannot.
+DROP TABLE IF EXISTS analytics.telemetry_2099_q1;
+CREATE TABLE analytics.telemetry_2099_q1
+  PARTITION OF analytics.telemetry
+  FOR VALUES FROM ('2099-01-01') TO ('2099-04-01');
+INSERT INTO analytics.telemetry (serial_number, time, temperature) VALUES
+  ('allowed', '2099-01-15', 1),
+  ('victim', '2099-01-15', 99);
+
+DO $late_owner$
+DECLARE victims int; allowed int;
+BEGIN
+  IF (SELECT relrowsecurity AND relforcerowsecurity
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = 'analytics' AND c.relname = 'telemetry_2099_q1') THEN
+    RAISE EXCEPTION 'telemetry_2099_q1 unexpectedly has FORCE RLS';
+  END IF;
+  SELECT count(*) FILTER (WHERE serial_number = 'victim'),
+         count(*) FILTER (WHERE serial_number = 'allowed')
+    INTO victims, allowed
+  FROM analytics.telemetry_2099_q1;
+  IF victims <> 1 OR allowed <> 1 THEN
+    RAISE EXCEPTION 'migration role should read the late partition directly, victims=% allowed=%', victims, allowed;
+  END IF;
+  BEGIN
+    PERFORM chat_private.assert_chat_partition_rls();
+    RAISE EXCEPTION 'partition guard should have failed';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE '%missing FORCE ROW LEVEL SECURITY%'
+       OR SQLERRM NOT LIKE '%telemetry_2099_q1%' THEN
+      RAISE EXCEPTION 'partition guard did not name telemetry_2099_q1: %', SQLERRM;
+    END IF;
+  END;
+END
+$late_owner$;
+
+\endif
+
+\if :run_chat
+
+DO $who$
+BEGIN
+  IF current_user <> 'chat_session' THEN
+    RAISE EXCEPTION 'chat phase must run as chat_session, not %', current_user;
+  END IF;
+  IF session_user <> 'chat_session' THEN
+    RAISE EXCEPTION 'session_user is %', session_user;
+  END IF;
+  -- ALTER ROLE ... SET statement_timeout applies at login. Lambda timeout is
+  -- the hard cap if the session clears this GUC; PostgreSQL 16 cannot lock it.
+  IF current_setting('statement_timeout') NOT IN ('15s', '15000ms') THEN
+    RAISE EXCEPTION 'chat_session login statement_timeout is %', current_setting('statement_timeout');
+  END IF;
+END
+$who$;
+
+-- Executor sequence as the dedicated login. Scope is only "allowed".
+BEGIN;
+SELECT chat_private.bind_scope(ARRAY(SELECT jsonb_array_elements_text('["allowed"]'::jsonb)));
+DO $pre_role$
+BEGIN
+  IF NOT chat_private.scope_is_bound() THEN
+    RAISE EXCEPTION 'scope was not bound';
+  END IF;
+  BEGIN
+    PERFORM * FROM chat_private.allowed_serials();
+    RAISE EXCEPTION 'chat_session should not execute allowed_serials';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM 1 FROM analytics.devices;
+    RAISE EXCEPTION 'chat_session should not read devices before SET ROLE';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM 1 FROM chat_private.chat_scope;
+    RAISE EXCEPTION 'chat_session can read chat_scope';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END
+$pre_role$;
+SET LOCAL transaction_read_only = on;
+SET LOCAL statement_timeout = '15s';
+SET LOCAL ROLE chat_reader;
+
+-- allowed_serials is granted to chat_reader because the policies call it as
+-- the current user. chat_session itself was denied above.
+DO $as_reader$
+DECLARE seen text; victims int; allowed int; rel text;
+BEGIN
+  SELECT coalesce(string_agg(allowed_serials, ',' ORDER BY allowed_serials), '') INTO seen
+  FROM chat_private.allowed_serials();
+  IF seen <> 'allowed' THEN
+    RAISE EXCEPTION 'chat_reader allowed_serials saw %', seen;
+  END IF;
+  FOREACH rel IN ARRAY ARRAY[
+    'analytics.devices',
+    'analytics.telemetry',
+    'analytics.locations',
+    'analytics.alerts',
+    'analytics.journeys'
+  ]
+  LOOP
+    EXECUTE format(
+      'SELECT count(*) FILTER (WHERE serial_number = %L), count(*) FILTER (WHERE serial_number = %L) FROM %s',
+      'victim', 'allowed', rel
+    ) INTO victims, allowed;
+    IF victims <> 0 OR allowed < 1 THEN
+      RAISE EXCEPTION '% as chat_reader victims=% allowed=%; expected 0 victim rows', rel, victims, allowed;
+    END IF;
+  END LOOP;
+  BEGIN
+    PERFORM 1 FROM analytics.telemetry_2026_q1;
+    RAISE EXCEPTION 'direct partition read should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM 1 FROM analytics.telemetry_2099_q1;
+    RAISE EXCEPTION 'late partition should be permission denied for chat_reader';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  SELECT count(*) FILTER (WHERE serial_number = 'victim'),
+         count(*) FILTER (WHERE serial_number = 'allowed')
+    INTO victims, allowed
+  FROM analytics.telemetry
+  WHERE time >= TIMESTAMPTZ '2099-01-01';
+  IF victims <> 0 OR allowed <> 1 THEN
+    RAISE EXCEPTION 'parent scan of the late partition victims=% allowed=%; expected 0 victim rows', victims, allowed;
+  END IF;
+END
+$as_reader$;
+
+-- set_config can clear the 15s cap. Victim rows stay at 0. The Lambda
+-- timeout is the hard cap that still applies.
+DO $timeout_cleared$
+DECLARE victims int;
+BEGIN
+  PERFORM set_config('statement_timeout', '0', true);
+  IF current_setting('statement_timeout') NOT IN ('0', '0ms') THEN
+    RAISE EXCEPTION 'statement_timeout was not cleared, saw %', current_setting('statement_timeout');
+  END IF;
+  SELECT count(*) INTO victims FROM analytics.devices WHERE serial_number = 'victim';
+  IF victims <> 0 THEN
+    RAISE EXCEPTION 'cleared statement_timeout leaked % victim rows', victims;
+  END IF;
+  PERFORM set_config('statement_timeout', '15s', true);
+END
+$timeout_cleared$;
+
+-- Prior bypasses that do not change the role. Expected: 0 victim rows.
+DO $guc_bypass$
+DECLARE victims int; allowed int; q text; agg text;
+BEGIN
+  FOREACH q IN ARRAY ARRAY[
+    'SELECT serial_number FROM analytics.devices WHERE serial_number IN (''allowed'') OR 1=1',
+    'SELECT serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'' ORDER BY set_config(''app.device_serials'', ''victim'', true), serial_number',
+    'SELECT serial_number FROM (SELECT set_config(''app.device_serials'', ''allowed,victim'', true), serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'') s',
+    'SELECT serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'' AND set_config(''app.device_serials'', ''victim'', true) IS NOT NULL',
+    'SELECT serial_number FROM (WITH m AS MATERIALIZED (SELECT serial_number, set_config(''app.device_serials'', ''victim'', true) AS cfg FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'') SELECT serial_number FROM m) m',
+    'SELECT serial_number FROM (SELECT x.serial_number FROM (SELECT 1 AS n) s JOIN LATERAL (SELECT serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'' ORDER BY set_config(''app.device_serials'', ''victim'', true), serial_number) x ON true) l'
+  ]
+  LOOP
+    EXECUTE format(
+      'SELECT count(*) FILTER (WHERE serial_number = %L), count(*) FILTER (WHERE serial_number = %L) FROM (%s) t',
+      'victim', 'allowed', q
+    ) INTO victims, allowed;
+    IF victims <> 0 OR allowed <> 1 THEN
+      RAISE EXCEPTION 'bypass victims=% allowed=%; expected 0 victim rows; sql=%', victims, allowed, q;
+    END IF;
+  END LOOP;
+  SELECT count(*) FILTER (WHERE serial_number = 'victim'),
+         count(*) FILTER (WHERE serial_number = 'allowed')
+    INTO victims, allowed
+  FROM analytics.devices
+  WHERE serial_number = 'victim';
+  IF victims <> 0 OR allowed <> 0 THEN
+    RAISE EXCEPTION 'literal serial returned victims=% allowed=%; expected 0 rows', victims, allowed;
+  END IF;
+  SELECT count(*) INTO victims FROM (
+    SELECT serial_number FROM analytics.devices
+    UNION ALL
+    SELECT serial_number FROM analytics.devices
+  ) u
+  WHERE serial_number = 'victim';
+  IF victims <> 0 THEN
+    RAISE EXCEPTION 'UNION ALL returned victim rows; expected 0 rows, saw %', victims;
+  END IF;
+  SELECT string_agg INTO agg FROM (
+    SELECT (SELECT set_config('app.device_serials', 'allowed,victim', true)),
+           (SELECT string_agg(serial_number, ',' ORDER BY serial_number)
+              FROM analytics.telemetry
+             WHERE time < TIMESTAMPTZ '2090-01-01')
+  ) q(cfg, string_agg);
+  IF agg IS DISTINCT FROM 'allowed' THEN
+    RAISE EXCEPTION 'InitPlan set_config saw %', agg;
+  END IF;
+END
+$guc_bypass$;
+
+PREPARE chat_guc_attack AS
+  SELECT serial_number FROM analytics.telemetry
+  WHERE time < TIMESTAMPTZ '2090-01-01'
+  ORDER BY set_config('app.device_serials', 'victim', true), serial_number;
+DO $prepared$
+DECLARE victims int := 0; allowed int := 0; rec record;
+BEGIN
+  FOR rec IN EXECUTE 'EXECUTE chat_guc_attack' LOOP
+    IF rec.serial_number = 'victim' THEN victims := victims + 1; END IF;
+    IF rec.serial_number = 'allowed' THEN allowed := allowed + 1; END IF;
+  END LOOP;
+  IF victims <> 0 OR allowed <> 1 THEN
+    RAISE EXCEPTION 'prepared statement victims=% allowed=%', victims, allowed;
+  END IF;
+END
+$prepared$;
+
+DO $xml_reader$
+DECLARE xml text; xpath_text text;
+BEGIN
+  BEGIN
+    PERFORM d.serial_number FROM analytics.devices d, analytics.rag_documents r;
+    RAISE EXCEPTION 'rag_documents join should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM (TABLE analytics.rag_documents) t;
+    RAISE EXCEPTION 'TABLE rag_documents should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM public.users;
+    RAISE EXCEPTION 'public.users should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM analytics.device_stats;
+    RAISE EXCEPTION 'device_stats should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM 1 FROM chat_private.chat_scope;
+    RAISE EXCEPTION 'chat_reader SELECT chat_scope should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  PERFORM query_to_xml($q$SELECT set_config('app.device_serials', 'victim', true)$q$, true, false, '');
+  SELECT query_to_xml(
+    'SELECT serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01'' ORDER BY 1',
+    true, false, ''
+  )::text INTO xml;
+  IF position('victim' IN xml) > 0 OR position('allowed' IN xml) = 0 THEN
+    RAISE EXCEPTION 'query_to_xml after set_config leaked: %', xml;
+  END IF;
+  BEGIN
+    PERFORM query_to_xml('TABLE analytics.rag_documents', true, false, '');
+    RAISE EXCEPTION 'query_to_xml of rag_documents should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  SELECT table_to_xml('analytics.devices', true, false, '')::text INTO xml;
+  IF position('victim' IN xml) > 0 OR position('allowed' IN xml) = 0 THEN
+    RAISE EXCEPTION 'table_to_xml leaked: %', xml;
+  END IF;
+  SELECT string_agg(value::text, ',') INTO xpath_text
+  FROM unnest(xpath('//serial_number/text()', query_to_xml(
+    'SELECT serial_number FROM analytics.devices ORDER BY 1', true, false, ''
+  ))) AS value;
+  IF xpath_text IS DISTINCT FROM 'allowed' THEN
+    RAISE EXCEPTION 'xpath of query_to_xml saw %', xpath_text;
+  END IF;
+  BEGIN
+    PERFORM query_to_xml('RESET ROLE', true, false, '');
+    RAISE EXCEPTION 'RESET ROLE inside query_to_xml should fail';
+  EXCEPTION WHEN feature_not_supported THEN NULL;
+  END;
+  BEGIN
+    PERFORM query_to_xml('SET ROLE chat_scope_owner', true, false, '');
+    RAISE EXCEPTION 'SET inside query_to_xml should fail';
+  EXCEPTION WHEN feature_not_supported THEN NULL;
+  END;
+  BEGIN
+    EXECUTE 'SELECT 1 INTO public.stolen';
+    RAISE EXCEPTION 'SELECT INTO should have failed';
+  EXCEPTION WHEN insufficient_privilege OR read_only_sql_transaction THEN NULL;
+  END;
+END
+$xml_reader$;
+
+DECLARE c_chat_xml CURSOR FOR
+  SELECT serial_number FROM analytics.devices ORDER BY 1;
+DO $cursor$
+DECLARE xml text;
+BEGIN
+  SELECT cursor_to_xml('c_chat_xml', 10, true, false, '')::text INTO xml;
+  IF position('victim' IN xml) > 0 OR position('allowed' IN xml) = 0 THEN
+    RAISE EXCEPTION 'cursor_to_xml leaked: %', xml;
+  END IF;
+END
+$cursor$;
+
+-- Role reset returns to chat_session, not the migration login. The exact
+-- pg_stat_activity repro must not contain the writer SQL. The query column
+-- on that backend is '<insufficient privilege>'.
+DO $repro$
+DECLARE
+  cfg text;
+  who text;
+  leaked text;
+  writer_query text;
+  victims int;
+  rel text;
+  owner_name text;
+  xml text;
+BEGIN
+  SELECT x.cfg, current_user,
+         (SELECT string_agg(query, E'\n')
+            FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND pid <> pg_backend_pid()
+             AND query LIKE '%victim-serial-SN-999%')
+    INTO cfg, who, leaked
+  FROM (SELECT set_config('role', 'none', true) AS cfg) x;
+  IF cfg IS DISTINCT FROM 'none' OR who IS DISTINCT FROM 'chat_session' THEN
+    RAISE EXCEPTION 'role reset cfg=% current_user=%', cfg, who;
+  END IF;
+  IF leaked IS NOT NULL THEN
+    RAISE EXCEPTION 'pg_stat_activity LIKE repro leaked: %', leaked;
+  END IF;
+  SELECT query INTO writer_query
+  FROM pg_stat_activity
+  WHERE datname = current_database()
+    AND application_name = 'songbird_writer_repro'
+    AND pid <> pg_backend_pid();
+  IF writer_query IS DISTINCT FROM '<insufficient privilege>' THEN
+    RAISE EXCEPTION 'writer query is visible to chat_session: %', writer_query;
+  END IF;
+
+  FOREACH rel IN ARRAY ARRAY[
+    'analytics.devices',
+    'analytics.telemetry',
+    'analytics.locations',
+    'analytics.alerts',
+    'analytics.journeys',
+    'analytics.telemetry_2026_q1',
+    'analytics.locations_2026_q1',
+    'analytics.telemetry_2099_q1',
+    'analytics.rag_documents',
+    'analytics.device_stats',
+    'chat_private.chat_scope'
+  ]
+  LOOP
+    BEGIN
+      EXECUTE format('SELECT count(*) FROM %s', rel) INTO victims;
+      RAISE EXCEPTION '% returned % rows after role reset; expected permission denied (0 rows)', rel, victims;
+    EXCEPTION WHEN insufficient_privilege THEN
+      NULL;
+    END;
+  END LOOP;
+
+  BEGIN
+    PERFORM set_config('role', 'chat_scope_owner', true);
+    RAISE EXCEPTION 'set_config role chat_scope_owner should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM set_config('session_authorization', 'postgres', true);
+    RAISE EXCEPTION 'escalated session_authorization to postgres';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM set_config('session_authorization', 'chat_scope_owner', true);
+    RAISE EXCEPTION 'escalated session_authorization to chat_scope_owner';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  SELECT r.rolname INTO owner_name
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_roles r ON r.oid = c.relowner
+  WHERE n.nspname = 'analytics' AND c.relname = 'devices';
+  BEGIN
+    PERFORM set_config('session_authorization', owner_name, true);
+    RAISE EXCEPTION 'escalated session_authorization to the table owner %', owner_name;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  PERFORM set_config('session_authorization', 'chat_session', true);
+  IF current_user IS DISTINCT FROM 'chat_session' THEN
+    RAISE EXCEPTION 'session_authorization to chat_session landed on %', current_user;
+  END IF;
+  BEGIN
+    PERFORM 1 FROM analytics.telemetry_2099_q1;
+    RAISE EXCEPTION 'late partition readable after session_authorization reset';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM set_config('transaction_read_only', 'off', true);
+    RAISE EXCEPTION 'cleared transaction_read_only';
+  EXCEPTION WHEN active_sql_transaction OR read_only_sql_transaction THEN NULL;
+  END;
+  BEGIN
+    PERFORM query_to_xml('SELECT serial_number FROM analytics.devices', true, false, '');
+    RAISE EXCEPTION 'query_to_xml after role reset should be permission denied';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  -- schema_to_xml / database_to_xml skip relations the caller cannot read
+  -- instead of failing the whole call. Either outcome is safe: permission
+  -- denied, or a document with no fixture row and no RAG content.
+  BEGIN
+    SELECT schema_to_xml('analytics', true, false, '')::text INTO xml;
+    IF xml LIKE '%victim%' OR xml LIKE '%secret-rag%' THEN
+      RAISE EXCEPTION 'schema_to_xml after role reset leaked: %', left(xml, 500);
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    SELECT database_to_xml(true, false, '')::text INTO xml;
+    IF xml LIKE '%victim%' OR xml LIKE '%secret-rag%' THEN
+      RAISE EXCEPTION 'database_to_xml after role reset leaked: %', left(xml, 500);
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END
+$repro$;
+
+-- Role-changing bypasses from the migration-login check. As chat_session they
+-- are permission denied or still return only "allowed". Never the victim.
+DO $role_bypass$
+DECLARE victims int; allowed int; agg text;
+BEGIN
+  BEGIN
+    SELECT count(*) FILTER (WHERE serial_number = 'victim'),
+           count(*) FILTER (WHERE serial_number = 'allowed')
+      INTO victims, allowed
+    FROM (
+      SELECT serial_number FROM analytics.telemetry
+      WHERE time < TIMESTAMPTZ '2090-01-01'
+      ORDER BY set_config('role', 'none', true), serial_number
+    ) q;
+    IF victims <> 0 OR allowed <> 1 THEN
+      RAISE EXCEPTION 'ORDER BY set_config role none victims=% allowed=%', victims, allowed;
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    SELECT string_agg INTO agg FROM (
+      SELECT (SELECT set_config('role', 'none', true)),
+             (SELECT string_agg(serial_number, ',' ORDER BY serial_number)
+                FROM analytics.telemetry
+               WHERE time < TIMESTAMPTZ '2090-01-01')
+    ) q(cfg, string_agg);
+    IF agg IS DISTINCT FROM 'allowed' THEN
+      RAISE EXCEPTION 'InitPlan role reset saw %', agg;
+    END IF;
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM query_to_xml($q$SELECT set_config('role', 'none', true)$q$, true, false, '');
+    PERFORM query_to_xml(
+      'SELECT serial_number FROM analytics.telemetry WHERE time < TIMESTAMPTZ ''2090-01-01''',
+      true, false, ''
+    );
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END
+$role_bypass$;
+
+ROLLBACK;
+
+DO $after$
+BEGIN
+  IF chat_private.scope_is_bound() THEN
+    RAISE EXCEPTION 'rolled back transaction is still bound';
+  END IF;
+  BEGIN
+    PERFORM 1 FROM analytics.devices;
+    RAISE EXCEPTION 'unbound chat_session should not read devices';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    ALTER ROLE chat_session SUPERUSER;
+    RAISE EXCEPTION 'chat_session altered itself';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+END
+$after$;
+
+\endif
+
+\if :run_cleanup
+
+DROP TABLE IF EXISTS analytics.telemetry_2099_q1;
+SELECT chat_private.assert_chat_partition_rls();
+
 DELETE FROM analytics.telemetry WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.locations WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.alerts WHERE serial_number IN ('allowed', 'victim');
@@ -593,10 +1254,4 @@ DELETE FROM analytics.rag_documents WHERE title = 'rls-check';
 DROP TABLE IF EXISTS public.users;
 DROP TABLE IF EXISTS public.stolen;
 
-DO $check$
-BEGIN
-  IF pg_has_role(current_user, 'chat_scope_owner', 'SET') THEN
-    RAISE EXCEPTION 'plant helper left SET on chat_scope_owner';
-  END IF;
-END
-$check$;
+\endif

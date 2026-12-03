@@ -5,6 +5,7 @@
  */
 
 import { RDSDataClient, ExecuteStatementCommand, BatchExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { ANALYTICS_SCHEMA_VERSION } from './schema-version';
 
 const rds = new RDSDataClient({});
@@ -226,6 +227,14 @@ const SCOPED_RELATIONS = [
   ]),
 ];
 
+// Tables chat_session must not be able to read directly. device_stats is
+// revoked inside the chat_scope_owner block because the master does not own
+// it after the first run.
+const CHAT_SESSION_REVOKED_TABLES = [
+  ...SCOPED_RELATIONS,
+  'analytics.rag_documents',
+];
+
 /**
  * Device scope for one transaction lives in chat_private.chat_scope, not in a GUC.
  * chat_scope_owner owns that table. The cluster master creates the role, so
@@ -242,6 +251,30 @@ const SCOPED_RELATIONS = [
  * policy, so a chat_reader session with no scope row sees nothing. That
  * restrictive policy must not apply to the master: GRANT chat_reader with
  * INHERIT FALSE. INHERIT TRUE would hide every analytics row from the writers.
+ *
+ * chat_session is the login the chat and rerun Lambdas use. It is not the
+ * cluster master, owns no table, and is not a member of the master or
+ * chat_scope_owner. It can connect, use the analytics and chat_private
+ * schemas, execute bind_scope and scope_is_bound, and SET ROLE chat_reader
+ * (INHERIT FALSE). It has no table grants and no execute on allowed_serials:
+ * policies call that function as chat_reader, after the role switch.
+ * set_config('role','none') therefore returns to a user that cannot read
+ * chat tables or other backends' query text. The role is created NOLOGIN.
+ * The init handler copies the password out of Secrets Manager afterwards
+ * and does not log it. This script never contains that credential.
+ * statement_timeout=15s is the login default. A session can still clear it;
+ * the Lambda timeout is the hard cap (see guarded-query.ts).
+ *
+ * Partitions created later with bare CREATE TABLE ... PARTITION OF do not
+ * copy FORCE ROW LEVEL SECURITY. An event trigger would install it, but
+ * CREATE EVENT TRIGGER requires a PostgreSQL superuser. Aurora's master is
+ * rds_superuser (NOSUPERUSER), and CI applies this script as a NOSUPERUSER
+ * that has no rds_superuser role. The statement fails with "must be
+ * superuser", so it is not the guard. assert_chat_partition_rls() fails the
+ * migration instead when any partition of the five chat tables lacks either
+ * flag. That runs as the table owner on Aurora and in CI. chat_session still
+ * has no grant on a partition this migration did not create, so a direct
+ * read is permission denied even when the flags are missing.
  */
 function scopedRelationPolicies(relation: string): string {
   return `
@@ -286,12 +319,21 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'chat_scope_owner') THEN
     CREATE ROLE chat_scope_owner NOLOGIN;
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'chat_session') THEN
+    CREATE ROLE chat_session NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOINHERIT;
+  END IF;
 END
 $chat_role$;
 
 ALTER ROLE chat_reader NOLOGIN;
 ALTER ROLE chat_scope_owner NOLOGIN;
+-- NOSUPERUSER and NOBYPASSRLS are fixed at CREATE ROLE. Repeating them in
+-- ALTER ROLE requires a PostgreSQL superuser, which the Aurora master is
+-- not, so a later run would fail the migration.
+ALTER ROLE chat_session NOCREATEDB NOCREATEROLE NOINHERIT;
+ALTER ROLE chat_session SET statement_timeout = '15s';
 GRANT chat_reader TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+GRANT chat_reader TO chat_session WITH INHERIT FALSE, SET TRUE;
 
 REVOKE USAGE ON SCHEMA analytics FROM PUBLIC;
 REVOKE CREATE ON SCHEMA analytics FROM PUBLIC;
@@ -405,14 +447,63 @@ BEGIN
   REVOKE ALL ON analytics.device_stats FROM SESSION_USER;
   GRANT USAGE ON SCHEMA chat_private TO chat_reader;
   GRANT USAGE ON SCHEMA chat_private TO SESSION_USER;
+  GRANT USAGE ON SCHEMA chat_private TO chat_session;
   GRANT EXECUTE ON FUNCTION chat_private.bind_scope(text[]) TO SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.bind_scope(text[]) TO chat_session;
   GRANT EXECUTE ON FUNCTION chat_private.allowed_serials() TO chat_reader;
   GRANT EXECUTE ON FUNCTION chat_private.allowed_serials() TO SESSION_USER;
+  REVOKE ALL ON FUNCTION chat_private.allowed_serials() FROM chat_session;
   GRANT EXECUTE ON FUNCTION chat_private.scope_is_bound() TO chat_reader;
   GRANT EXECUTE ON FUNCTION chat_private.scope_is_bound() TO SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.scope_is_bound() TO chat_session;
+  REVOKE ALL ON TABLE chat_private.chat_scope FROM chat_session;
+  REVOKE ALL ON analytics.device_stats FROM chat_session;
+
+  CREATE OR REPLACE FUNCTION chat_private.assert_chat_partition_rls()
+  RETURNS void
+  LANGUAGE plpgsql
+  SET search_path = pg_catalog
+  AS $partfn$
+  DECLARE
+    missing text;
+  BEGIN
+    /*
+      Bare CREATE TABLE ... PARTITION OF does not copy relrowsecurity or
+      relforcerowsecurity. A ddl_command_end trigger could force RLS and
+      install the policies, but creating one requires a PostgreSQL
+      superuser. Aurora's master is rds_superuser, not a superuser, and
+      CI applies this migration as a NOSUPERUSER login on vanilla
+      PostgreSQL 16, which has no rds_superuser role. Both fail with
+      "must be superuser", so a trigger is not a reliable guard. This
+      check fails the migration when any partition of the five chat
+      tables lacks either flag. It runs as the table owner.
+    */
+    SELECT string_agg(child_ns.nspname || '.' || child.relname, ', ' ORDER BY child.relname)
+      INTO missing
+    FROM pg_catalog.pg_inherits AS inherit
+    JOIN pg_catalog.pg_class AS child ON child.oid = inherit.inhrelid
+    JOIN pg_catalog.pg_class AS parent ON parent.oid = inherit.inhparent
+    JOIN pg_catalog.pg_namespace AS child_ns ON child_ns.oid = child.relnamespace
+    JOIN pg_catalog.pg_namespace AS parent_ns ON parent_ns.oid = parent.relnamespace
+    WHERE parent_ns.nspname = 'analytics'
+      AND parent.relname IN ('devices', 'telemetry', 'locations', 'alerts', 'journeys')
+      AND (NOT child.relrowsecurity OR NOT child.relforcerowsecurity);
+    IF missing IS NOT NULL THEN
+      RAISE EXCEPTION 'chat partitions missing FORCE ROW LEVEL SECURITY: %', missing;
+    END IF;
+  END
+  $partfn$;
+
+  REVOKE ALL ON FUNCTION chat_private.assert_chat_partition_rls() FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.assert_chat_partition_rls() FROM chat_session;
+  GRANT EXECUTE ON FUNCTION chat_private.assert_chat_partition_rls() TO SESSION_USER;
 
   EXECUTE 'RESET ROLE';
   EXECUTE 'REVOKE USAGE ON SCHEMA analytics FROM chat_scope_owner';
+  -- Current role is the migration login again. That login has ADMIN on
+  -- chat_scope_owner; chat_scope_owner itself does not, so this revoke cannot
+  -- run under SET ROLE.
+  REVOKE chat_scope_owner FROM chat_session;
   REVOKE chat_scope_owner FROM CURRENT_USER;
 END
 $migrate$;
@@ -426,6 +517,21 @@ CREATE POLICY chat_scope_hide_when_bound ON analytics.rag_documents
   AS PERMISSIVE FOR ALL TO PUBLIC
   USING (NOT chat_private.scope_is_bound())
   WITH CHECK (NOT chat_private.scope_is_bound());
+
+REVOKE ALL ON TABLE ${CHAT_SESSION_REVOKED_TABLES.join(', ')} FROM chat_session;
+GRANT USAGE ON SCHEMA analytics TO chat_session;
+REVOKE CREATE ON SCHEMA analytics FROM chat_session;
+
+DO $connect$
+BEGIN
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO chat_session', current_database());
+EXCEPTION
+  WHEN insufficient_privilege THEN
+    NULL;
+END
+$connect$;
+
+SELECT chat_private.assert_chat_partition_rls();
 `;
 
 const FULL_SCHEMA_SQL = SCHEMA_SQL + CHAT_READER_SQL;
@@ -515,6 +621,66 @@ export function analyticsSchemaStatements(): string[] {
   return splitSqlStatements(FULL_SCHEMA_SQL);
 }
 
+/**
+ * ALTER ROLE statement that enables chat_session and sets its password.
+ * The password is never written to logs. Characters that would break the
+ * single-quoted literal are rejected; the Secrets Manager generator
+ * excludes them.
+ */
+export function chatSessionPasswordSql(password: string): string {
+  if (typeof password !== 'string' || password.length < 16 || /['\\\u0000]/.test(password)) {
+    throw new Error('chat_session password cannot be applied');
+  }
+  return `ALTER ROLE chat_session WITH LOGIN PASSWORD '${password}'`;
+}
+
+function logStatement(sql: string): void {
+  if (/password/i.test(sql)) {
+    console.log('Executed: [redacted]');
+    return;
+  }
+  console.log(`Executed: ${sql.substring(0, 50)}...`);
+}
+
+async function syncChatSessionPassword(): Promise<void> {
+  const secretArn = process.env.CHAT_SESSION_SECRET_ARN;
+  if (!secretArn) {
+    if (process.env.AWS_LAMBDA_FUNCTION_NAME) {
+      throw new Error('CHAT_SESSION_SECRET_ARN is required to set the chat_session password');
+    }
+    return;
+  }
+
+  const secrets = new SecretsManagerClient({});
+  const response = await secrets.send(new GetSecretValueCommand({ SecretId: secretArn }));
+  if (!response.SecretString) {
+    throw new Error('chat_session secret is missing a password');
+  }
+
+  let password: unknown;
+  try {
+    password = (JSON.parse(response.SecretString) as { password?: unknown }).password;
+  } catch {
+    throw new Error('chat_session secret is missing a password');
+  }
+  if (typeof password !== 'string') {
+    throw new Error('chat_session secret is missing a password');
+  }
+
+  const sql = chatSessionPasswordSql(password);
+  try {
+    await rds.send(new ExecuteStatementCommand({
+      resourceArn: CLUSTER_ARN,
+      secretArn: SECRET_ARN,
+      database: DATABASE_NAME,
+      sql,
+    }));
+  } catch {
+    console.error('Failed to set chat_session password');
+    throw new Error('Failed to set chat_session password');
+  }
+}
+
 const PHYSICAL_RESOURCE_ID = 'songbird-analytics-schema';
 
 interface SchemaInitEvent {
@@ -551,7 +717,7 @@ export const handler = async (event: SchemaInitEvent = {}): Promise<any> => {
           database: DATABASE_NAME,
           sql,
         }));
-        console.log(`Executed: ${sql.substring(0, 50)}...`);
+        logStatement(sql);
       } catch (error: any) {
         // Ignore "already exists" errors
         if (error.message?.includes('already exists')) {
@@ -561,6 +727,8 @@ export const handler = async (event: SchemaInitEvent = {}): Promise<any> => {
         }
       }
     }
+
+    await syncChatSessionPassword();
 
     console.log('Schema initialization complete');
 

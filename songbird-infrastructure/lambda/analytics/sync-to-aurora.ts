@@ -5,7 +5,7 @@
  */
 
 import { DynamoDBStreamEvent, DynamoDBRecord } from 'aws-lambda';
-import { RDSDataClient, ExecuteStatementCommand, BatchExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient, ExecuteStatementCommand, BatchExecuteStatementCommand, type SqlParameter } from '@aws-sdk/client-rds-data';
 import { unmarshall } from '@aws-sdk/util-dynamodb';
 
 const rds = new RDSDataClient({});
@@ -106,43 +106,57 @@ function getTableName(sourceArn: string): string {
   return match ? match[1] : '';
 }
 
-function buildUpsertSQL(config: TableConfig, item: any): string {
+export interface BoundStatement {
+  sql: string;
+  parameters: SqlParameter[];
+}
+
+function bindValue(name: string, value: unknown, asTimestamp: boolean): { placeholder: string; parameter: SqlParameter } | null {
+  if (asTimestamp && typeof value === 'number' && Number.isFinite(value)) {
+    const seconds = value > 9999999999 ? value / 1000 : value;
+    return {
+      placeholder: `TO_TIMESTAMP(:${name})`,
+      parameter: { name, value: { doubleValue: seconds } },
+    };
+  }
+  if (typeof value === 'boolean') {
+    return { placeholder: `:${name}`, parameter: { name, value: { booleanValue: value } } };
+  }
+  if (typeof value === 'string') {
+    return { placeholder: `:${name}`, parameter: { name, value: { stringValue: value } } };
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER) {
+      return { placeholder: `:${name}`, parameter: { name, value: { longValue: value } } };
+    }
+    return { placeholder: `:${name}`, parameter: { name, value: { doubleValue: value } } };
+  }
+  if (value === null) {
+    return { placeholder: `:${name}`, parameter: { name, value: { isNull: true } } };
+  }
+  return null;
+}
+
+export function buildUpsertStatement(config: TableConfig, item: any): BoundStatement | null {
   const columns: string[] = [];
-  const values: string[] = [];
+  const placeholders: string[] = [];
+  const parameters: SqlParameter[] = [];
 
   for (const [sourceCol, targetCol] of Object.entries(config.columnMapping)) {
-    if (item[sourceCol] !== undefined) {
-      columns.push(targetCol);
-
-      let value = item[sourceCol];
-
-      // Handle timestamps - convert to PostgreSQL timestamp if numeric
-      // DynamoDB stores timestamps in milliseconds, TO_TIMESTAMP expects seconds
-      if (targetCol === 'time' && typeof value === 'number') {
-        const seconds = value > 9999999999 ? value / 1000 : value;
-        values.push(`TO_TIMESTAMP(${seconds})`);
-      }
-      // Handle booleans
-      else if (typeof value === 'boolean') {
-        values.push(value ? 'TRUE' : 'FALSE');
-      }
-      // Handle strings
-      else if (typeof value === 'string') {
-        values.push(`'${value.replace(/'/g, "''")}'`);
-      }
-      // Handle numbers
-      else if (typeof value === 'number') {
-        values.push(String(value));
-      }
-      // Handle nulls
-      else if (value === null) {
-        values.push('NULL');
-      }
+    if (item[sourceCol] === undefined) {
+      continue;
     }
+    const bound = bindValue(targetCol, item[sourceCol], targetCol === 'time');
+    if (!bound) {
+      continue;
+    }
+    columns.push(targetCol);
+    placeholders.push(bound.placeholder);
+    parameters.push(bound.parameter);
   }
 
   if (columns.length === 0) {
-    return '';
+    return null;
   }
 
   const updateClauses = columns
@@ -150,45 +164,66 @@ function buildUpsertSQL(config: TableConfig, item: any): string {
     .map(col => `${col} = EXCLUDED.${col}`)
     .join(', ');
 
-  // For journeys: serial_number comes from analytics.devices lookup by device_uid
+  // For journeys: serial_number comes from analytics.devices lookup by device_uid.
+  // The uid is a bound parameter, so it does not appear in pg_stat_activity.
   if (config.table === 'analytics.journeys' && item.device_uid && !item.serial_number) {
-    const deviceUid = item.device_uid.replace(/'/g, "''");
-    const colsWithoutSerial = columns.filter(c => c !== 'serial_number');
-    const valsWithoutSerial = values.filter((_, i) => columns[i] !== 'serial_number');
-    colsWithoutSerial.unshift('serial_number');
-    const updateClausesJourney = colsWithoutSerial
+    const kept = columns.map((column, index) => ({ column, placeholder: placeholders[index] }))
+      .filter((entry) => entry.column !== 'serial_number');
+    if (!parameters.some((parameter) => parameter.name === 'device_uid') && typeof item.device_uid === 'string') {
+      parameters.push({ name: 'device_uid', value: { stringValue: item.device_uid } });
+    }
+    const updateClausesJourney = ['serial_number', ...kept.map((entry) => entry.column)]
       .filter(col => !config.primaryKey.includes(col))
       .map(col => `${col} = EXCLUDED.${col}`)
       .join(', ');
-    return `
-      INSERT INTO analytics.journeys (serial_number, ${colsWithoutSerial.slice(1).join(', ')})
-      SELECT serial_number, ${valsWithoutSerial.join(', ')}
-      FROM analytics.devices WHERE device_uid = '${deviceUid}'
+    return {
+      sql: `
+      INSERT INTO analytics.journeys (serial_number, ${kept.map((entry) => entry.column).join(', ')})
+      SELECT serial_number, ${kept.map((entry) => entry.placeholder).join(', ')}
+      FROM analytics.devices WHERE device_uid = :device_uid
       ON CONFLICT (serial_number, journey_id) DO UPDATE SET ${updateClausesJourney}
-    `;
+    `,
+      parameters,
+    };
   }
 
-  const sql = `
+  return {
+    sql: `
     INSERT INTO ${config.table} (${columns.join(', ')})
-    VALUES (${values.join(', ')})
+    VALUES (${placeholders.join(', ')})
     ${updateClauses ? `ON CONFLICT (${config.primaryKey.join(', ')}) DO UPDATE SET ${updateClauses}` : ''}
-  `;
-
-  return sql;
+  `,
+    parameters,
+  };
 }
 
-function buildDeleteSQL(config: TableConfig, keys: any): string {
-  const whereClauses = config.primaryKey.map(key => {
-    const value = keys[key];
-    if (typeof value === 'string') {
-      return `${key} = '${value.replace(/'/g, "''")}'`;
-    } else if (typeof value === 'number') {
-      return `${key} = ${value}`;
-    }
-    return '';
-  }).filter(c => c);
+export function buildDeleteStatement(config: TableConfig, keys: any): BoundStatement | null {
+  const clauses: string[] = [];
+  const parameters: SqlParameter[] = [];
 
-  return `DELETE FROM ${config.table} WHERE ${whereClauses.join(' AND ')}`;
+  for (const key of config.primaryKey) {
+    const value = keys[key];
+    if (value === undefined || value === null) {
+      continue;
+    }
+    // Keep the stored key as-is. Upserts convert `time` to a timestamp; deletes
+    // historically compared the raw Dynamo number, and that behavior stays.
+    const bound = bindValue(key, value, false);
+    if (!bound) {
+      continue;
+    }
+    clauses.push(`${key} = ${bound.placeholder}`);
+    parameters.push(bound.parameter);
+  }
+
+  if (clauses.length === 0) {
+    return null;
+  }
+
+  return {
+    sql: `DELETE FROM ${config.table} WHERE ${clauses.join(' AND ')}`,
+    parameters,
+  };
 }
 
 export const handler = async (event: DynamoDBStreamEvent): Promise<void> => {
@@ -208,21 +243,21 @@ export const handler = async (event: DynamoDBStreamEvent): Promise<void> => {
 
     console.log(`Processing ${event.Records.length} records from ${tableName}`);
 
-    const statements: string[] = [];
+    const statements: BoundStatement[] = [];
 
     for (const record of event.Records) {
       try {
         if (record.eventName === 'INSERT' || record.eventName === 'MODIFY') {
           const newImage = unmarshall(record.dynamodb!.NewImage as any);
-          const sql = buildUpsertSQL(config, newImage);
-          if (sql) {
-            statements.push(sql);
+          const statement = buildUpsertStatement(config, newImage);
+          if (statement) {
+            statements.push(statement);
           }
         } else if (record.eventName === 'REMOVE') {
           const oldImage = unmarshall(record.dynamodb!.OldImage as any);
-          const sql = buildDeleteSQL(config, oldImage);
-          if (sql) {
-            statements.push(sql);
+          const statement = buildDeleteStatement(config, oldImage);
+          if (statement) {
+            statements.push(statement);
           }
         }
       } catch (error: any) {
@@ -231,18 +266,20 @@ export const handler = async (event: DynamoDBStreamEvent): Promise<void> => {
       }
     }
 
-    // Execute statements
-    for (const sql of statements) {
+    // Values stay in Data API parameters, not in the statement text that
+    // pg_stat_activity records for this backend.
+    for (const statement of statements) {
       try {
         await rds.send(new ExecuteStatementCommand({
           resourceArn: CLUSTER_ARN,
           secretArn: SECRET_ARN,
           database: DATABASE_NAME,
-          sql,
+          sql: statement.sql,
+          parameters: statement.parameters,
         }));
       } catch (error: any) {
         console.error('SQL execution error:', error);
-        console.error('SQL:', sql);
+        console.error('SQL:', statement.sql);
       }
     }
 

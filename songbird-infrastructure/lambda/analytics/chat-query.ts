@@ -27,6 +27,7 @@ const ddbClient = new DynamoDBClient({});
 const ddb = DynamoDBDocumentClient.from(ddbClient);
 
 const CLUSTER_ARN = process.env.CLUSTER_ARN!;
+// chat_session login. Not the cluster master secret used by sync and seed.
 const SECRET_ARN = process.env.SECRET_ARN!;
 const DATABASE_NAME = process.env.DATABASE_NAME!;
 const CHAT_HISTORY_TABLE = process.env.CHAT_HISTORY_TABLE!;

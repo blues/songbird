@@ -12,9 +12,18 @@
  *     does not freeze a GUC; there is no app.device_serials setting.
  *   - SET LOCAL transaction_read_only happens after the insert. PostgreSQL
  *     allows that direction and rejects turning it back off (SQLSTATE 25001).
- *   - SET LOCAL ROLE chat_reader limits grants to five tables. set_config('role',
- *     'none') returns to the cluster master anyway; FORCE RLS still filters,
- *     and the scope table stays unreachable.
+ *   - The Data API secret for this module is the chat_session login, not the
+ *     cluster master. set_config('role','none') returns to chat_session.
+ *     chat_session owns nothing, is not a member of the master role, and has
+ *     no table grants, so that reset is permission denied on every chat
+ *     table. It also cannot read other backends in pg_stat_activity
+ *     (query text is '<insufficient privilege>').
+ *   - statement_timeout is set on the chat_session role and again here with
+ *     SET LOCAL. set_config('statement_timeout','0',true) clears both.
+ *     PostgreSQL 16 has no non-overridable statement timeout for a
+ *     non-superuser (transaction_timeout arrives in PostgreSQL 17, and this
+ *     cluster is Aurora PostgreSQL 16). The chat and rerun Lambda timeouts
+ *     (60s) are the hard cap on the caller.
  *
  * validateChatSQL is a UX pre-check. Refusing set_config and the query_to_xml
  * family there is defense in depth, not the boundary. :deviceFilter is still

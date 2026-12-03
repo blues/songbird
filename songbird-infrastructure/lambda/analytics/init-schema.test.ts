@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
 import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
-import { analyticsSchemaStatements, handler, splitSqlStatements } from './init-schema';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
+import { analyticsSchemaStatements, chatSessionPasswordSql, handler, splitSqlStatements } from './init-schema';
 
 const rdsMock = mockClient(RDSDataClient);
 
@@ -187,6 +188,21 @@ describe('init-schema handler', () => {
     expect(lower.some(s => s.includes('alter table analytics.telemetry_2026_q1 force row level security'))).toBe(true);
     expect(lower.some(s => s.includes('alter table analytics.rag_documents force row level security'))).toBe(true);
     expect(lower.some(s => s.includes('alter materialized view analytics.device_stats owner to chat_scope_owner'))).toBe(true);
+
+    expect(lower.some(s => s.includes('create role chat_session nologin nosuperuser nobypassrls nocreatedb nocreaterole noinherit'))).toBe(true);
+    expect(lower.some(s => s.includes('alter role chat_session nocreatedb nocreaterole noinherit'))).toBe(true);
+    expect(lower.some(s => s.includes('alter role chat_session nosuperuser'))).toBe(false);
+    expect(lower.some(s => s.includes("alter role chat_session set statement_timeout = '15s'"))).toBe(true);
+    expect(lower.some(s => s.includes('grant chat_reader to chat_session with inherit false, set true'))).toBe(true);
+    expect(lower.some(s => s.includes('grant execute on function chat_private.bind_scope(text[]) to chat_session'))).toBe(true);
+    expect(lower.some(s => s.includes('grant execute on function chat_private.scope_is_bound() to chat_session'))).toBe(true);
+    expect(lower.some(s => s.includes('revoke all on function chat_private.allowed_serials() from chat_session'))).toBe(true);
+    expect(lower.some(s => s.includes('grant execute on function chat_private.allowed_serials() to chat_session'))).toBe(false);
+    expect(lower.some(s => s.includes('grant select') && s.includes('to chat_session'))).toBe(false);
+    expect(lower.some(s => s.includes('revoke all on table') && s.includes('analytics.telemetry_2026_q1') && s.includes('from chat_session'))).toBe(true);
+    expect(lower.some(s => s.includes('chat_private.assert_chat_partition_rls'))).toBe(true);
+    expect(lower.some(s => s.includes('create event trigger'))).toBe(false);
+    expect(lower.join('\n')).not.toContain('password');
   });
 
   it('keeps the chat_private migration in one statement', () => {
@@ -198,6 +214,74 @@ describe('init-schema handler', () => {
     expect(broken).toHaveLength(2);
     expect(broken[0]).toContain('a;b');
     expect(broken[1]).toBe('SELECT 1');
+  });
+
+  it('sets the chat_session password from Secrets Manager without logging it', async () => {
+    const password = 'super-secret-password-value';
+    process.env.CHAT_SESSION_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123:secret:chat';
+    const secretsMock = mockClient(SecretsManagerClient);
+    secretsMock.on(GetSecretValueCommand).resolves({
+      SecretString: JSON.stringify({ username: 'chat_session', password }),
+    });
+    rdsMock.on(ExecuteStatementCommand).resolves({});
+    const logged: string[] = [];
+    const logSpy = vi.spyOn(console, 'log').mockImplementation((...args) => {
+      logged.push(args.map(String).join(' '));
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation((...args) => {
+      logged.push(args.map(String).join(' '));
+    });
+
+    try {
+      const result = await handler();
+      expect(result.statusCode).toBe(200);
+      const passwordCalls = rdsMock.commandCalls(ExecuteStatementCommand).filter((call) =>
+        call.args[0].input.sql?.startsWith('ALTER ROLE chat_session WITH LOGIN PASSWORD '),
+      );
+      expect(passwordCalls).toHaveLength(1);
+      expect(passwordCalls[0].args[0].input.sql).toBe(chatSessionPasswordSql(password));
+      expect(passwordCalls[0].args[0].input.secretArn).toBe(process.env.SECRET_ARN);
+      expect(logged.join('\n')).not.toContain(password);
+      expect(logged.some((line) => line.includes('Executed: [redacted]'))).toBe(false);
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+      secretsMock.restore();
+      delete process.env.CHAT_SESSION_SECRET_ARN;
+    }
+  });
+
+  it('does not echo the database error when the password statement fails', async () => {
+    const password = 'super-secret-password-value';
+    process.env.CHAT_SESSION_SECRET_ARN = 'arn:aws:secretsmanager:us-east-1:123:secret:chat';
+    const secretsMock = mockClient(SecretsManagerClient);
+    secretsMock.on(GetSecretValueCommand).resolves({
+      SecretString: JSON.stringify({ username: 'chat_session', password }),
+    });
+    rdsMock.on(ExecuteStatementCommand).callsFake((input) => {
+      if (typeof input.sql === 'string' && input.sql.includes(password)) {
+        throw new Error(`syntax error near ${input.sql}`);
+      }
+      return {};
+    });
+    const logged: string[] = [];
+    const errSpy = vi.spyOn(console, 'error').mockImplementation((...args) => {
+      logged.push(args.map((part) => (part instanceof Error ? part.message : String(part))).join(' '));
+    });
+
+    try {
+      await expect(handler()).rejects.toThrow('Failed to set chat_session password');
+      expect(logged.join('\n')).not.toContain(password);
+    } finally {
+      errSpy.mockRestore();
+      secretsMock.restore();
+      delete process.env.CHAT_SESSION_SECRET_ARN;
+    }
+  });
+
+  it('refuses to inline a password that would break the literal', () => {
+    expect(() => chatSessionPasswordSql("quote'")).toThrow(/cannot be applied/);
+    expect(() => chatSessionPasswordSql('short')).toThrow(/cannot be applied/);
   });
 
   it('retains the schema and does not call RDS on custom-resource delete', async () => {

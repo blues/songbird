@@ -20,6 +20,7 @@ const rds = new RDSDataClient({});
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 
 const CLUSTER_ARN = process.env.CLUSTER_ARN!;
+// chat_session login. Not the cluster master secret used by sync and seed.
 const SECRET_ARN = process.env.SECRET_ARN!;
 const DATABASE_NAME = process.env.DATABASE_NAME!;
 const DEVICES_TABLE = process.env.DEVICES_TABLE || 'songbird-devices';

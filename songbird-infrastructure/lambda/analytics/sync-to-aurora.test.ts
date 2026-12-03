@@ -44,9 +44,16 @@ describe('sync-to-aurora handler', () => {
     expect(calls).toHaveLength(1);
     const sql = calls[0].args[0].input.sql!;
     expect(sql).toContain('INSERT INTO analytics.devices');
-    expect(sql).toContain("'sb01'");
-    expect(sql).toContain("'dev:123'");
+    expect(sql).toContain(':serial_number');
     expect(sql).toContain('ON CONFLICT');
+    expect(sql).not.toContain('sb01');
+    expect(sql).not.toContain('dev:123');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'serial_number', value: { stringValue: 'sb01' } },
+      { name: 'device_uid', value: { stringValue: 'dev:123' } },
+      { name: 'name', value: { stringValue: 'Songbird 01' } },
+      { name: 'status', value: { stringValue: 'active' } },
+    ]));
   });
 
   it('processes MODIFY events as upserts', async () => {
@@ -82,7 +89,11 @@ describe('sync-to-aurora handler', () => {
     expect(calls).toHaveLength(1);
     const sql = calls[0].args[0].input.sql!;
     expect(sql).toContain('DELETE FROM analytics.devices');
-    expect(sql).toContain("serial_number = 'sb01'");
+    expect(sql).toContain('serial_number = :serial_number');
+    expect(sql).not.toContain('sb01');
+    expect(calls[0].args[0].input.parameters).toEqual([
+      { name: 'serial_number', value: { stringValue: 'sb01' } },
+    ]);
   });
 
   it('handles telemetry table with timestamp conversion', async () => {
@@ -102,8 +113,16 @@ describe('sync-to-aurora handler', () => {
     const calls = rdsMock.commandCalls(ExecuteStatementCommand);
     expect(calls).toHaveLength(1);
     const sql = calls[0].args[0].input.sql!;
-    expect(sql).toContain('TO_TIMESTAMP(1704067200)');
+    expect(sql).toContain('TO_TIMESTAMP(:time)');
     expect(sql).toContain('analytics.telemetry');
+    expect(sql).not.toContain('1704067200');
+    expect(sql).not.toContain('22.5');
+    expect(sql).not.toContain('sb01');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'time', value: { doubleValue: 1704067200 } },
+      { name: 'temperature', value: { doubleValue: 22.5 } },
+      { name: 'serial_number', value: { stringValue: 'sb01' } },
+    ]));
   });
 
   it('handles telemetry timestamp already in seconds', async () => {
@@ -120,7 +139,11 @@ describe('sync-to-aurora handler', () => {
 
     const calls = rdsMock.commandCalls(ExecuteStatementCommand);
     const sql = calls[0].args[0].input.sql!;
-    expect(sql).toContain('TO_TIMESTAMP(1704067200)');
+    expect(sql).toContain('TO_TIMESTAMP(:time)');
+    expect(sql).not.toContain('1704067200');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'time', value: { doubleValue: 1704067200 } },
+    ]));
   });
 
   it('handles locations table with lat/lon mapping', async () => {
@@ -142,8 +165,14 @@ describe('sync-to-aurora handler', () => {
     expect(sql).toContain('analytics.locations');
     expect(sql).toContain('lat');
     expect(sql).toContain('lon');
-    expect(sql).toContain('37.7749');
-    expect(sql).toContain('-122.4194');
+    expect(sql).not.toContain('37.7749');
+    expect(sql).not.toContain('-122.4194');
+    expect(sql).not.toContain('sb01');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'lat', value: { doubleValue: 37.7749 } },
+      { name: 'lon', value: { doubleValue: -122.4194 } },
+      { name: 'source', value: { stringValue: 'gps' } },
+    ]));
   });
 
   it('handles alerts table with boolean values', async () => {
@@ -163,7 +192,14 @@ describe('sync-to-aurora handler', () => {
     const calls = rdsMock.commandCalls(ExecuteStatementCommand);
     const sql = calls[0].args[0].input.sql!;
     expect(sql).toContain('analytics.alerts');
-    expect(sql).toContain('FALSE');
+    expect(sql).toContain(':acknowledged');
+    expect(sql).not.toContain('FALSE');
+    expect(sql).not.toContain('alert-001');
+    expect(sql).not.toContain('temperature_high');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'acknowledged', value: { booleanValue: false } },
+      { name: 'alert_id', value: { stringValue: 'alert-001' } },
+    ]));
   });
 
   it('handles journeys with device_uid but no serial_number (subquery)', async () => {
@@ -179,8 +215,14 @@ describe('sync-to-aurora handler', () => {
 
     const calls = rdsMock.commandCalls(ExecuteStatementCommand);
     const sql = calls[0].args[0].input.sql!;
-    expect(sql).toContain('FROM analytics.devices WHERE device_uid');
-    expect(sql).toContain("'dev:123'");
+    expect(sql).toContain('FROM analytics.devices WHERE device_uid = :device_uid');
+    expect(sql).not.toContain('dev:123');
+    expect(sql).not.toContain('1704067200');
+    expect(calls[0].args[0].input.parameters).toEqual(expect.arrayContaining([
+      { name: 'device_uid', value: { stringValue: 'dev:123' } },
+      { name: 'journey_id', value: { longValue: 1704067200 } },
+      { name: 'status', value: { stringValue: 'active' } },
+    ]));
   });
 
   it('skips records from unknown tables', async () => {
@@ -242,19 +284,26 @@ describe('sync-to-aurora handler', () => {
     expect(callCount).toBe(2);
   });
 
-  it('escapes single quotes in string values', async () => {
+  it('passes apostrophes and nulls as parameters instead of SQL literals', async () => {
     rdsMock.on(ExecuteStatementCommand).resolves({});
 
     const event = makeStreamEvent('songbird-devices', 'INSERT', {
       serial_number: { S: 'sb01' },
       device_uid: { S: 'dev:123' },
       name: { S: "O'Reilly's Device" },
+      fleet_name: { NULL: true },
     });
 
     await handler(event);
 
-    const calls = rdsMock.commandCalls(ExecuteStatementCommand);
-    const sql = calls[0].args[0].input.sql!;
-    expect(sql).toContain("O''Reilly''s Device");
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    const sql = input.sql!;
+    expect(sql).not.toContain("O'Reilly");
+    expect(sql).not.toContain("O''Reilly");
+    expect(sql).not.toContain("'");
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'name', value: { stringValue: "O'Reilly's Device" } },
+      { name: 'fleet_name', value: { isNull: true } },
+    ]));
   });
 });

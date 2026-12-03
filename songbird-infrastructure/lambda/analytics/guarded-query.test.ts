@@ -319,6 +319,12 @@ describe('chat_reader manual check script', () => {
       'chat_scope',
       '0 rows',
       'permission denied',
+      'chat_session',
+      '<insufficient privilege>',
+      'telemetry_2099_q1',
+      'statement_timeout',
+      'session_authorization',
+      'songbird_writer_repro',
     ];
     for (const phrase of required) {
       expect(script).toContain(phrase);
