@@ -10,7 +10,9 @@
 
 The app defines one stack, `SongbirdStack` (`bin/songbird.ts`). `cdk deploy --all` deploys that stack.
 
-Do this setup before merging the workflow, so GitHub does not auto-create `infrastructure-production` with no required reviewer.
+Create the `infrastructure-production` environment (required reviewer `bsatrom`, deployment branches limited to `main`) BEFORE merging. Otherwise the first push to `main` auto-creates that environment with no protection.
+
+`cdk diff` comments are public on this repository. They can show IAM, ARNs, and the hosted zone id.
 
 Account and region: `.github/workflows/deploy-dashboard.yml` publishes to bucket `songbird-dashboard-163050375163` in `us-east-1`. Use that account if it is the one that owns `SongbirdStack`. The bootstrap qualifier below is the CDK default `hnb659fds`. Replace it if this account was bootstrapped with another qualifier.
 
@@ -58,7 +60,7 @@ aws iam create-open-id-connect-provider \
 
 Name: `songbird-gha-infra-plan`
 
-Trust policy. `sub` is only `repo:blues/songbird:pull_request`. A fork's token subject is `repo:<fork>/songbird:pull_request`, which does not match.
+Trust policy. `sub` is only `repo:blues/songbird:pull_request`. A `pull_request` run executes in the base repository, so a minted token's `sub` would also be `repo:blues/songbird:pull_request`. Fork pull requests do not receive that token: GitHub does not issue an `id-token` on fork `pull_request` runs, and it downgrades write permissions to read.
 
 ```json
 {
