@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.7.9"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -38,18 +38,49 @@
 #define BUILD_TIMESTAMP     __DATE__ " " __TIME__
 #endif
 
-// DFU target architecture for STM32L433 (Cygnet) and ODFU Mode
+// DFU target architecture and ODFU mode. Both boards are STM32 hosts updated
+// through the Notecard's ALT_DFU pins (Notecarrier CX, and the Rev A carrier).
 #define DFU_TARGET          "stm32"
 #define DFU_MODE            "altdfu" // Use ALT_DFU pins (for Notecarrier CX)
 
 // =============================================================================
-// Pin Definitions (Blues Cygnet - STM32L433)
+// Pin Definitions
 // =============================================================================
+//
+// Two hardware targets share this firmware:
+//   - Blues Cygnet / Notecarrier CX (STM32L433), the original Songbird build.
+//   - Songbird Rev A carrier (STM32U575), selected by -DSONGBIRD_REVA, which
+//     boards/songbird_reva.json sets. Pins come from SongbirdBoardRevA.h.
+//
+// LED_ON_LEVEL / LED_OFF_LEVEL and the LOCK_LED_* macros hide the polarity:
+// the Cygnet LEDs are active high, every LED on Rev A is active low.
+
+#ifdef SONGBIRD_REVA
+
+#include "SongbirdBoardRevA.h"
+
+#define BUTTON_PIN          BOARD_BUTTON_PIN
+#define LED_PIN             BOARD_LED_RED_PIN       // LD1 red channel as the status LED
+#define LED_ON_LEVEL        BOARD_LED_ON
+#define LED_OFF_LEVEL       BOARD_LED_OFF
+#define DEBUG_SERIAL_RX_PIN BOARD_CONSOLE_RX_PIN
+#define DEBUG_SERIAL_TX_PIN BOARD_CONSOLE_TX_PIN
+
+// Audio backend: timer PWM into the on-board transducer (no Qwiic buzzer).
+#define SONGBIRD_AUDIO_PWM  1
+
+#else // Blues Cygnet - STM32L433
 
 #define BUTTON_PIN      PB9         // External panel mount button (D6)
 #define BUTTON_PIN_ALT  USER_BTN    // Internal Cygnet button (PC13) as backup
 #define LOCK_LED_PIN    PB13        // Panel mount button LED (D10)
 #define LED_PIN         LED_BUILTIN // Built-in LED on Cygnet
+#define LED_ON_LEVEL        HIGH
+#define LED_OFF_LEVEL       LOW
+#define DEBUG_SERIAL_RX_PIN PIN_VCP_RX
+#define DEBUG_SERIAL_TX_PIN PIN_VCP_TX
+
+#endif // SONGBIRD_REVA
 
 // =============================================================================
 // Debug Serial Configuration (STLink VCP)
@@ -214,8 +245,8 @@ typedef enum {
 // =============================================================================
 
 // PVD threshold for safe shutdown early warning
-// PWR_PVDLEVEL_6 = ~2.9V on STM32L4 (confirmed, highest fixed threshold)
-// Must include stm32l4xx_hal_pwr.h (via Arduino STM32 framework) to use this constant
+// PWR_PVDLEVEL_6 = ~2.9V on both the STM32L4 and the STM32U5 (highest fixed threshold).
+// The constant comes from the HAL power header, pulled in by Arduino.h.
 #define PVD_SHUTDOWN_LEVEL          PWR_PVDLEVEL_6
 
 // Boot-loop prevention: if BORRSTF resets occur this many times within the window,
@@ -228,6 +259,29 @@ typedef enum {
 #define PVD_SHUTDOWN_NOTE_TIMEOUT_MS 4000  // ms total deadline for draining notes
 #define PVD_QUEUE_DRAIN_LIMIT        3      // Max queued notes to flush before forced sleep
 
+// Independent watchdog (IWDG) nominal timeout at 32 kHz LSI, prescaler 256.
+// Both the STM32L433 (±5%) and the STM32U575 (DS13737 Table 84, undivided
+// LSI characterized up to 33.6 kHz) put the fast end near 24.8 s.
+// note-c's default request segment is 30 s and does not fit in that window.
+// Songbird leaves that default alone. The I2C wait polls through NoteDelayMs,
+// and the longest gap between those kicks is one 1000 ms library delay plus
+// one 100 ms Wire timeout, about 1.1 s.
+//
+// Cygnet's long sleep is Notecard ATTN power-gating: host VDD is removed, so
+// the IWDG stops with the core. Rev A stays powered and idles in Stop 2 for
+// at most LP_MAX_STOP_TICKS (2 s). That slice is far under this window, and
+// the U5 factory option byte leaves the counter running in Stop. This
+// driver does not program option bytes.
+#define WATCHDOG_TIMEOUT_MS          26000  // ~26 seconds at nominal LSI
+
+// MainTask, and the PVD low-voltage spin, stop kicking when any task's last
+// heartbeat is older than this. A task blocked in requestAndResponse is
+// beaten by the Notecard delay hook on every poll, so this does not have to
+// cover a whole 30 s segment. It is longer than a sliced wait
+// (WATCHDOG_LIVENESS_SLICE_MS) and shorter than the fast-LSI window.
+#define WATCHDOG_LIVENESS_PERIOD_MS  15000
+#define WATCHDOG_LIVENESS_SLICE_MS   1000
+
 // =============================================================================
 // Task Intervals (milliseconds)
 // =============================================================================
@@ -237,6 +291,44 @@ typedef enum {
 #define SENSOR_INTERVAL_TRANSIT_MS      60000   // 1 minute
 #define SENSOR_INTERVAL_STORAGE_MS      300000  // 5 minutes
 #define SENSOR_INTERVAL_SLEEP_MS        0       // Disabled (wake-on-motion)
+
+// Largest pressure change accepted between consecutive samples. Real
+// barometric or altitude change is well under 10 hPa/min (a fast elevator is
+// ~1 hPa per 8 m); a jump beyond this is a sensor fault (e.g. BME280 power-on
+// value after a supply dip) and the sample is discarded rather than alerted on.
+#define SENSOR_PRESSURE_JUMP_REJECT_HPA 50.0f
+// The gate is only applied when the previous accepted sample is this recent.
+// Beyond it (storage-mode 5 min interval x3, or a reboot) the baseline is
+// treated as stale and the first sample is accepted unconditionally.
+#define SENSOR_PRESSURE_GATE_MAX_GAP_MS (3 * SENSOR_INTERVAL_STORAGE_MS)
+
+// pressure_change used to clear on the sample after it was sent, so any
+// accepted reading more than DEFAULT_PRESSURE_ALERT_DELTA from the previous
+// one re-armed the edge detector. A BME280 POR-band value that slips the
+// 50 hPa gate (or a baseline oscillating inside that gate) then emits an
+// alert.qo row every reading or every other reading, often with a constant
+// alert_value. One physical event may produce at most one note per interval.
+// This does not change the 10 hPa trip point.
+#define SENSOR_PRESSURE_ALERT_COOLDOWN_MS (30UL * 60UL * 1000UL)
+
+// The latch is held until the reading is this close to the sample that
+// raised it and the cooldown above has elapsed. Kept below the 10 hPa trip
+// so releasing the latch cannot itself satisfy the comparison against that
+// same sample.
+#define SENSOR_PRESSURE_ALERT_HYSTERESIS_HPA 2.0f
+
+// humidity_high already latches until the reading falls this far below
+// humidityAlertHigh. That latch does not survive a real sample in between:
+// songbird-14 (dev:868531061584319) interleaved a constant compensated
+// BME280 power-on humidity (~92.29% RH) with real ~37% readings, so each
+// bad sample was a new crossing and alert.qo got one humidity_high per
+// spike. One crossing may emit one note per quiet interval. The 80%
+// default threshold is unchanged. bmeRawIsResetValue still drops the raw
+// POR registers before they become a sample; this interval is what stops
+// a reading that gets through from re-firing after the next real sample
+// clears the latch. It does not reject a sustained high humidity.
+#define SENSOR_HUMIDITY_ALERT_COOLDOWN_MS (30UL * 60UL * 1000UL)
+#define SENSOR_HUMIDITY_ALERT_CLEAR_MARGIN_PCT 5.0f
 
 // Command polling intervals per mode
 #define COMMAND_POLL_DEMO_MS            1000    // 1 second (responsive)
