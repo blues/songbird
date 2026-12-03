@@ -12,6 +12,7 @@ import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, UpdateCommand } from '@aws-sdk/lib-dynamodb';
+import { safeStringify } from '../shared/utils';
 
 const secretsClient = new SecretsManagerClient({});
 const dynamoClient = new DynamoDBClient({});
@@ -149,7 +150,7 @@ const CONFIG_SCHEMA: Record<string, { type: string; min?: number; max?: number; 
 };
 
 export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> => {
-  console.log('Request:', JSON.stringify(event));
+  console.log('Request:', safeStringify(event));
 
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -254,7 +255,7 @@ async function getDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: response.status === 404 ? 404 : 502,
@@ -330,7 +331,7 @@ async function updateDeviceConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -416,7 +417,7 @@ async function updateFleetConfig(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
 
       return {
         statusCode: 502,
@@ -499,8 +500,12 @@ async function setDeviceWifi(
     );
 
     if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Notehub API error:', errorText);
+      // Drain the body so the connection can close, but do not log it.
+      // Notehub echoes the request, and `_wifi` is a positional
+      // ["SSID","PASSWORD"] string with no field name to redact inside the
+      // error text.
+      await response.text();
+      console.error('Notehub API error setting Wi-Fi credentials:', response.status);
 
       return {
         statusCode: 502,
@@ -509,8 +514,7 @@ async function setDeviceWifi(
       };
     }
 
-    // Don't log password
-    console.log(`Wi-Fi credentials set for device ${serialNumber} (SSID: ${ssid})`);
+    console.log(`Wi-Fi credentials set for device ${serialNumber}`);
 
     return {
       statusCode: 200,

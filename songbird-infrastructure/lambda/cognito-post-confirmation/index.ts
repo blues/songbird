@@ -10,6 +10,7 @@ import {
   AdminAddUserToGroupCommand,
 } from '@aws-sdk/client-cognito-identity-provider';
 import type { PostConfirmationTriggerEvent, Context, Callback } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 
 const cognitoClient = new CognitoIdentityProviderClient({});
 
@@ -20,7 +21,7 @@ export const handler = async (
   _context: Context,
   callback: Callback
 ): Promise<PostConfirmationTriggerEvent> => {
-  console.log('Post-confirmation trigger:', JSON.stringify(event, null, 2));
+  console.log('Post-confirmation trigger:', safeStringify(event, 2));
 
   // Only process ConfirmSignUp trigger (not ConfirmForgotPassword)
   if (event.triggerSource !== 'PostConfirmation_ConfirmSignUp') {

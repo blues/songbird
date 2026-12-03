@@ -813,6 +813,63 @@ describe('API Users Lambda', () => {
         warn.mockRestore();
       }
     });
+
+    it('redacts the Authorization JWT while the backfill Scan fallback warns once per invocation', async () => {
+      const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.super-secret-payload.sig';
+      stubGetUser();
+      ddbMock.on(QueryCommand).rejects(namedError(
+        'ValidationException',
+        'Cannot read from backfilling global secondary index: assigned-to-index',
+      ));
+      ddbMock.on(ScanCommand).resolves({
+        Items: [{ device_uid: 'dev:assigned' }],
+      });
+      const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const event = makeEvent({
+        rawPath: '/v1/users/user-1',
+        pathParameters: { userId: 'user-1' },
+        headers: { Authorization: `Bearer ${jwt}` },
+        requestContext: {
+          http: { method: 'GET', path: '/v1/users/user-1' },
+          authorizer: {
+            jwt: { claims: { 'cognito:groups': 'Admin', email: 'admin@test.com' } },
+          },
+        },
+      });
+
+      try {
+        const first = await handler(event);
+        const second = await handler(event);
+
+        expect(first.statusCode).toBe(200);
+        expect(second.statusCode).toBe(200);
+        expect(JSON.parse(first.body as string).assigned_devices).toEqual(['dev:assigned']);
+        expect(JSON.parse(second.body as string).assigned_devices).toEqual(['dev:assigned']);
+
+        const logged = log.mock.calls.map((args) => args.map((part) => String(part)).join(' ')).join('\n');
+        expect(logged).not.toContain(jwt);
+        expect(logged).not.toContain('super-secret-payload');
+        expect(logged).toContain('[REDACTED]');
+        expect(logged).toContain('/v1/users/user-1');
+
+        const fallbackWarnings = warn.mock.calls.filter((call) =>
+          String(call[0]).includes('assigned-to-index unavailable'),
+        );
+        expect(fallbackWarnings).toHaveLength(2);
+        expect(String(fallbackWarnings[0][0])).toContain(
+          'Cannot read from backfilling global secondary index: assigned-to-index',
+        );
+        expect(fallbackWarnings.map((call) => String(call[0])).join('\n')).not.toContain(jwt);
+
+        expect(ddbMock.commandCalls(QueryCommand)).toHaveLength(2);
+        expect(ddbMock.commandCalls(ScanCommand)).toHaveLength(2);
+      } finally {
+        log.mockRestore();
+        warn.mockRestore();
+      }
+    });
   });
 
   describe('unknown routes', () => {
