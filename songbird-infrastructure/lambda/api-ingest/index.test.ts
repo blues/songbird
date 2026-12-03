@@ -188,6 +188,27 @@ function dataPuts() {
   );
 }
 
+function loggedText(
+  ...spies: Array<{ mock: { calls: unknown[][] } }>
+): string {
+  return spies
+    .flatMap((spy) => spy.mock.calls)
+    .map((args) =>
+      args
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if (part instanceof Error) return `${part.name}: ${part.message}`;
+          try {
+            return JSON.stringify(part);
+          } catch {
+            return String(part);
+          }
+        })
+        .join(' ')
+    )
+    .join('\n');
+}
+
 /**
  * In-memory idempotency table. The conditional put matches the handler:
  * succeed when the id is absent, or when the row is pending and claimedAt is
@@ -459,6 +480,63 @@ describe('handler - idempotency (H9)', () => {
     expect(JSON.parse(result.body).status).toBe('ignored');
     expect(ddbMock.commandCalls(PutCommand)).toHaveLength(0);
     expect(ddbMock.commandCalls(DeleteCommand)).toHaveLength(0);
+  });
+
+  it('redacts secrets in request and event logs while claiming and completing the event', async () => {
+    const eventId = 'dev:1234#track.qo#redact';
+    const wifiPassword = 'wifi-password-should-not-log';
+    const wifiSsid = 'office-ssid-should-not-log';
+    const bodyPassword = 'body-password-should-not-log';
+    const mapboxToken = 'pk.abcdefghijklmnopqrst.uvwxyz1234';
+    const bearer = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.ingest-jwt-should-not-log';
+    const items = installIdempotencyStore();
+
+    const event = makeEvent(
+      makeNotehubEvent({
+        event: eventId,
+        body: {
+          temp: 22.5,
+          humidity: 45,
+          pressure: 1013.25,
+          mode: 'demo',
+          password: bodyPassword,
+          _wifi: [wifiSsid, wifiPassword],
+          note: `see map ${mapboxToken}`,
+        },
+      }),
+      {
+        [INGEST_SECRET_HEADER]: INGEST_SECRET,
+        Authorization: `Bearer ${bearer}`,
+      },
+    );
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const result = await handler(event);
+
+      expect(result.statusCode).toBe(200);
+      expect(JSON.parse(result.body).status).toBe('ok');
+      expect(items.get(eventId)?.status).toBe('complete');
+      expect(dataPuts().length).toBeGreaterThan(0);
+
+      const logged = loggedText(logSpy, errSpy);
+      expect(logged).toContain('Ingest request:');
+      expect(logged).toContain('Processing Notehub event:');
+      expect(logged).toContain('songbird01-bds');
+      expect(logged).toContain('track.qo');
+      expect(logged).toContain('demo');
+      expect(logged).toContain('[REDACTED]');
+      expect(logged).not.toContain(INGEST_SECRET);
+      expect(logged).not.toContain(bearer);
+      expect(logged).not.toContain(bodyPassword);
+      expect(logged).not.toContain(wifiPassword);
+      expect(logged).not.toContain(wifiSsid);
+      expect(logged).not.toContain(mapboxToken);
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
   });
 });
 

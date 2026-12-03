@@ -66,6 +66,46 @@ function makeAlertMessage(overrides: Record<string, any> = {}) {
   };
 }
 
+describe('alert message logging', () => {
+  it('redacts secrets in the parsed SNS alert message', async () => {
+    const secret = 'alert-mail-secret';
+    const event = makeSNSEvent(makeAlertMessage({
+      alert_type: 'temp_high',
+      password: secret,
+      serial_number: 'sb01',
+    }));
+
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await handler(event);
+      const logged = [...logSpy.mock.calls, ...errSpy.mock.calls]
+        .map((args) =>
+          args
+            .map((part) => {
+              if (typeof part === 'string') return part;
+              if (part instanceof Error) return `${part.name}: ${part.message}`;
+              try {
+                return JSON.stringify(part);
+              } catch {
+                return String(part);
+              }
+            })
+            .join(' ')
+        )
+        .join('\n');
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain('sb01');
+      expect(logged).toContain('temp_high');
+      expect(logged).toContain('dev:1234');
+      expect(sesMock.commandCalls(SendEmailCommand)).toHaveLength(0);
+    } finally {
+      logSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  });
+});
+
 describe('alert type filtering', () => {
   it('skips non-low_battery alerts', async () => {
     const event = makeSNSEvent(makeAlertMessage({ alert_type: 'temp_high' }));
