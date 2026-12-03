@@ -7,6 +7,7 @@
 
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { parseFirmwareVersion } from '../shared/firmwareVersion';
 import { safeStringify } from '../shared/utils';
 
 const secretsClient = new SecretsManagerClient({});
@@ -256,14 +257,10 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
         headers,
         body: JSON.stringify({
           firmware: firmware.map(f => {
-            // Extract version string from version object if needed
-            let versionStr: string | undefined;
-            if (typeof f.version === 'string') {
-              versionStr = f.version;
-            } else if (f.version && typeof f.version === 'object') {
-              const vObj = f.version as HostFirmwareVersion;
-              versionStr = vObj.version;
-            }
+            // Notehub may return a version token, a version object, or the
+            // single-quoted dfu.status blob. Drop it when it does not parse
+            // rather than returning the raw dict.
+            const versionStr = parseFirmwareVersion(f.version) ?? undefined;
 
             // Convert Unix timestamp to ISO date string
             // Notehub returns created as a Unix timestamp string like "1766937920"
@@ -310,13 +307,9 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
         body: JSON.stringify({
           firmware_type: status.firmware_type || 'host',
           devices: (status.devices || []).map(d => {
-            // Extract current version - it's an object with version property
-            let currentVersion: string | undefined;
-            if (typeof d.current === 'string') {
-              currentVersion = d.current;
-            } else if (d.current && typeof d.current === 'object') {
-              currentVersion = d.current.version;
-            }
+            // `current` is a version object or, from some DFU responses, the
+            // raw host version string (JSON or a single-quoted dict).
+            const currentVersion = parseFirmwareVersion(d.current) ?? undefined;
 
             // Status is an object with requested_version, current_version, updates, etc.
             let requestedVersion: string | undefined;
@@ -326,7 +319,7 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
 
             if (d.status && typeof d.status === 'object') {
               const statusObj = d.status as DfuDeviceStatusInfo;
-              requestedVersion = statusObj.requested_version;
+              requestedVersion = parseFirmwareVersion(statusObj.requested_version) ?? undefined;
               initiated = statusObj.initiated;
 
               // Get the latest update's phase as the current status
