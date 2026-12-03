@@ -1535,9 +1535,20 @@ NotecardLockLoadStatus notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize
         return NOTECARD_LOCK_LOAD_IO_ERROR;
     }
     if (s_notecard.responseError(rsp)) {
-        // No note yet is a cold boot, not a Notecard fault.
+        // Blues documents two absence tags on note.get. {note-noexist} is
+        // "note not found" / "no notes available". {notefile-noexist} is a
+        // Notefile that was never created (lock.dbx on a first boot).
+        // note-c only guarantees the braced tags. Any other err is I/O.
+        const char* err = JGetString(rsp, "err");
+        bool absent = (err != NULL) &&
+                      (NoteErrorContains(err, "{note-noexist}") ||
+                       NoteErrorContains(err, "{notefile-noexist}"));
         s_notecard.deleteResponse(rsp);
-        return NOTECARD_LOCK_LOAD_ABSENT;
+        if (absent) {
+            return NOTECARD_LOCK_LOAD_ABSENT;
+        }
+        NC_ERROR();
+        return NOTECARD_LOCK_LOAD_IO_ERROR;
     }
 
     J* body = JGetObject(rsp, "body");

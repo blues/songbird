@@ -483,8 +483,9 @@ bool notecardSaveLockRecord(const uint8_t* data, size_t len);
 
 /**
  * Result of reading the single lock.dbx note.
- * ABSENT is a normal cold boot. IO_ERROR is a failed transaction (rsp == NULL
- * or the Notecard is not up yet) and is retried once.
+ * ABSENT is {note-noexist} or {notefile-noexist}: a normal cold boot.
+ * IO_ERROR is rsp == NULL, the Notecard not up yet, or any other note.get
+ * error, and is retried once.
  */
 typedef enum {
     NOTECARD_LOCK_LOAD_OK = 0,

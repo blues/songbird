@@ -112,12 +112,13 @@ uint8_t lockPersistModeAfterEnv(uint8_t stateMode, uint8_t envMode,
 /**
  * What a boot does with one load attempt.
  *
- * APPLY copies the record into out. REJECT_OVERWRITE means the bytes had a
- * valid record but the stamp cannot be trusted (stale, too far ahead, or
- * card.time unavailable): the caller marks the cold-boot state dirty so the
- * same note is replaced. REJECT_KEEP leaves the note alone (missing, bad
- * magic, bad version, truncated). IO_ERROR is a failed note.get; the caller
- * retries and does not mark dirty.
+ * APPLY copies the record into out. REJECT_OVERWRITE means a locked record
+ * whose stamp cannot be trusted (stale, too far ahead, or card.time succeeded
+ * and reported 0): the caller marks the cold-boot state dirty so the same
+ * note is replaced. A cleared record in those cases is REJECT_KEEP, as is a
+ * missing note, bad magic, bad version, or truncated payload. IO_ERROR is a
+ * failed note.get or a failed card.time; the caller retries and does not
+ * mark dirty. nowEpoch 0 is only meaningful when ioError is false.
  */
 typedef enum {
     LOCK_RESTORE_APPLY = 0,

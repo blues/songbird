@@ -89,16 +89,19 @@ bool stateRestore(void) {
     size_t size = 0;
     NotecardLockLoadStatus loaded = notecardLoadLockRecord(buffer, sizeof(buffer), &size);
 
+    // A failed card.time is a transport error, not "the clock is zero".
+    // Only a successful read that reports 0 may overwrite a locked record.
+    bool ioError = (loaded == NOTECARD_LOCK_LOAD_IO_ERROR);
     uint32_t nowEpoch = 0;
-    if (loaded == NOTECARD_LOCK_LOAD_OK) {
+    if (!ioError && loaded == NOTECARD_LOCK_LOAD_OK) {
         if (!notecardGetEpoch(&nowEpoch)) {
-            nowEpoch = 0;
+            ioError = true;
         }
     }
 
     LockPersistRecord restored;
     LockRestoreAction action = lockPersistDecideRestore(
-        loaded == NOTECARD_LOCK_LOAD_IO_ERROR,
+        ioError,
         loaded == NOTECARD_LOCK_LOAD_OK,
         buffer,
         size,

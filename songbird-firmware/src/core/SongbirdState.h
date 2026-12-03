@@ -120,8 +120,8 @@ bool stateLockPersistPending(void);
 /**
  * @brief True when the last restore could not read the note (I/O, not "no note")
  *
- * MainTask retries stateRestore() once before the env fetch. setup() may
- * observe this before the scheduler is running.
+ * MainTask retries stateRestore() once before notecardConfigure(). setup()
+ * may observe this before the scheduler is running.
  */
 bool stateLockRestoreIoFailed(void);
 

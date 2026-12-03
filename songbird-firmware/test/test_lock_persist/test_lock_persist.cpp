@@ -236,9 +236,45 @@ void test_restore_stale_or_timeless_overwrites(void) {
     // Rejected copies do not apply the old lock.
     TEST_ASSERT_EQUAL_UINT8(0xA5, out.transitLocked);
 
-    // card.time unavailable, but the record itself is valid.
+    // card.time succeeded and reported 0. The record is locked, so it is
+    // replaced. A failed card.time request is not this case.
     TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_OVERWRITE,
                           decide(buf, n, 0, &out));
+}
+
+void test_clock_read_failure_does_not_overwrite_lock(void) {
+    LockPersistRecord rec = sampleRecord();
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0xA5, sizeof(out));
+    // ioError is what stateRestore passes when notecardGetEpoch() returns
+    // false. nowEpoch 0 must not be treated as a successful zero clock.
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_IO_ERROR,
+                          lockPersistDecideRestore(true, true, buf, n, 0,
+                                                   LOCK_PERSIST_MAX_AGE_SEC,
+                                                   LOCK_PERSIST_MAX_FUTURE_SEC,
+                                                   &out));
+    TEST_ASSERT_EQUAL_UINT8(0xA5, out.transitLocked);
+}
+
+void test_cleared_record_kept_when_clock_is_zero(void) {
+    LockPersistRecord rec = sampleRecord();
+    rec.transitLocked = 0;
+    rec.demoLocked = 0;
+    rec.mode = MODE_DEMO;
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0xA5, sizeof(out));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP, decide(buf, n, 0, &out));
+    TEST_ASSERT_EQUAL_UINT8(0xA5, out.mode);
+
+    // A stale cleared record is also left in place.
+    uint32_t staleNow = rec.savedAtEpoch + LOCK_PERSIST_MAX_AGE_SEC + 1u;
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP, decide(buf, n, staleNow, &out));
 }
 
 void test_restore_future_stamp_rejected(void) {
@@ -337,6 +373,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_env_fetch_keeps_locked_mode);
     RUN_TEST(test_restore_applies_fresh_lock);
     RUN_TEST(test_restore_stale_or_timeless_overwrites);
+    RUN_TEST(test_clock_read_failure_does_not_overwrite_lock);
+    RUN_TEST(test_cleared_record_kept_when_clock_is_zero);
     RUN_TEST(test_restore_future_stamp_rejected);
     RUN_TEST(test_restore_io_error_and_missing_note);
     RUN_TEST(test_dirty_generation_tracks_changes);

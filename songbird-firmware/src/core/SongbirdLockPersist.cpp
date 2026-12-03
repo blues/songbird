@@ -133,12 +133,18 @@ LockRestoreAction lockPersistDecideRestore(bool ioError,
     if (!lockPersistDecode(payload, len, &decoded)) {
         return LOCK_RESTORE_REJECT_KEEP;
     }
-    // A real record whose stamp we cannot trust is replaced with the
-    // cold-boot state. A bad layout is left alone.
+    // A locked record whose stamp we cannot trust is replaced with the
+    // cold-boot state. A cleared record is left alone: a no-clock boot must
+    // not rewrite it on every reset. A bad layout is left alone too.
+    // nowEpoch 0 here means card.time succeeded and reported no time. A
+    // failed card.time request is ioError, handled above.
     if (nowEpoch == 0 ||
         lockPersistIsFuture(decoded.savedAtEpoch, nowEpoch, maxFutureSec) ||
         lockPersistIsStale(decoded.savedAtEpoch, nowEpoch, maxAgeSec)) {
-        return LOCK_RESTORE_REJECT_OVERWRITE;
+        if (decoded.transitLocked != 0 || decoded.demoLocked != 0) {
+            return LOCK_RESTORE_REJECT_OVERWRITE;
+        }
+        return LOCK_RESTORE_REJECT_KEEP;
     }
     if (out != NULL) {
         *out = decoded;

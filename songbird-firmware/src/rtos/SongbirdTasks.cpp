@@ -655,7 +655,10 @@ void MainTask(void* pvParameters) {
     // on every boot, including after DFU, IWDG, brownout, and PVD. GPS,
     // tracking, and voltage are configured inside notecardConfigure().
     if (stateLocksRestored()) {
-        s_currentConfig.mode = stateGetMode();
+        if (syncAcquireConfig(100)) {
+            s_currentConfig.mode = stateGetMode();
+            syncReleaseConfig();
+        }
     }
 
     // Check PVD flag before any long blocking operation — the flag may have been
@@ -664,6 +667,18 @@ void MainTask(void* pvParameters) {
     if (g_pvdShutdownRequested) { pvdSafeShutdown(); }
 
     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        // One retry before configure and before notecardWaitConnection, so a
+        // locked unit is not configured in the default demo mode first. A
+        // second I/O failure stays a cold boot and does not overwrite the note.
+        if (stateLockRestoreIoFailed()) {
+            stateRestore();
+        }
+        if (stateLocksRestored()) {
+            if (syncAcquireConfig(100)) {
+                s_currentConfig.mode = stateGetMode();
+                syncReleaseConfig();
+            }
+        }
         notecardConfigure(s_currentConfig.mode);
         notecardSetupTemplates();
         syncReleaseI2C();
@@ -695,23 +710,6 @@ void MainTask(void* pvParameters) {
             DEBUG_SERIAL.print("[MainTask] Reset logged to Notehub: ");
             DEBUG_SERIAL.println(resetReason);
             #endif
-        }
-    }
-
-    // setup() could not read lock.dbx. One retry, before the env fetch, so a
-    // restored lock is in state when that fetch decides the mode. A second
-    // I/O failure stays a cold boot and does not overwrite the note.
-    if (stateLockRestoreIoFailed()) {
-        if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-            stateRestore();
-            syncReleaseI2C();
-        }
-        if (stateLocksRestored() && s_currentConfig.mode != stateGetMode()) {
-            s_currentConfig.mode = stateGetMode();
-            if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                notecardConfigure(s_currentConfig.mode);
-                syncReleaseI2C();
-            }
         }
     }
 
