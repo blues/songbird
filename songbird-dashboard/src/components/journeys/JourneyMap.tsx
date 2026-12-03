@@ -1,4 +1,4 @@
-import { useMemo, useRef, useEffect, useState, useCallback } from 'react';
+import { Fragment, useMemo, useRef, useEffect, useState, useCallback } from 'react';
 import Map, { Source, Layer, Marker, NavigationControl, Popup } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin, Play, Pause, RotateCcw, FastForward, Navigation, Gauge, Target, Clock, Route, SkipBack, SkipForward, Waypoints, Loader2, Zap } from 'lucide-react';
@@ -6,13 +6,10 @@ import { Button } from '@/components/ui/button';
 import { Slider } from '@/components/ui/slider';
 import { Badge } from '@/components/ui/badge';
 import { usePreferences } from '@/contexts/usePreferences';
+import { MAP_STYLES } from '@/config/mapConfig';
+import { useStyleReload } from '@/components/maps/useStyleReload';
 import type { JourneyPoint, GeoJSONLineString, JourneyPower } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
-
-const MAP_STYLES = {
-  street: 'mapbox://styles/mapbox/light-v11',
-  satellite: 'mapbox://styles/mapbox/satellite-streets-v12',
-};
 
 const PLAYBACK_SPEEDS = [1, 2, 5, 10];
 
@@ -277,6 +274,7 @@ export function JourneyMap({ points, mapboxToken, className, matchedRoute, match
   const handleMapLoad = useCallback(() => {
     setMapLoaded(true);
   }, []);
+  const { styleEpoch, onLoad } = useStyleReload(handleMapLoad);
 
   // Fit map when it loads or when journey changes
   useEffect(() => {
@@ -589,8 +587,9 @@ export function JourneyMap({ points, mapboxToken, className, matchedRoute, match
           style={{ width: '100%', height: '100%' }}
           mapStyle={mapStyle}
           mapboxAccessToken={mapboxToken}
-          onLoad={handleMapLoad}
+          onLoad={onLoad}
         >
+          <Fragment key={styleEpoch}>
           <NavigationControl position="top-right" />
 
           {/* Full matched route (light blue, upcoming path) */}
@@ -787,6 +786,7 @@ export function JourneyMap({ points, mapboxToken, className, matchedRoute, match
               </div>
             </Popup>
           )}
+          </Fragment>
         </Map>
 
         {/* Point info overlay for snapped view */}

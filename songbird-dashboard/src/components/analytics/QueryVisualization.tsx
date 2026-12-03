@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { Fragment, useMemo } from 'react';
 import {
   ResponsiveContainer,
   LineChart,
@@ -16,6 +16,9 @@ import {
 import Map, { Marker, NavigationControl } from 'react-map-gl';
 import { MapPin } from 'lucide-react';
 import { Card } from '@/components/ui/card';
+import { MAP_STYLES } from '@/config/mapConfig';
+import { useStyleReload } from '@/components/maps/useStyleReload';
+import { usePreferences } from '@/contexts/usePreferences';
 import type { QueryResult, QueryRow } from '@/types/analytics';
 import 'mapbox-gl/dist/mapbox-gl.css';
 
@@ -265,6 +268,10 @@ function MapViz({ data, mapboxToken }: { data: QueryRow[]; mapboxToken: string }
     return { longitude: centerLon, latitude: centerLat, zoom };
   }, [bounds, locations]);
 
+  const { preferences } = usePreferences();
+  const mapStyle = MAP_STYLES[preferences.map_style] || MAP_STYLES.street;
+  const { styleEpoch, onLoad } = useStyleReload();
+
   if (locations.length === 0) {
     return (
       <div className="text-center py-8 text-muted-foreground">
@@ -291,9 +298,11 @@ function MapViz({ data, mapboxToken }: { data: QueryRow[]; mapboxToken: string }
         <Map
           initialViewState={initialViewState}
           style={{ width: '100%', height: '100%' }}
-          mapStyle="mapbox://styles/mapbox/light-v11"
+          mapStyle={mapStyle}
           mapboxAccessToken={mapboxToken}
+          onLoad={onLoad}
         >
+          <Fragment key={styleEpoch}>
           <NavigationControl position="top-right" />
 
           {locations.map((location) => (
@@ -313,6 +322,7 @@ function MapViz({ data, mapboxToken }: { data: QueryRow[]; mapboxToken: string }
               </div>
             </Marker>
           ))}
+          </Fragment>
         </Map>
       </div>
 

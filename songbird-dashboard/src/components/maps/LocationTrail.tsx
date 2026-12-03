@@ -1,8 +1,9 @@
-import { useMemo, useRef, useEffect, useState, useCallback } from 'react';
+import { Fragment, useMemo, useRef, useEffect, useState, useCallback } from 'react';
 import Map, { Source, Layer, Marker, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin } from 'lucide-react';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
+import { useStyleReload } from '@/components/maps/useStyleReload';
 import { usePreferences } from '@/contexts/usePreferences';
 import type { LocationPoint } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
@@ -22,6 +23,7 @@ export function LocationTrail({
 }: LocationTrailProps) {
   const { preferences } = usePreferences();
   const mapStyle = MAP_STYLES[preferences.map_style] || MAP_STYLES.street;
+  const { styleEpoch, onLoad } = useStyleReload();
 
   const mapRef = useRef<MapRef>(null);
   const [hasInitialized, setHasInitialized] = useState(false);
@@ -122,7 +124,9 @@ export function LocationTrail({
         style={{ width: '100%', height: '100%' }}
         mapStyle={mapStyle}
         mapboxAccessToken={mapboxToken}
+        onLoad={onLoad}
       >
+        <Fragment key={styleEpoch}>
         <NavigationControl position="top-right" />
 
         {/* Trail line */}
@@ -172,6 +176,7 @@ export function LocationTrail({
             />
           </Marker>
         )}
+        </Fragment>
       </Map>
     </div>
   );
