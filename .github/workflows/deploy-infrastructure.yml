@@ -52,11 +52,11 @@ jobs:
           THIS_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          mode=diff
+          mode="diff"
           if [ "$IS_FORK" = "true" ] || [ "$HEAD_REPO" != "$THIS_REPO" ]; then
-            mode=fork
+            mode="fork"
           elif [ -z "$PLAN_ROLE_ARN" ]; then
-            mode=unconfigured
+            mode="unconfigured"
           fi
           echo "mode=${mode}" >> "$GITHUB_OUTPUT"
 
