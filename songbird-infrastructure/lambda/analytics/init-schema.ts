@@ -175,6 +175,8 @@ CREATE TABLE IF NOT EXISTS analytics.rag_documents (
   embedding vector(1024),
   metadata JSONB,
   pinned BOOLEAN NOT NULL DEFAULT FALSE,
+  -- NULL serial_number is global corpus. A value is that device only.
+  serial_number VARCHAR(100),
   created_at TIMESTAMP DEFAULT NOW(),
   updated_at TIMESTAMP DEFAULT NOW()
 );
@@ -260,6 +262,12 @@ const CHAT_SESSION_REVOKED_TABLES = [
  * policies call that function as chat_reader, after the role switch.
  * set_config('role','none') therefore returns to a user that cannot read
  * chat tables or other backends' query text. The role is created NOLOGIN.
+ * RAG rows are not granted to chat_reader or chat_session. Retrieval is
+ * chat_private.match_rag_documents, SECURITY DEFINER, EXECUTE for
+ * chat_reader only. NULL serial_number is the global corpus; any other
+ * serial is visible only when it is in the bound scope. The function
+ * returns no rows unless scope_is_bound(). chat_session cannot call it
+ * before SET ROLE or after set_config('role','none').
  * The init handler copies the password out of Secrets Manager afterwards
  * and does not log it. This script never contains that credential.
  * statement_timeout=15s is the login default. A session can still clear it;
@@ -362,6 +370,9 @@ REVOKE ALL ON SCHEMA public FROM chat_reader;
 GRANT USAGE ON SCHEMA analytics TO chat_reader;
 GRANT SELECT ON TABLE ${CHAT_TABLES.map((table) => `analytics.${table}`).join(', ')} TO chat_reader;
 
+-- Existing clusters created the table before this column existed.
+ALTER TABLE analytics.rag_documents ADD COLUMN IF NOT EXISTS serial_number VARCHAR(100);
+
 DO $migrate$
 BEGIN
   GRANT chat_scope_owner TO CURRENT_USER WITH SET TRUE, INHERIT FALSE;
@@ -437,11 +448,82 @@ BEGIN
     )
   $fn$;
 
+  -- Retrieval for chat. The vector operator lives in public with pgvector,
+  -- and chat_reader has no USAGE on public, so the cast stays in this
+  -- function. search_path is pg_catalog only; every reference is qualified.
+  -- The function owner is subject to FORCE RLS. The WHERE repeats the
+  -- policy so an unbound call returns nothing even though an unbound
+  -- table owner can see every row.
+  CREATE OR REPLACE FUNCTION chat_private.match_rag_documents(query_embedding text, match_limit integer)
+  RETURNS TABLE (
+    title text,
+    content text,
+    doc_type text,
+    similarity double precision,
+    pinned boolean
+  )
+  LANGUAGE sql
+  STABLE
+  SECURITY DEFINER
+  SET search_path = pg_catalog
+  AS $ragfn$
+    WITH visible AS (
+      SELECT
+        d.title,
+        d.content,
+        d.doc_type,
+        d.embedding,
+        d.pinned
+      FROM analytics.rag_documents AS d
+      WHERE chat_private.scope_is_bound()
+        AND (
+          d.serial_number IS NULL
+          OR d.serial_number IN (SELECT chat_private.allowed_serials())
+        )
+    ),
+    pinned_docs AS (
+      SELECT
+        title,
+        content,
+        doc_type,
+        1::double precision AS similarity,
+        TRUE AS pinned,
+        0 AS sort_group
+      FROM visible
+      WHERE pinned
+    ),
+    similar_docs AS (
+      SELECT
+        title,
+        content,
+        doc_type,
+        (1 - (embedding OPERATOR(public.<=>) CAST(query_embedding AS public.vector)))::double precision AS similarity,
+        FALSE AS pinned,
+        1 AS sort_group
+      FROM visible
+      WHERE embedding IS NOT NULL
+        AND NOT pinned
+      ORDER BY embedding OPERATOR(public.<=>) CAST(query_embedding AS public.vector)
+      LIMIT GREATEST(COALESCE(match_limit, 0), 0)
+    )
+    SELECT title::text, content, doc_type::text, similarity, pinned
+    FROM (
+      SELECT * FROM pinned_docs
+      UNION ALL
+      SELECT * FROM similar_docs
+    ) docs
+    ORDER BY sort_group, similarity DESC, doc_type, title
+  $ragfn$;
+
   REVOKE ALL ON SCHEMA chat_private FROM PUBLIC;
   REVOKE ALL ON TABLE chat_private.chat_scope FROM PUBLIC;
   REVOKE ALL ON FUNCTION chat_private.bind_scope(text[]) FROM PUBLIC;
   REVOKE ALL ON FUNCTION chat_private.allowed_serials() FROM PUBLIC;
   REVOKE ALL ON FUNCTION chat_private.scope_is_bound() FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.match_rag_documents(text, integer) FROM PUBLIC;
+  REVOKE ALL ON FUNCTION chat_private.match_rag_documents(text, integer) FROM chat_session;
+  REVOKE ALL ON FUNCTION chat_private.match_rag_documents(text, integer) FROM SESSION_USER;
+  GRANT EXECUTE ON FUNCTION chat_private.match_rag_documents(text, integer) TO chat_reader;
   REVOKE ALL ON analytics.device_stats FROM PUBLIC;
   REVOKE ALL ON analytics.device_stats FROM chat_reader;
   REVOKE ALL ON analytics.device_stats FROM SESSION_USER;
@@ -508,15 +590,40 @@ BEGIN
 END
 $migrate$;
 
+-- match_rag_documents runs as chat_scope_owner. The DO block revokes the
+-- temporary analytics USAGE used to reassign device_stats. Restore USAGE
+-- and SELECT on the one table the function reads. No CREATE. chat_session
+-- cannot SET chat_scope_owner.
+GRANT USAGE ON SCHEMA analytics TO chat_scope_owner;
+GRANT SELECT ON TABLE analytics.rag_documents TO chat_scope_owner;
+
 ${SCOPED_RELATIONS.map((relation) => scopedRelationPolicies(relation)).join('\n')}
 
 ALTER TABLE analytics.rag_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE analytics.rag_documents FORCE ROW LEVEL SECURITY;
+-- Unbound writers see every row. A bound transaction sees the global corpus
+-- (NULL serial_number) and rows for serials in that scope. Writes stay
+-- unbound-only. chat_reader has no table grant; the restrictive policy is
+-- what a later grant would be constrained by.
 DROP POLICY IF EXISTS chat_scope_hide_when_bound ON analytics.rag_documents;
 CREATE POLICY chat_scope_hide_when_bound ON analytics.rag_documents
   AS PERMISSIVE FOR ALL TO PUBLIC
-  USING (NOT chat_private.scope_is_bound())
+  USING (
+    NOT chat_private.scope_is_bound()
+    OR serial_number IS NULL
+    OR serial_number IN (SELECT chat_private.allowed_serials())
+  )
   WITH CHECK (NOT chat_private.scope_is_bound());
+DROP POLICY IF EXISTS chat_reader_rag_scope ON analytics.rag_documents;
+CREATE POLICY chat_reader_rag_scope ON analytics.rag_documents
+  AS RESTRICTIVE FOR SELECT TO chat_reader
+  USING (
+    chat_private.scope_is_bound()
+    AND (
+      serial_number IS NULL
+      OR serial_number IN (SELECT chat_private.allowed_serials())
+    )
+  );
 
 REVOKE ALL ON TABLE ${CHAT_SESSION_REVOKED_TABLES.join(', ')} FROM chat_session;
 GRANT USAGE ON SCHEMA analytics TO chat_session;

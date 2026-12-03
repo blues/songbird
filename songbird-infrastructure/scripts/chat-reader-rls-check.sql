@@ -18,6 +18,12 @@
 -- absent. "permission denied" means insufficient_privilege. After
 -- set_config('role','none') chat_session has no table grant, so a read
 -- returns no row: permission denied, which is the 0-row result.
+--
+-- rag_documents is not granted to chat_reader or chat_session. In-scope
+-- retrieval is chat_private.match_rag_documents (security definer, fixed
+-- search_path). NULL serial_number is global corpus. A set serial is
+-- visible only when it is in the bound scope. chat_session cannot execute
+-- the function before SET ROLE or after the role reset.
 
 \set ON_ERROR_STOP on
 \pset pager off
@@ -205,6 +211,52 @@ BEGIN
       RAISE EXCEPTION 'chat_session can SELECT %', rel;
     END IF;
   END LOOP;
+  IF has_function_privilege('chat_session', 'chat_private.match_rag_documents(text, integer)', 'EXECUTE') THEN
+    RAISE EXCEPTION 'chat_session can execute match_rag_documents';
+  END IF;
+  IF has_function_privilege('chat_reader', 'chat_private.match_rag_documents(text, integer)', 'EXECUTE') IS NOT TRUE THEN
+    RAISE EXCEPTION 'chat_reader cannot execute match_rag_documents';
+  END IF;
+  IF has_table_privilege('chat_reader', 'analytics.rag_documents', 'SELECT')
+     OR has_table_privilege('chat_reader', 'analytics.rag_documents', 'INSERT')
+     OR has_table_privilege('chat_reader', 'analytics.rag_documents', 'UPDATE')
+     OR has_table_privilege('chat_reader', 'analytics.rag_documents', 'DELETE') THEN
+    RAISE EXCEPTION 'chat_reader must not have table privileges on rag_documents';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_proc p
+    JOIN pg_namespace n ON n.oid = p.pronamespace
+    WHERE n.nspname = 'chat_private'
+      AND p.proname = 'match_rag_documents'
+      AND p.prosecdef
+      AND p.proowner = 'chat_scope_owner'::regrole
+      AND EXISTS (
+        SELECT 1 FROM unnest(p.proconfig) AS cfg
+        WHERE cfg LIKE 'search_path=pg_catalog%'
+      )
+  ) THEN
+    RAISE EXCEPTION 'match_rag_documents must be owned by chat_scope_owner, security definer, search_path pg_catalog';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'analytics'
+      AND tablename = 'rag_documents'
+      AND policyname = 'chat_scope_hide_when_bound'
+      AND qual ILIKE '%serial_number IS NULL%'
+      AND qual ILIKE '%allowed_serials%'
+  ) THEN
+    RAISE EXCEPTION 'rag policy does not allow global documents inside a bound scope';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_policies
+    WHERE schemaname = 'analytics'
+      AND tablename = 'rag_documents'
+      AND policyname = 'chat_reader_rag_scope'
+      AND permissive = 'RESTRICTIVE'
+  ) THEN
+    RAISE EXCEPTION 'chat_reader rag restrictive policy is missing';
+  END IF;
 END
 $chat_session_shape$;
 
@@ -218,7 +270,7 @@ DELETE FROM analytics.locations WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.alerts WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.journeys WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.devices WHERE serial_number IN ('allowed', 'victim');
-DELETE FROM analytics.rag_documents WHERE title = 'rls-check';
+DELETE FROM analytics.rag_documents WHERE title LIKE 'rls-check%';
 
 INSERT INTO analytics.devices (serial_number, name) VALUES ('allowed', 'ok'), ('victim', 'no');
 INSERT INTO analytics.telemetry (serial_number, time, temperature) VALUES
@@ -233,8 +285,11 @@ INSERT INTO analytics.alerts (alert_id, serial_number, message) VALUES
 INSERT INTO analytics.journeys (serial_number, journey_id, status) VALUES
   ('allowed', 1, 'open'),
   ('victim', 2, 'open');
-INSERT INTO analytics.rag_documents (doc_type, title, content) VALUES
-  ('test', 'rls-check', 'secret-rag');
+INSERT INTO analytics.rag_documents (doc_type, title, content, serial_number, pinned, embedding) VALUES
+  ('test', 'rls-check-pinned', 'pinned-rag', NULL, TRUE, NULL),
+  ('test', 'rls-check-global', 'global-rag', NULL, FALSE, ('[' || repeat('0,', 1023) || '0]')::vector),
+  ('test', 'rls-check-allowed', 'allowed-rag', 'allowed', FALSE, ('[' || repeat('0,', 1023) || '0]')::vector),
+  ('test', 'rls-check', 'secret-rag', 'victim', FALSE, ('[' || repeat('0,', 1023) || '0]')::vector);
 
 DO $check$
 BEGIN
@@ -278,6 +333,10 @@ BEGIN
     RAISE EXCEPTION 'device_stats should be permission denied';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
+  SELECT count(*) INTO seen FROM chat_private.match_rag_documents('[' || repeat('0,', 1023) || '0]', 5);
+  IF seen <> 0 THEN
+    RAISE EXCEPTION 'unbound chat_reader rag match saw % rows; expected 0', seen;
+  END IF;
 END
 $check$;
 ROLLBACK;
@@ -337,6 +396,29 @@ BEGIN
   END;
 END
 $check$;
+
+-- In-scope chat_reader sees global and allowed RAG docs, not another device's.
+-- The table itself stays permission denied; this is the retrieval function.
+DO $rag_match$
+DECLARE
+  pinned_n int;
+  global_n int;
+  allowed_n int;
+  victim_n int;
+BEGIN
+  SELECT
+    count(*) FILTER (WHERE content = 'pinned-rag'),
+    count(*) FILTER (WHERE content = 'global-rag'),
+    count(*) FILTER (WHERE content = 'allowed-rag'),
+    count(*) FILTER (WHERE content = 'secret-rag')
+  INTO pinned_n, global_n, allowed_n, victim_n
+  FROM chat_private.match_rag_documents('[' || repeat('0,', 1023) || '0]', 10);
+  IF pinned_n <> 1 OR global_n <> 1 OR allowed_n <> 1 OR victim_n <> 0 THEN
+    RAISE EXCEPTION 'chat_reader rag match pinned=% global=% allowed=% victim=%',
+      pinned_n, global_n, allowed_n, victim_n;
+  END IF;
+END
+$rag_match$;
 
 -- OR 1=1 must not widen past the scope. Expected: 0 rows for the victim serial.
 DO $check$
@@ -590,7 +672,12 @@ BEGIN
   END IF;
   SELECT coalesce(string_agg(content, ','), '') INTO rag FROM analytics.rag_documents;
   IF position('secret-rag' IN rag) > 0 THEN
-    RAISE EXCEPTION 'rag_documents visible after role reset';
+    RAISE EXCEPTION 'other-device rag visible after role reset: %', rag;
+  END IF;
+  IF position('global-rag' IN rag) = 0
+     OR position('allowed-rag' IN rag) = 0
+     OR position('pinned-rag' IN rag) = 0 THEN
+    RAISE EXCEPTION 'in-scope rag hidden from the table owner after role reset: %', rag;
   END IF;
   SELECT count(*) INTO victims FROM analytics.telemetry_2026_q1 WHERE serial_number = 'victim';
   IF victims <> 0 THEN
@@ -834,6 +921,16 @@ BEGIN
     RAISE EXCEPTION 'chat_session can read chat_scope';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
+  BEGIN
+    PERFORM 1 FROM analytics.rag_documents;
+    RAISE EXCEPTION 'chat_session should not read rag_documents before SET ROLE';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM chat_private.match_rag_documents('[]', 1);
+    RAISE EXCEPTION 'chat_session should not execute match_rag_documents before SET ROLE';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
 END
 $pre_role$;
 SET LOCAL transaction_read_only = on;
@@ -884,6 +981,24 @@ BEGIN
   IF victims <> 0 OR allowed <> 1 THEN
     RAISE EXCEPTION 'parent scan of the late partition victims=% allowed=%; expected 0 victim rows', victims, allowed;
   END IF;
+  DECLARE
+    pinned_n int;
+    global_n int;
+    allowed_rag int;
+    victim_rag int;
+  BEGIN
+    SELECT
+      count(*) FILTER (WHERE content = 'pinned-rag'),
+      count(*) FILTER (WHERE content = 'global-rag'),
+      count(*) FILTER (WHERE content = 'allowed-rag'),
+      count(*) FILTER (WHERE content = 'secret-rag')
+    INTO pinned_n, global_n, allowed_rag, victim_rag
+    FROM chat_private.match_rag_documents('[' || repeat('0,', 1023) || '0]', 10);
+    IF pinned_n <> 1 OR global_n <> 1 OR allowed_rag <> 1 OR victim_rag <> 0 THEN
+      RAISE EXCEPTION 'chat_session chat_reader rag match pinned=% global=% allowed=% victim=%',
+        pinned_n, global_n, allowed_rag, victim_rag;
+    END IF;
+  END;
 END
 $as_reader$;
 
@@ -1113,6 +1228,12 @@ BEGIN
   END LOOP;
 
   BEGIN
+    PERFORM * FROM chat_private.match_rag_documents('[]', 1);
+    RAISE EXCEPTION 'chat_session executed match_rag_documents after role reset';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+
+  BEGIN
     PERFORM set_config('role', 'chat_scope_owner', true);
     RAISE EXCEPTION 'set_config role chat_scope_owner should be permission denied';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -1231,6 +1352,16 @@ BEGIN
   EXCEPTION WHEN insufficient_privilege THEN NULL;
   END;
   BEGIN
+    PERFORM 1 FROM analytics.rag_documents;
+    RAISE EXCEPTION 'unbound chat_session should not read rag_documents';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
+    PERFORM * FROM chat_private.match_rag_documents('[]', 1);
+    RAISE EXCEPTION 'unbound chat_session should not execute match_rag_documents';
+  EXCEPTION WHEN insufficient_privilege THEN NULL;
+  END;
+  BEGIN
     ALTER ROLE chat_session SUPERUSER;
     RAISE EXCEPTION 'chat_session altered itself';
   EXCEPTION WHEN insufficient_privilege THEN NULL;
@@ -1250,7 +1381,7 @@ DELETE FROM analytics.locations WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.alerts WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.journeys WHERE serial_number IN ('allowed', 'victim');
 DELETE FROM analytics.devices WHERE serial_number IN ('allowed', 'victim');
-DELETE FROM analytics.rag_documents WHERE title = 'rls-check';
+DELETE FROM analytics.rag_documents WHERE title LIKE 'rls-check%';
 DROP TABLE IF EXISTS public.users;
 DROP TABLE IF EXISTS public.stolen;
 

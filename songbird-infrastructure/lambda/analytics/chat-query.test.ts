@@ -114,4 +114,27 @@ describe('chat-query handler — H1 identity trust', () => {
     expect(scanInput.ExpressionAttributeValues[':email']).toBe('real.user@example.com');
     expect(JSON.stringify(scanInput.ExpressionAttributeValues)).not.toContain('attacker@evil.com');
   });
+
+  it('passes the verified device scope into RAG retrieval on the chat secret', async () => {
+    scanMock.mockResolvedValueOnce({ Items: [{ serial_number: 'SN-1' }] });
+    const rag = await import('../shared/rag-retrieval');
+    vi.mocked(rag.retrieveRelevantContext).mockResolvedValueOnce([]);
+    vi.mocked(rag.formatRetrievedContext).mockReturnValue('');
+
+    const { handler } = await import('./chat-query');
+    await handler(makeEvent('real.user@example.com', {
+      question: 'temps',
+      sessionId: 'sess-1',
+    }));
+
+    expect(rag.retrieveRelevantContext).toHaveBeenCalledWith(
+      'temps',
+      expect.anything(),
+      'arn:cluster',
+      'arn:secret',
+      'analytics',
+      ['SN-1'],
+      5,
+    );
+  });
 });

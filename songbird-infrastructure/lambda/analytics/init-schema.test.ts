@@ -187,6 +187,27 @@ describe('init-schema handler', () => {
     }
     expect(lower.some(s => s.includes('alter table analytics.telemetry_2026_q1 force row level security'))).toBe(true);
     expect(lower.some(s => s.includes('alter table analytics.rag_documents force row level security'))).toBe(true);
+    expect(lower.some(s => s.includes('add column if not exists serial_number'))).toBe(true);
+    expect(lower.some(s =>
+      s.includes('create policy chat_scope_hide_when_bound on analytics.rag_documents')
+      && s.includes('serial_number is null')
+      && s.includes('chat_private.allowed_serials()'),
+    )).toBe(true);
+    expect(lower.some(s =>
+      s.includes('create policy chat_reader_rag_scope on analytics.rag_documents')
+      && s.includes('as restrictive for select to chat_reader')
+      && s.includes('serial_number is null'),
+    )).toBe(true);
+    expect(lower.some(s => s.includes('grant select on table analytics.rag_documents to chat_reader'))).toBe(false);
+    expect(lower.some(s => s.includes('grant select on analytics.rag_documents to chat_reader'))).toBe(false);
+    expect(migration).toContain('chat_private.match_rag_documents');
+    expect(migration).toContain('set search_path = pg_catalog');
+    expect(migration).toContain('security definer');
+    expect(migration).toContain('operator(public.<=>)');
+    expect(migration).toContain('grant execute on function chat_private.match_rag_documents(text, integer) to chat_reader');
+    expect(migration).toContain('revoke all on function chat_private.match_rag_documents(text, integer) from chat_session');
+    expect(lower.some(s => s.includes('grant select on table analytics.rag_documents to chat_scope_owner'))).toBe(true);
+    expect(lower.some(s => s.includes('grant usage on schema analytics to chat_scope_owner'))).toBe(true);
     expect(lower.some(s => s.includes('alter materialized view analytics.device_stats owner to chat_scope_owner'))).toBe(true);
 
     expect(lower.some(s => s.includes('create role chat_session nologin nosuperuser nobypassrls nocreatedb nocreaterole noinherit'))).toBe(true);

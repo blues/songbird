@@ -14,7 +14,7 @@
  */
 
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
-import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient, ExecuteStatementCommand, type SqlParameter } from '@aws-sdk/client-rds-data';
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
 import { embedText } from '../shared/rag-retrieval';
 
@@ -47,8 +47,23 @@ function err(statusCode: number, message: string): APIGatewayProxyResult {
 // Handlers
 // ---------------------------------------------------------------------------
 
+function db(sql: string, parameters?: SqlParameter[], includeResultMetadata = true) {
+  return rds.send(new ExecuteStatementCommand({
+    resourceArn: CLUSTER_ARN,
+    secretArn: SECRET_ARN,
+    database: DATABASE_NAME,
+    sql,
+    parameters,
+    includeResultMetadata,
+  }));
+}
+
 async function listDocuments(docType?: string) {
-  const typeFilter = docType ? `WHERE doc_type = '${docType.replace(/'/g, "''")}'` : '';
+  const parameters: SqlParameter[] = [];
+  const typeFilter = docType ? 'WHERE doc_type = :doc_type' : '';
+  if (docType) {
+    parameters.push({ name: 'doc_type', value: { stringValue: docType } });
+  }
   const sql = `
     SELECT id, doc_type, title, content, metadata, pinned, created_at, updated_at
     FROM analytics.rag_documents
@@ -56,13 +71,7 @@ async function listDocuments(docType?: string) {
     ORDER BY pinned DESC, doc_type, title
   `;
 
-  const result = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql,
-    includeResultMetadata: true,
-  }));
+  const result = await db(sql, parameters);
 
   const cols = (result.columnMetadata || []).map(c => c.name!);
   const docs = (result.records || []).map(record => {
@@ -93,29 +102,27 @@ async function createDocument(body: any) {
 
   const embedding = await embedText(content);
   const embeddingStr = `[${embedding.join(',')}]`;
-  const titleEscaped = (title || '').replace(/'/g, "''");
-  const contentEscaped = content.replace(/'/g, "''");
-  const metadataStr = metadata ? JSON.stringify(metadata).replace(/'/g, "''") : '{}';
+  const metadataStr = metadata ? JSON.stringify(metadata) : '{}';
 
   const sql = `
     INSERT INTO analytics.rag_documents (doc_type, title, content, embedding, metadata)
     VALUES (
-      '${doc_type}',
-      ${title ? `'${titleEscaped}'` : 'NULL'},
-      '${contentEscaped}',
-      '${embeddingStr}'::vector,
-      '${metadataStr}'::jsonb
+      :doc_type,
+      :title,
+      :content,
+      CAST(:embedding AS vector),
+      CAST(:metadata AS jsonb)
     )
     RETURNING id, doc_type, title, content, metadata, created_at, updated_at
   `;
 
-  const result = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql,
-    includeResultMetadata: true,
-  }));
+  const result = await db(sql, [
+    { name: 'doc_type', value: { stringValue: doc_type } },
+    { name: 'title', value: title ? { stringValue: title } : { isNull: true } },
+    { name: 'content', value: { stringValue: content } },
+    { name: 'embedding', value: { stringValue: embeddingStr } },
+    { name: 'metadata', value: { stringValue: metadataStr } },
+  ]);
 
   const cols = (result.columnMetadata || []).map(c => c.name!);
   const record = result.records?.[0];
@@ -135,31 +142,29 @@ async function updateDocument(id: string, body: any) {
 
   const embedding = await embedText(content);
   const embeddingStr = `[${embedding.join(',')}]`;
-  const titleEscaped = (title || '').replace(/'/g, "''");
-  const contentEscaped = content.replace(/'/g, "''");
-  const idEscaped = id.replace(/'/g, "''");
-
-  const titleClause = title !== undefined
-    ? `title = '${titleEscaped}',`
-    : '';
+  const parameters: SqlParameter[] = [
+    { name: 'content', value: { stringValue: content } },
+    { name: 'embedding', value: { stringValue: embeddingStr } },
+    { name: 'id', value: { stringValue: id } },
+  ];
+  if (title !== undefined) {
+    parameters.push({
+      name: 'title',
+      value: typeof title === 'string' ? { stringValue: title } : { isNull: true },
+    });
+  }
 
   const sql = `
     UPDATE analytics.rag_documents
-    SET ${titleClause}
-        content = '${contentEscaped}',
-        embedding = '${embeddingStr}'::vector,
+    SET ${title !== undefined ? 'title = :title,' : ''}
+        content = :content,
+        embedding = CAST(:embedding AS vector),
         updated_at = NOW()
-    WHERE id = '${idEscaped}'::uuid
+    WHERE id = CAST(:id AS uuid)
     RETURNING id, doc_type, title, content, metadata, created_at, updated_at
   `;
 
-  const result = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql,
-    includeResultMetadata: true,
-  }));
+  const result = await db(sql, parameters);
 
   if (!result.records?.length) return err(404, 'Document not found');
 
@@ -173,34 +178,29 @@ async function updateDocument(id: string, body: any) {
 }
 
 async function deleteDocument(id: string) {
-  const idEscaped = id.replace(/'/g, "''");
-
-  const result = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql: `DELETE FROM analytics.rag_documents WHERE id = '${idEscaped}'::uuid`,
-  }));
+  const result = await db(
+    'DELETE FROM analytics.rag_documents WHERE id = CAST(:id AS uuid)',
+    [{ name: 'id', value: { stringValue: id } }],
+    false,
+  );
 
   if (result.numberOfRecordsUpdated === 0) return err(404, 'Document not found');
   return ok({ message: 'Document deleted' });
 }
 
 async function togglePin(id: string, pinned: boolean) {
-  const idEscaped = id.replace(/'/g, "''");
-
-  const result = await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql: `
+  const result = await db(
+    `
       UPDATE analytics.rag_documents
-      SET pinned = ${pinned ? 'TRUE' : 'FALSE'}, updated_at = NOW()
-      WHERE id = '${idEscaped}'::uuid
+      SET pinned = :pinned, updated_at = NOW()
+      WHERE id = CAST(:id AS uuid)
       RETURNING id, pinned
     `,
-    includeResultMetadata: true,
-  }));
+    [
+      { name: 'pinned', value: { booleanValue: pinned } },
+      { name: 'id', value: { stringValue: id } },
+    ],
+  );
 
   if (!result.records?.length) return err(404, 'Document not found');
   return ok({ id, pinned });

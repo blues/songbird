@@ -133,8 +133,13 @@ function calculateCost(modelId: string, inputTokens: number, outputTokens: numbe
   };
 }
 
-async function generateSQL(question: string, assignedDevice?: string): Promise<{ sql: string; visualizationType: string; explanation: string }> {
-  // Retrieve relevant context via RAG (falls back gracefully on error)
+async function generateSQL(
+  question: string,
+  deviceSerialNumbers: string[],
+  assignedDevice?: string,
+): Promise<{ sql: string; visualizationType: string; explanation: string }> {
+  // Retrieve relevant context via RAG (falls back gracefully on error).
+  // Uses the chat_session secret inside a bound chat_reader transaction.
   let retrievedContext = '';
   try {
     const docs = await retrieveRelevantContext(
@@ -143,6 +148,7 @@ async function generateSQL(question: string, assignedDevice?: string): Promise<{
       CLUSTER_ARN,
       SECRET_ARN,
       DATABASE_NAME,
+      deviceSerialNumbers,
       5
     );
     retrievedContext = formatRetrievedContext(docs);
@@ -456,7 +462,11 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         if (assignedDevice) chainSpan.setAttribute('user.assigned_device', assignedDevice);
 
         // Step 1: Generate SQL using Bedrock
-        const { sql, visualizationType, explanation } = await generateSQL(request.question, assignedDevice);
+        const { sql, visualizationType, explanation } = await generateSQL(
+          request.question,
+          deviceSerialNumbers,
+          assignedDevice,
+        );
 
         // Step 2: Validate SQL
         await traceAsyncFn(
