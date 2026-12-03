@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { DEFAULT_PREFERENCES } from '@/config/preferences';
 import type { Alert } from '@/types';
 import { Alerts } from './Alerts';
 
@@ -15,11 +16,13 @@ HTMLElement.prototype.setPointerCapture ??= () => {};
 HTMLElement.prototype.releasePointerCapture ??= () => {};
 Element.prototype.scrollIntoView ??= () => {};
 
-const { mockToast, mockAckMutate, mockBulkMutate, mockUseAlerts } = vi.hoisted(() => ({
+const { mockToast, mockAckMutate, mockBulkMutate, mockUseAlerts, mockUseDevices, mockUsePreferences } = vi.hoisted(() => ({
   mockToast: vi.fn(),
   mockAckMutate: vi.fn(),
   mockBulkMutate: vi.fn(),
   mockUseAlerts: vi.fn(),
+  mockUseDevices: vi.fn(),
+  mockUsePreferences: vi.fn(),
 }));
 
 vi.mock('@/hooks/useAlerts', () => ({
@@ -30,6 +33,14 @@ vi.mock('@/hooks/useAlerts', () => ({
 
 vi.mock('@/hooks/useAuth', () => ({
   useCanSendCommands: () => ({ canSend: true, isLoading: false }),
+}));
+
+vi.mock('@/hooks/useDevices', () => ({
+  useDevices: () => mockUseDevices(),
+}));
+
+vi.mock('@/contexts/usePreferences', () => ({
+  usePreferences: () => mockUsePreferences(),
 }));
 
 vi.mock('@/components/ui/use-toast', () => ({
@@ -77,6 +88,13 @@ beforeEach(() => {
   mockAckMutate.mockReset();
   mockBulkMutate.mockReset();
   mockUseAlerts.mockReset();
+  mockUseDevices.mockReset();
+  mockUsePreferences.mockReset();
+  mockUseDevices.mockReturnValue({ data: undefined, isLoading: true });
+  mockUsePreferences.mockReturnValue({
+    preferences: { ...DEFAULT_PREFERENCES },
+    isLoading: false,
+  });
 });
 
 describe('Alerts acknowledge errors', () => {
@@ -113,5 +131,118 @@ describe('Alerts acknowledge errors', () => {
       title: 'Failed to acknowledge alerts',
       description: 'bulk failed',
     });
+  });
+});
+
+describe('Alerts device link and units', () => {
+  it('links the card to the device page and shows the device name', () => {
+    mockUseDevices.mockReturnValue({
+      data: {
+        devices: [
+          {
+            device_uid: 'dev:868531061598350',
+            name: 'Lobby Kit',
+            serial_number: 'songbird-14',
+          },
+        ],
+      },
+      isLoading: false,
+    });
+    renderAlerts([
+      {
+        ...makeAlert('alert-named'),
+        device_uid: 'dev:868531061598350',
+        serial_number: 'dev:868531061598350',
+        value: 22,
+        threshold: 20,
+        message: 'Temperature 22.0C exceeds 20.0C threshold',
+      },
+    ]);
+
+    const link = screen.getByRole('link', { name: /High Temperature/ });
+    expect(link).toHaveAttribute('href', '/devices/songbird-14');
+    expect(link).toHaveTextContent('Lobby Kit');
+    expect(link).not.toHaveTextContent('dev:868531061598350');
+    expect(screen.getByText('Temperature 22.0°C exceeds 20.0°C threshold')).toBeInTheDocument();
+  });
+
+  it('renders the alert in Fahrenheit from the structured fields', () => {
+    mockUsePreferences.mockReturnValue({
+      preferences: { ...DEFAULT_PREFERENCES, temp_unit: 'fahrenheit' },
+      isLoading: false,
+    });
+    mockUseDevices.mockReturnValue({
+      data: {
+        devices: [
+          { device_uid: 'dev:1', name: 'Lobby Kit', serial_number: 'sb-01' },
+        ],
+      },
+      isLoading: false,
+    });
+    renderAlerts([
+      {
+        ...makeAlert('alert-f'),
+        value: 22,
+        threshold: 20,
+        message: 'Temperature 22.0C exceeds 20.0C threshold',
+      },
+    ]);
+
+    expect(screen.getByText('Temperature 71.6°F exceeds 68.0°F threshold')).toBeInTheDocument();
+    expect(screen.queryByText(/22\.0C/)).not.toBeInTheDocument();
+  });
+
+  it('links a swapped notecard by serial when the device list has no uid history', () => {
+    mockUseDevices.mockReturnValue({
+      data: {
+        devices: [
+          { device_uid: 'dev:new', name: 'Swapped Kit', serial_number: 'songbird-20' },
+        ],
+      },
+      isLoading: false,
+    });
+    renderAlerts([
+      {
+        ...makeAlert('alert-swap'),
+        device_uid: 'dev:old',
+        serial_number: 'songbird-20',
+      },
+    ]);
+
+    const link = screen.getByRole('link', { name: /High Temperature/ });
+    expect(link).toHaveAttribute('href', '/devices/songbird-20');
+    expect(link).toHaveTextContent('Swapped Kit');
+    expect(screen.queryByText('dev:old')).not.toBeInTheDocument();
+  });
+
+  it('does not flash a shortened uid while devices are still loading', () => {
+    mockUseDevices.mockReturnValue({ data: undefined, isLoading: true });
+    renderAlerts([
+      {
+        ...makeAlert('alert-loading'),
+        device_uid: 'dev:868531061598350',
+        serial_number: 'dev:868531061598350',
+      },
+    ]);
+
+    expect(screen.queryByTitle('dev:868531061598350')).not.toBeInTheDocument();
+    expect(screen.queryByText('...61598350')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+  });
+
+  it('shows a shortened uid with a tooltip and no device link for an orphan alert', () => {
+    mockUseDevices.mockReturnValue({ data: { devices: [] }, isLoading: false });
+    renderAlerts([
+      {
+        ...makeAlert('alert-orphan'),
+        device_uid: 'dev:868531061598350',
+        serial_number: 'dev:868531061598350',
+      },
+    ]);
+
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    const label = screen.getByTitle('dev:868531061598350');
+    expect(label).toHaveTextContent('...61598350');
+    expect(screen.queryByText('dev:868531061598350')).not.toBeInTheDocument();
   });
 });

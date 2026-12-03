@@ -36,6 +36,7 @@ import { useDeviceAlerts, useAcknowledgeAlert, useBulkAcknowledgeAlerts } from '
 import { useIsAdmin, useCanSendCommands } from '@/hooks/useAuth';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { usePreferences } from '@/contexts/usePreferences';
+import { formatAlertMessage } from '@/lib/alertDisplay';
 import { useToast } from '@/components/ui/use-toast';
 import {
   formatBattery,
@@ -908,6 +909,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                 <div className="space-y-3">
                   {alerts.slice(0, 10).map((alert: Alert) => {
                     const isAcknowledged = alert.acknowledged === 'true' || alert.acknowledged === true;
+                    const alertText = formatAlertMessage(alert, tempUnit);
                     return (
                       <div
                         key={alert.alert_id}
@@ -926,10 +928,12 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                             <div className="flex items-center gap-2 text-xs text-muted-foreground">
                               <Clock className="h-3 w-3" />
                               {formatRelativeTime(new Date(alert.created_at))}
-                              {alert.value !== undefined && (
-                                <span>• Value: {alert.value.toFixed(1)}</span>
-                              )}
                             </div>
+                            {alertText && (
+                              <p className="text-xs text-muted-foreground">
+                                {alertText}
+                              </p>
+                            )}
                           </div>
                         </div>
                         {!isAcknowledged && canSendCommands && (
