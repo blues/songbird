@@ -45,6 +45,7 @@ function synthApiTemplate(overrides: Partial<ApiConstructProps> = {}): Template 
 
 // Synthesizing ApiConstruct bundles every Lambda, which exceeds Vitest's
 // default 5s test timeout. Build the default template once and share it.
+// One synth covers CORS, Mapbox, ingest, and throttling assertions.
 const defaultTemplate = synthApiTemplate();
 
 describe('ApiConstruct - M9 CORS origins', () => {
@@ -128,6 +129,40 @@ describe('ApiConstruct - H8 Mapbox token handling', () => {
           }),
         ]),
       },
+    });
+  });
+});
+
+describe('ApiConstruct - M14 API Gateway throttling', () => {
+  const template = defaultTemplate;
+
+  it('creates an HTTP API', () => {
+    template.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
+  });
+
+  // M14: API Gateway HTTP API throttles are per route. DefaultRouteSettings
+  // apply to each route without an override (WAFv2 cannot attach to HTTP APIs).
+  it('applies a per-route default throttle on the API stage', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      DefaultRouteSettings: Match.objectLike({
+        ThrottlingRateLimit: 100,
+        ThrottlingBurstLimit: 200,
+      }),
+    });
+  });
+
+  it('overrides throttles for the public device and ingest routes', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      RouteSettings: Match.objectLike({
+        'GET /v1/public/devices/{serial_number}': {
+          ThrottlingRateLimit: 20,
+          ThrottlingBurstLimit: 60,
+        },
+        'POST /v1/ingest': {
+          ThrottlingRateLimit: 100,
+          ThrottlingBurstLimit: 1000,
+        },
+      }),
     });
   });
 });
