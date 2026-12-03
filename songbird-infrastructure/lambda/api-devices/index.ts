@@ -86,6 +86,76 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
   }
 };
 
+/**
+ * Current alias for one serial. `previous_device_uids` is the Notecard history
+ * returned as `device_uid_history` (current uid excluded), matching get-by-serial.
+ */
+type CurrentAlias = {
+  device_uid: string;
+  previous_device_uids: string[];
+};
+
+/**
+ * Load every alias. The table is one small row per serial, the same scale as
+ * the device list, so one paginated Scan is shared by the scan, fleet-index,
+ * and status-index paths. A serial with no row is left unchanged by callers.
+ */
+async function loadAliasesBySerial(): Promise<Map<string, CurrentAlias>> {
+  const bySerial = new Map<string, CurrentAlias>();
+  let exclusiveStartKey: Record<string, any> | undefined;
+
+  do {
+    const result = await docClient.send(
+      new ScanCommand({
+        TableName: DEVICE_ALIASES_TABLE,
+        ProjectionExpression: 'serial_number, device_uid, previous_device_uids',
+        ExclusiveStartKey: exclusiveStartKey,
+      }),
+    );
+
+    for (const item of result.Items ?? []) {
+      const serial = item.serial_number;
+      const deviceUid = item.device_uid;
+      if (typeof serial !== 'string' || typeof deviceUid !== 'string') {
+        continue;
+      }
+      const previous = Array.isArray(item.previous_device_uids)
+        ? item.previous_device_uids.filter((uid: unknown): uid is string => typeof uid === 'string')
+        : [];
+      bySerial.set(serial, { device_uid: deviceUid, previous_device_uids: previous });
+    }
+
+    exclusiveStartKey = result.LastEvaluatedKey;
+  } while (exclusiveStartKey);
+
+  return bySerial;
+}
+
+/** Keep the row when this serial has no alias, or this uid is the alias's current one. */
+function isCurrentDevice(item: any, aliases: Map<string, CurrentAlias>): boolean {
+  const serial = item?.serial_number;
+  if (typeof serial !== 'string' || serial.length === 0) {
+    return true;
+  }
+  const alias = aliases.get(serial);
+  if (!alias) {
+    return true;
+  }
+  return item.device_uid === alias.device_uid;
+}
+
+function attachDeviceUidHistory(device: any, aliases: Map<string, CurrentAlias>): any {
+  const serial = device?.serial_number;
+  if (typeof serial !== 'string') {
+    return device;
+  }
+  const previous = aliases.get(serial)?.previous_device_uids ?? [];
+  if (previous.length > 0) {
+    device.device_uid_history = previous;
+  }
+  return device;
+}
+
 async function listDevices(
   event: APIGatewayProxyEvent,
   headers: Record<string, string>
@@ -136,10 +206,18 @@ async function listDevices(
     items = result.Items || [];
   }
 
+  // A Notecard swap leaves the old devices-table row in place. Drop it when
+  // the alias's current device_uid is a different row for the same serial.
+  const aliases = await loadAliasesBySerial();
+  const activeItems = items.filter((item) => isCurrentDevice(item, aliases));
+
   // Transform and calculate fleet stats. Owner identity is omitted for viewers.
+  // Stats use the filtered rows so a retired Notecard is not counted again.
   const groups = cognitoGroupsFromEvent(event);
-  const transformedDevices = items.map((item) => redactDeviceForRole(transformDevice(item), groups));
-  const stats = calculateStats(items);
+  const transformedDevices = activeItems.map((item) =>
+    attachDeviceUidHistory(redactDeviceForRole(transformDevice(item), groups), aliases),
+  );
+  const stats = calculateStats(activeItems);
 
   return {
     statusCode: 200,
