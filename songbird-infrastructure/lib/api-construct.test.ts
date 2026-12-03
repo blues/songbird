@@ -11,9 +11,9 @@ import { Template, Match } from 'aws-cdk-lib/assertions';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import { StorageConstruct } from './storage-construct';
 import { AuthConstruct } from './auth-construct';
-import { ApiConstruct } from './api-construct';
+import { ApiConstruct, ApiConstructProps } from './api-construct';
 
-function synthApiTemplate(): Template {
+function synthApiTemplate(overrides: Partial<ApiConstructProps> = {}): Template {
   const app = new cdk.App();
   const stack = new cdk.Stack(app, 'TestApiStack', {
     env: { account: '123456789012', region: 'us-east-1' },
@@ -33,19 +33,55 @@ function synthApiTemplate(): Template {
     locationsTable: storage.locationsTable,
     deviceAliasesTable: storage.deviceAliasesTable,
     auditTable: storage.auditTable,
+    idempotencyTable: storage.idempotencyTable,
     userPool: auth.userPool,
     userPoolClient: auth.userPoolClient,
     notehubProjectUid: 'app:test-uid',
     alertTopic,
+    ...overrides,
   });
   return Template.fromStack(stack);
 }
 
-// One synth shared by every assertion. ApiConstruct bundles a Lambda per route,
-// so synthesizing twice would dominate the infrastructure test run.
-const template = synthApiTemplate();
+// Synthesizing ApiConstruct bundles every Lambda, which exceeds Vitest's
+// default 5s test timeout. Build the default template once and share it.
+// One synth covers CORS, Mapbox, ingest, and throttling assertions.
+const defaultTemplate = synthApiTemplate();
+
+describe('ApiConstruct - M9 CORS origins', () => {
+  it('does not allow a wildcard CORS origin', () => {
+    const apis = defaultTemplate.findResources('AWS::ApiGatewayV2::Api');
+    for (const [, resource] of Object.entries(apis)) {
+      const cors = (resource as any).Properties?.CorsConfiguration;
+      if (cors && cors.AllowOrigins) {
+        expect(cors.AllowOrigins).not.toContain('*');
+      }
+    }
+  });
+
+  it('restricts CORS to the dashboard domain by default', () => {
+    defaultTemplate.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: Match.objectLike({
+        AllowOrigins: Match.arrayWith(['https://songbird.live', 'https://www.songbird.live']),
+      }),
+    });
+  });
+
+  it('honors a caller-supplied list of allowed origins', () => {
+    const template = synthApiTemplate({
+      corsAllowedOrigins: ['https://staging.example.com'],
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: Match.objectLike({
+        AllowOrigins: ['https://staging.example.com'],
+      }),
+    });
+  }, 60_000);
+});
 
 describe('ApiConstruct - H8 Mapbox token handling', () => {
+  const template = defaultTemplate;
+
   it('does not expose the Mapbox token as a plaintext Lambda environment variable', () => {
     // The Journeys function must receive only the secret ARN, never a resolved
     // token value. Assert no Lambda env var references a MAPBOX_TOKEN key.
@@ -61,6 +97,22 @@ describe('ApiConstruct - H8 Mapbox token handling', () => {
       Environment: {
         Variables: Match.objectLike({
           MAPBOX_SECRET_ARN: Match.anyValue(),
+        }),
+      },
+    });
+  });
+
+  it('wires ingest with the shared secret and the idempotency table', () => {
+    // Timeout is the floor for the ingest claim lease
+    // (INGEST_FUNCTION_TIMEOUT_MS in lambda/api-ingest/index.ts).
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      FunctionName: 'songbird-api-ingest',
+      Timeout: 30,
+      Environment: {
+        Variables: Match.objectLike({
+          IDEMPOTENCY_TABLE: Match.anyValue(),
+          INGEST_SECRET_ARN: Match.anyValue(),
+          INGEST_SECRET_HEADER: 'x-songbird-ingest-secret',
         }),
       },
     });
@@ -82,6 +134,8 @@ describe('ApiConstruct - H8 Mapbox token handling', () => {
 });
 
 describe('ApiConstruct - M14 API Gateway throttling', () => {
+  const template = defaultTemplate;
+
   it('creates an HTTP API', () => {
     template.resourceCountIs('AWS::ApiGatewayV2::Api', 1);
   });
