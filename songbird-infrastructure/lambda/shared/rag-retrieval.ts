@@ -8,8 +8,16 @@
  */
 
 import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
-import { RDSDataClient, ExecuteStatementCommand } from '@aws-sdk/client-rds-data';
+import { RDSDataClient, type Field } from '@aws-sdk/client-rds-data';
 import { traceAsyncFn } from './tracing';
+import { withBoundChatReader } from './chat-reader-session';
+
+/**
+ * Fixed retrieval statement. chat_reader has EXECUTE on this function and no
+ * table grant. The embedding and limit are Data API parameters.
+ */
+export const RAG_MATCH_SQL = `SELECT title, content, doc_type, similarity, pinned
+FROM chat_private.match_rag_documents(:embedding, CAST(:match_limit AS integer))`;
 
 const bedrock = new BedrockRuntimeClient({ region: 'us-east-1' });
 
@@ -53,6 +61,7 @@ export async function retrieveRelevantContext(
   clusterArn: string,
   secretArn: string,
   databaseName: string,
+  deviceSerialNumbers: string[],
   topK: number = 5
 ): Promise<RetrievedDocument[]> {
   return traceAsyncFn(
@@ -61,68 +70,34 @@ export async function retrieveRelevantContext(
       span.setAttribute('input.value', question);
       span.setAttribute('retrieval.top_k', topK);
 
-      // 1. Embed the question
       const embedding = await embedText(question);
       const embeddingStr = `[${embedding.join(',')}]`;
 
-      // 2a. Fetch pinned documents (always include, regardless of similarity)
-      const pinnedResult = await rds.send(new ExecuteStatementCommand({
-        resourceArn: clusterArn,
-        secretArn,
-        database: databaseName,
-        sql: `SELECT title, content, doc_type FROM analytics.rag_documents WHERE pinned = TRUE ORDER BY doc_type, title`,
+      // Same transaction shape as model SQL: bind scope, read-only, chat_reader.
+      // The function returns pinned rows first, then the nearest unpinned rows.
+      // chat_session cannot call it, and the statement does not name the table.
+      const result = await withBoundChatReader(
+        rds,
+        { resourceArn: clusterArn, secretArn, database: databaseName },
+        deviceSerialNumbers,
+        (exec) => exec(
+          RAG_MATCH_SQL,
+          [
+            { name: 'embedding', value: { stringValue: embeddingStr } },
+            { name: 'match_limit', value: { longValue: topK } },
+          ],
+          { includeResultMetadata: true },
+        ),
+      );
+
+      const docs: RetrievedDocument[] = (result.records || []).map(record => ({
+        title: fieldString(record[0]),
+        content: fieldString(record[1]),
+        doc_type: fieldString(record[2]),
+        similarity: fieldNumber(record[3]),
       }));
+      const pinnedCount = (result.records || []).filter(record => record[4]?.booleanValue === true).length;
 
-      const pinnedDocs: RetrievedDocument[] = (pinnedResult.records || []).map(record => ({
-        title: record[0]?.stringValue || '',
-        content: record[1]?.stringValue || '',
-        doc_type: record[2]?.stringValue || '',
-        similarity: 1.0, // treat as perfect match
-      }));
-
-      // 2b. Vector similarity search (exclude already-pinned docs)
-      const titleParams = pinnedDocs.map((d, i) => ({
-        name: `p${i}`,
-        value: { stringValue: d.title },
-      }));
-      const excludePinned = titleParams.length > 0
-        ? `AND title NOT IN (${titleParams.map(p => `:${p.name}`).join(',')})`
-        : '';
-
-      const sql = `
-        SELECT title, content, doc_type,
-               1 - (embedding <=> :embedding::vector) AS similarity
-        FROM analytics.rag_documents
-        WHERE embedding IS NOT NULL
-          AND pinned = FALSE
-          ${excludePinned}
-        ORDER BY embedding <=> :embedding::vector
-        LIMIT :limit
-      `;
-
-      const result = await rds.send(new ExecuteStatementCommand({
-        resourceArn: clusterArn,
-        secretArn,
-        database: databaseName,
-        sql,
-        parameters: [
-          { name: 'embedding', value: { stringValue: embeddingStr } },
-          { name: 'limit', value: { longValue: topK } },
-          ...titleParams,
-        ],
-      }));
-
-      const similarDocs: RetrievedDocument[] = (result.records || []).map(record => ({
-        title: record[0]?.stringValue || '',
-        content: record[1]?.stringValue || '',
-        doc_type: record[2]?.stringValue || '',
-        similarity: record[3]?.doubleValue ?? 0,
-      }));
-
-      // Pinned docs first, then similarity results
-      const docs = [...pinnedDocs, ...similarDocs];
-
-      // OpenInference RETRIEVER span attributes (indexed per document)
       docs.forEach((doc, i) => {
         span.setAttribute(`retrieval.documents.${i}.document.content`, doc.content);
         span.setAttribute(`retrieval.documents.${i}.document.id`, doc.title);
@@ -130,13 +105,31 @@ export async function retrieveRelevantContext(
         span.setAttribute(`retrieval.documents.${i}.document.metadata`, JSON.stringify({ doc_type: doc.doc_type }));
       });
       span.setAttribute('retrieval.result_count', docs.length);
-      span.setAttribute('retrieval.pinned_count', pinnedDocs.length);
-      span.setAttribute('output.value', `Retrieved ${docs.length} documents (${pinnedDocs.length} pinned)`);
+      span.setAttribute('retrieval.pinned_count', pinnedCount);
+      span.setAttribute('output.value', `Retrieved ${docs.length} documents (${pinnedCount} pinned)`);
 
       return docs;
     },
     { 'openinference.span.kind': 'RETRIEVER' }
   );
+}
+
+function fieldString(field: Field | undefined): string {
+  return field?.stringValue || '';
+}
+
+function fieldNumber(field: Field | undefined): number {
+  if (field?.doubleValue !== undefined) {
+    return field.doubleValue;
+  }
+  if (field?.longValue !== undefined) {
+    return field.longValue;
+  }
+  if (field?.stringValue !== undefined) {
+    const parsed = Number(field.stringValue);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
 }
 
 /**

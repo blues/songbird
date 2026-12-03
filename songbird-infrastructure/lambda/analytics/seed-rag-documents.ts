@@ -329,37 +329,45 @@ To query power consumption in mAh during journeys: filter WHERE event_type = '_l
 // Seeding logic
 // ---------------------------------------------------------------------------
 
-async function upsertDocument(doc: RagDocument, embedding: number[]): Promise<void> {
+export function buildRagWriteStatements(
+  doc: RagDocument,
+  embedding: number[],
+): Array<{ sql: string; parameters: SqlParameter[] }> {
   const embeddingStr = `[${embedding.join(',')}]`;
   const metadataStr = doc.metadata ? JSON.stringify(doc.metadata) : '{}';
-  const titleEscaped = doc.title.replace(/'/g, "''");
-  const contentEscaped = doc.content.replace(/'/g, "''");
+  // CAST rather than `:name::type`. The Data API treats `:name` as a bind
+  // marker, and a cast written with `::` is easy for that parser to misread.
+  return [
+    {
+      sql: 'DELETE FROM analytics.rag_documents WHERE title = :title',
+      parameters: [{ name: 'title', value: { stringValue: doc.title } }],
+    },
+    {
+      sql: `
+        INSERT INTO analytics.rag_documents (doc_type, title, content, embedding, metadata)
+        VALUES (:doc_type, :title, :content, CAST(:embedding AS vector), CAST(:metadata AS jsonb))
+      `,
+      parameters: [
+        { name: 'doc_type', value: { stringValue: doc.doc_type } },
+        { name: 'title', value: { stringValue: doc.title } },
+        { name: 'content', value: { stringValue: doc.content } },
+        { name: 'embedding', value: { stringValue: embeddingStr } },
+        { name: 'metadata', value: { stringValue: metadataStr } },
+      ],
+    },
+  ];
+}
 
-  // Delete existing row with this title, then insert fresh
-  await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql: `DELETE FROM analytics.rag_documents WHERE title = '${titleEscaped}'`,
-  }));
-
-  const sql = `
-    INSERT INTO analytics.rag_documents (doc_type, title, content, embedding, metadata)
-    VALUES (
-      '${doc.doc_type}',
-      '${titleEscaped}',
-      '${contentEscaped}',
-      '${embeddingStr}'::vector,
-      '${metadataStr}'::jsonb
-    )
-  `;
-
-  await rds.send(new ExecuteStatementCommand({
-    resourceArn: CLUSTER_ARN,
-    secretArn: SECRET_ARN,
-    database: DATABASE_NAME,
-    sql,
-  }));
+async function upsertDocument(doc: RagDocument, embedding: number[]): Promise<void> {
+  for (const statement of buildRagWriteStatements(doc, embedding)) {
+    await rds.send(new ExecuteStatementCommand({
+      resourceArn: CLUSTER_ARN,
+      secretArn: SECRET_ARN,
+      database: DATABASE_NAME,
+      sql: statement.sql,
+      parameters: statement.parameters,
+    }));
+  }
 }
 
 export const handler = async (): Promise<any> => {

@@ -160,4 +160,12 @@ void tasksGetConfig(SongbirdConfig* config);
  */
 void tasksLogStackUsage(void);
 
+/**
+ * @brief Heartbeat the running task, if the scheduler is up
+ *
+ * No-op before g_systemReady, and for a handle that was never bound.
+ * Called from task loops and from the Notecard delay hook.
+ */
+void tasksHeartbeatCurrent(void);
+
 #endif // SONGBIRD_TASKS_H
