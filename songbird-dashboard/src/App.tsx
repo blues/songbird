@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom';
+import { BrowserRouter, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Amplify } from 'aws-amplify';
 import { Authenticator } from '@aws-amplify/ui-react';
@@ -9,30 +9,18 @@ import { usePostHog } from 'posthog-js/react';
 
 import { Layout } from '@/components/layout/Layout';
 import { Toaster } from '@/components/ui/toaster';
-import { Dashboard } from '@/pages/Dashboard';
-import { Devices } from '@/pages/Devices';
-import { DeviceDetail } from '@/pages/DeviceDetail';
-import { PublicDeviceView } from '@/pages/PublicDeviceView';
-import { Map } from '@/pages/Map';
-import { Alerts } from '@/pages/Alerts';
-import { Commands } from '@/pages/Commands';
-import { Settings } from '@/pages/Settings';
-import { Analytics } from '@/pages/Analytics';
 import { PreferencesProvider } from '@/contexts/PreferencesContext';
 import { initializeApi } from '@/api/client';
 import { useActiveAlerts } from '@/hooks/useAlerts';
 import { useNotehubFleets } from '@/hooks/useSettings';
 import { usePostHogIdentify } from '@/hooks/useAuth';
 import { resolveNotehubProjectUID } from '@/lib/notehubProject';
+import { queryClientDefaultOptions } from '@/lib/queryRetry';
+import { AppRoutes, DashboardRoutes } from '@/routes';
 
-// Create a client
+// Create a client. 4xx responses are not retried; see shouldRetryQuery.
 const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      refetchOnWindowFocus: false,
-    },
-  },
+  defaultOptions: queryClientDefaultOptions,
 });
 
 interface AppConfig {
@@ -223,81 +211,30 @@ function App() {
       <BrowserRouter>
         <PageViewTracker />
         <Toaster />
-        <Routes>
-          {/* Public routes - no authentication required */}
-          <Route
-            path="/public/device/:serialNumber"
-            element={<PublicDeviceView mapboxToken={mapboxToken} />}
-          />
-
-          {/* Authenticated routes */}
-          <Route
-            path="/*"
-            element={
-              <Authenticator components={authenticatorComponents} formFields={authenticatorFormFields}>
-                {({ signOut, user }) => (
-                  <PreferencesProvider>
-                    <Routes>
-                      <Route
-                        element={
-                          <AppLayout
-                            user={user ? { username: user.username || '', email: user.signInDetails?.loginId || '' } : undefined}
-                            signOut={signOut}
-                            selectedFleet={selectedFleet}
-                            onFleetChange={setSelectedFleet}
-                          />
-                        }
-                      >
-                        <Route
-                          index
-                          element={
-                            <Dashboard
-                              mapboxToken={mapboxToken}
-                              selectedFleet={selectedFleet}
-                            />
-                          }
-                        />
-                        <Route
-                          path="/devices"
-                          element={<Devices />}
-                        />
-                        <Route
-                          path="/devices/:serialNumber"
-                          element={<DeviceDetail mapboxToken={mapboxToken} notehubProjectUID={notehubProjectUID} />}
-                        />
-                        <Route
-                          path="/map"
-                          element={
-                            <Map
-                              mapboxToken={mapboxToken}
-                              selectedFleet={selectedFleet}
-                            />
-                          }
-                        />
-                        <Route
-                          path="/alerts"
-                          element={<Alerts />}
-                        />
-                        <Route
-                          path="/commands"
-                          element={<Commands />}
-                        />
-                        <Route
-                          path="/analytics"
-                          element={<Analytics mapboxToken={mapboxToken} />}
-                        />
-                        <Route
-                          path="/settings"
-                          element={<Settings />}
-                        />
-                      </Route>
-                    </Routes>
-                  </PreferencesProvider>
-                )}
-              </Authenticator>
-            }
-          />
-        </Routes>
+        <AppRoutes
+          mapboxToken={mapboxToken}
+          shell={
+            <Authenticator components={authenticatorComponents} formFields={authenticatorFormFields}>
+              {({ signOut, user }) => (
+                <PreferencesProvider>
+                  <DashboardRoutes
+                    mapboxToken={mapboxToken}
+                    notehubProjectUID={notehubProjectUID}
+                    selectedFleet={selectedFleet}
+                    layout={
+                      <AppLayout
+                        user={user ? { username: user.username || '', email: user.signInDetails?.loginId || '' } : undefined}
+                        signOut={signOut}
+                        selectedFleet={selectedFleet}
+                        onFleetChange={setSelectedFleet}
+                      />
+                    }
+                  />
+                </PreferencesProvider>
+              )}
+            </Authenticator>
+          }
+        />
       </BrowserRouter>
     </QueryClientProvider>
   );

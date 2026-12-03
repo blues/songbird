@@ -24,6 +24,7 @@ import { GaugeCard } from '@/components/charts/GaugeCard';
 import { CommandPanel } from '@/components/commands/CommandPanel';
 import { ConfigPanel } from '@/components/config/ConfigPanel';
 import { JourneyMap, JourneySelector, LocationHistoryTable } from '@/components/journeys';
+import { isNotFoundError } from '@/api/client';
 import { useDevice } from '@/hooks/useDevices';
 import { useTelemetry, useLocationHistory, usePowerHistory, useHealthHistory } from '@/hooks/useTelemetry';
 import { useJourneys, useJourneyDetail, useLocationHistoryFull, useLatestJourney, useMapMatch, useDeleteJourney } from '@/hooks/useJourneys';
@@ -85,6 +86,36 @@ const EMPTY_TELEMETRY: TelemetryPoint[] = [];
 const EMPTY_POWER: PowerPoint[] = [];
 const EMPTY_HEALTH: HealthPoint[] = [];
 
+function DeviceNotFound({ serialNumber }: { serialNumber: string }) {
+  return (
+    <div className="flex items-center justify-center h-96">
+      <div className="text-center space-y-3">
+        <h1 className="text-2xl font-bold">Device not found</h1>
+        <p className="text-muted-foreground">
+          No device matches <span className="font-mono">{serialNumber}</span>.
+        </p>
+        <Button asChild variant="outline">
+          <Link to="/devices">Back to devices</Link>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function DeviceLoadError({ message }: { message: string }) {
+  return (
+    <div className="flex items-center justify-center h-96">
+      <div className="text-center space-y-3">
+        <h1 className="text-2xl font-bold">Couldn't load device</h1>
+        <p className="text-muted-foreground">{message}</p>
+        <Button asChild variant="outline">
+          <Link to="/devices">Back to devices</Link>
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailProps) {
   const { serialNumber } = useParams<{ serialNumber: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -128,8 +159,28 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
   // Use 24h as fallback until preferences are loaded
   const effectiveTimeRange = timeRange ?? 24;
 
-  // Get journeys data first to calculate time range for journey viewing
-  const { data: journeysData, isLoading: journeysLoading } = useJourneys(serialNumber!);
+  const serial = serialNumber ?? '';
+
+  // The device record gates everything else. A missing device must not fan out
+  // into telemetry, journeys, alerts, and the other per-device endpoints.
+  const {
+    data: device,
+    isLoading: deviceLoading,
+    isError: deviceFailed,
+    error: deviceError,
+  } = useDevice(serial);
+  const notFound = isNotFoundError(deviceError);
+  // Stale device data can outlive a later 404. Dependents stay off until a
+  // device record is actually present and the latest result is not a 404.
+  const dependent = { enabled: !!device && !notFound };
+
+  // Journeys set the time window when one is selected.
+  const { data: journeysData, isLoading: journeysLoading } = useJourneys(
+    serial,
+    undefined,
+    50,
+    dependent,
+  );
   const journeys = journeysData?.journeys ?? EMPTY_JOURNEYS;
 
   // Find selected journey to calculate needed time range
@@ -167,21 +218,21 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
 
-  const { data: device, isLoading: deviceLoading } = useDevice(serialNumber!);
   const { data: telemetryData, isLoading: telemetryLoading } = useTelemetry(
-    serialNumber!,
+    serial,
     dataTimeRange,
-    telemetryLimit
+    telemetryLimit,
+    dependent,
   );
-  const { data: locationData } = useLocationHistory(serialNumber!, dataTimeRange);
+  const { data: locationData } = useLocationHistory(serial, dataTimeRange, dependent);
   // Use higher limit when viewing journeys or longer time ranges to ensure we get all data
   const powerLimit = (locationTab === 'journeys' && selectedJourneyId)
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
-  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serialNumber!, dataTimeRange, powerLimit);
-  const { data: healthData, isLoading: healthLoading } = useHealthHistory(serialNumber!, Math.max(dataTimeRange, 168)); // At least 7 days for health
-  const { data: commandsData } = useCommands(serialNumber!);
-  const { data: alertsData } = useDeviceAlerts(serialNumber!);
+  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serial, dataTimeRange, powerLimit, dependent);
+  const { data: healthData, isLoading: healthLoading } = useHealthHistory(serial, Math.max(dataTimeRange, 168), dependent); // At least 7 days for health
+  const { data: commandsData } = useCommands(serial, dependent);
+  const { data: alertsData } = useDeviceAlerts(serial, dependent);
   const acknowledgeMutation = useAcknowledgeAlert();
   const bulkAcknowledgeMutation = useBulkAcknowledgeAlerts();
   const { toast } = useToast();
@@ -195,12 +246,12 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
   };
 
   // Journey and location history hooks
-  const { data: journeyDetailData, isLoading: journeyDetailLoading } = useJourneyDetail(serialNumber!, selectedJourneyId);
-  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serialNumber!, dataTimeRange);
-  const { data: latestJourney } = useLatestJourney(serialNumber!);
+  const { data: journeyDetailData, isLoading: journeyDetailLoading } = useJourneyDetail(serial, selectedJourneyId, dependent);
+  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serial, dataTimeRange, undefined, dependent);
+  const { data: latestJourney } = useLatestJourney(serial, dependent);
   const mapMatchMutation = useMapMatch(serialNumber!, selectedJourneyId);
   const deleteJourneyMutation = useDeleteJourney();
-  const { data: visitedCitiesData, isLoading: visitedCitiesLoading } = useVisitedCities(serialNumber!);
+  const { data: visitedCitiesData, isLoading: visitedCitiesLoading } = useVisitedCities(serial, undefined, undefined, dependent);
   const visitedCities = visitedCitiesData?.cities || [];
 
   // Check if user can delete journeys (admin or device owner)
@@ -269,12 +320,26 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
   const battery = formatBattery(device?.voltage);
 
-  if (deviceLoading || !device) {
+  // A 404 replaces the page even if an older record is still cached.
+  // Any other failure keeps that record on screen; polling continues and the
+  // next success clears the error. With no record yet: loading, then the error.
+  if (notFound) {
+    return <DeviceNotFound serialNumber={serial} />;
+  }
+
+  if (!device && (deviceLoading || !deviceFailed)) {
     return (
       <div className="flex items-center justify-center h-96">
         <div className="text-muted-foreground">Loading device...</div>
       </div>
     );
+  }
+
+  if (!device) {
+    const message = deviceError instanceof Error && deviceError.message
+      ? deviceError.message
+      : 'The device could not be loaded.';
+    return <DeviceLoadError message={message} />;
   }
 
   return (
