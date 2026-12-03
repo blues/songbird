@@ -11,6 +11,57 @@ import { useQuery } from '@tanstack/react-query';
 import posthog from 'posthog-js';
 import type { UserGroup } from '@/types';
 
+const PRIVILEGED_GROUPS = new Set(['admin', 'sales', 'fieldengineering']);
+
+/** Cognito group names are alphanumeric. Brackets and quotes are claim syntax. */
+const GROUP_NAME = /^[a-z0-9_+-]+$/i;
+
+function unquote(part: string): string {
+  const text = part.trim();
+  if (
+    text.length >= 2 &&
+    ((text.startsWith('"') && text.endsWith('"')) ||
+      (text.startsWith("'") && text.endsWith("'")))
+  ) {
+    return text.slice(1, -1).trim();
+  }
+  return text;
+}
+
+/**
+ * Normalize `cognito:groups` the same way as the devices lambda.
+ *
+ * The ID token usually carries a JSON array. A string claim may be one
+ * group (`Viewer`), an API Gateway list (`[Viewer]`, `[Admin Viewer]`),
+ * or comma-separated (`Viewer,Admin`).
+ */
+export function parseCognitoGroups(raw: unknown): string[] {
+  if (raw == null) return [];
+  if (Array.isArray(raw)) {
+    const groups: string[] = [];
+    for (const entry of raw) {
+      groups.push(...parseCognitoGroups(entry));
+    }
+    return groups;
+  }
+  if (typeof raw !== 'string') return [];
+
+  let text = raw.trim();
+  if (!text) return [];
+  if (text.startsWith('[') && text.endsWith(']')) {
+    text = text.slice(1, -1).trim();
+  }
+  if (!text) return [];
+
+  const parts = text.includes(',')
+    ? text.split(',')
+    : text.includes(' ')
+      ? text.split(/\s+/)
+      : [text];
+
+  return parts.map((part) => unquote(part)).filter((part) => part.length > 0);
+}
+
 /**
  * Get user's groups from the current session
  */
@@ -18,14 +69,7 @@ async function getUserGroups(): Promise<UserGroup[]> {
   try {
     const session = await fetchAuthSession();
     const groups = session.tokens?.idToken?.payload['cognito:groups'];
-
-    if (Array.isArray(groups)) {
-      return groups as UserGroup[];
-    }
-    if (typeof groups === 'string') {
-      return [groups as UserGroup];
-    }
-    return [];
+    return parseCognitoGroups(groups) as UserGroup[];
   } catch {
     return [];
   }
@@ -47,13 +91,25 @@ function useUserGroupsQuery() {
 /**
  * Viewer-only callers must not see who a device is assigned to.
  *
- * Matches the lambda helper: no groups, or every group is Viewer.
- * A session that fails to load groups is treated as viewer-only.
- * Admin, Sales, or FieldEngineering — including combined with Viewer — are not.
+ * Matches the lambda helper: no groups, or every group is Viewer (any case).
+ * A session that fails to load groups is treated as viewer-only. Tokens that
+ * are not group names redact too. Admin, Sales, or FieldEngineering —
+ * including combined with Viewer — are not viewer-only.
  */
 export function isViewerOnlyRole(groups: readonly string[] | null | undefined): boolean {
   if (!groups || groups.length === 0) return true;
-  return groups.every((group) => group === 'Viewer');
+
+  const names = groups
+    .filter((group): group is string => typeof group === 'string')
+    .map((group) => group.trim())
+    .filter((group) => group.length > 0);
+  if (names.length === 0) return true;
+
+  const lower = names.map((group) => group.toLowerCase());
+  if (lower.some((group) => PRIVILEGED_GROUPS.has(group))) return false;
+  if (lower.every((group) => group === 'viewer')) return true;
+  if (lower.some((group) => !GROUP_NAME.test(group))) return true;
+  return false;
 }
 
 /**

@@ -22,14 +22,22 @@ describe('parseCognitoGroups', () => {
     expect(parseCognitoGroups('')).toEqual([]);
     expect(parseCognitoGroups('   ')).toEqual([]);
     expect(parseCognitoGroups(1)).toEqual([]);
+    expect(parseCognitoGroups(true)).toEqual([]);
+    expect(parseCognitoGroups({})).toEqual([]);
   });
 
   it('accepts a single group string, an array, and stringified lists', () => {
     expect(parseCognitoGroups('Viewer')).toEqual(['Viewer']);
+    expect(parseCognitoGroups('[Viewer]')).toEqual(['Viewer']);
     expect(parseCognitoGroups(['Admin', 'Sales'])).toEqual(['Admin', 'Sales']);
+    expect(parseCognitoGroups(['Viewer'])).toEqual(['Viewer']);
     expect(parseCognitoGroups('Admin,Sales')).toEqual(['Admin', 'Sales']);
+    expect(parseCognitoGroups('Viewer,Admin')).toEqual(['Viewer', 'Admin']);
     expect(parseCognitoGroups('[Admin, Viewer]')).toEqual(['Admin', 'Viewer']);
     expect(parseCognitoGroups('[Admin Viewer]')).toEqual(['Admin', 'Viewer']);
+    expect(parseCognitoGroups('["Viewer"]')).toEqual(['Viewer']);
+    expect(parseCognitoGroups('["Viewer", "Admin"]')).toEqual(['Viewer', 'Admin']);
+    expect(parseCognitoGroups('[Admin]')).toEqual(['Admin']);
   });
 });
 
@@ -39,13 +47,22 @@ describe('isViewerOnly', () => {
     expect(isViewerOnly(null)).toBe(true);
     expect(isViewerOnly([])).toBe(true);
     expect(isViewerOnly(['Viewer'])).toBe(true);
+    expect(isViewerOnly(['viewer'])).toBe(true);
+    expect(isViewerOnly(['VIEWER'])).toBe(true);
     expect(isViewerOnly(['Viewer', 'Viewer'])).toBe(true);
 
     expect(isViewerOnly(['Admin'])).toBe(false);
+    expect(isViewerOnly(['ADMIN'])).toBe(false);
     expect(isViewerOnly(['Sales'])).toBe(false);
     expect(isViewerOnly(['FieldEngineering'])).toBe(false);
     expect(isViewerOnly(['Admin', 'Viewer'])).toBe(false);
     expect(isViewerOnly(['Viewer', 'Sales'])).toBe(false);
+    expect(isViewerOnly(['CustomRole'])).toBe(false);
+  });
+
+  it('redacts claim tokens that are not group names unless a privileged group is present', () => {
+    expect(isViewerOnly(['{"role":"Viewer"}'])).toBe(true);
+    expect(isViewerOnly(['Admin', '{"role":"Viewer"}'])).toBe(false);
   });
 
   it('matches shouldRedactOwner', () => {
@@ -71,14 +88,24 @@ describe('redactDeviceForRole', () => {
     expect(redactDeviceForRole(owned, ['Sales']).assigned_to).toBe('pat@example.com');
     expect(redactDeviceForRole(owned, ['FieldEngineering']).assigned_to_name).toBe('Pat Owner');
     expect(redactDeviceForRole(owned, ['Admin', 'Viewer']).assigned_to).toBe('pat@example.com');
+    expect(redactDeviceForRole(owned, parseCognitoGroups('[Admin]')).assigned_to).toBe('pat@example.com');
+    expect(redactDeviceForRole(owned, parseCognitoGroups('Viewer,Admin')).assigned_to).toBe('pat@example.com');
+    expect(redactDeviceForRole(owned, parseCognitoGroups('["Admin"]')).assigned_to).toBe('pat@example.com');
+    expect(redactDeviceForRole(owned, parseCognitoGroups(['Admin'])).assigned_to_name).toBe('Pat Owner');
   });
 
   it('strips owner fields for viewers and when groups are missing', () => {
-    for (const groups of [undefined, null, [], ['Viewer']] as const) {
+    for (const groups of [undefined, null, [], ['Viewer'], ['viewer']] as const) {
       const redacted = redactDeviceForRole(owned, groups);
       expect(redacted).not.toHaveProperty('assigned_to');
       expect(redacted).not.toHaveProperty('assigned_to_name');
       expect(redacted.serial_number).toBe('sb-01');
+    }
+
+    for (const claim of ['[Viewer]', '["Viewer"]', 'VIEWER']) {
+      const redacted = redactDeviceForRole(owned, parseCognitoGroups(claim));
+      expect(redacted).not.toHaveProperty('assigned_to');
+      expect(redacted).not.toHaveProperty('assigned_to_name');
     }
   });
 });

@@ -10,6 +10,7 @@ import {
   useCanUnlockDevice,
   usePostHogIdentify,
   isViewerOnlyRole,
+  parseCognitoGroups,
 } from './useAuth';
 
 vi.mock('aws-amplify/auth', () => ({
@@ -32,7 +33,7 @@ function createWrapper() {
   );
 }
 
-function mockSession(groups: string[], email = 'user@test.com', sub = 'user-123') {
+function mockSession(groups: unknown, email = 'user@test.com', sub = 'user-123') {
   vi.mocked(fetchAuthSession).mockResolvedValue({
     tokens: {
       idToken: {
@@ -50,6 +51,24 @@ function mockSession(groups: string[], email = 'user@test.com', sub = 'user-123'
 describe('useIsAdmin', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('returns true when the claim is an API Gateway admin string', async () => {
+    mockSession('[Admin]');
+
+    const { result } = renderHook(() => useIsAdmin(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isAdmin).toBe(true);
+  });
+
+  it('returns true when Admin is combined with Viewer in one string', async () => {
+    mockSession('Viewer,Admin');
+
+    const { result } = renderHook(() => useIsAdmin(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isAdmin).toBe(true);
   });
 
   it('returns true when groups include Admin', async () => {
@@ -104,11 +123,24 @@ describe('useUserGroups', () => {
   });
 });
 
+describe('parseCognitoGroups', () => {
+  it('normalizes the claim shapes the API and the ID token use', () => {
+    expect(parseCognitoGroups('[Viewer]')).toEqual(['Viewer']);
+    expect(parseCognitoGroups('Viewer,Admin')).toEqual(['Viewer', 'Admin']);
+    expect(parseCognitoGroups(['Viewer'])).toEqual(['Viewer']);
+    expect(parseCognitoGroups('["Viewer"]')).toEqual(['Viewer']);
+    expect(parseCognitoGroups('[Admin]')).toEqual(['Admin']);
+    expect(parseCognitoGroups({})).toEqual([]);
+  });
+});
+
 describe('isViewerOnlyRole', () => {
   it('is true for Viewer and for missing groups', () => {
     expect(isViewerOnlyRole(undefined)).toBe(true);
     expect(isViewerOnlyRole([])).toBe(true);
     expect(isViewerOnlyRole(['Viewer'])).toBe(true);
+    expect(isViewerOnlyRole(['viewer'])).toBe(true);
+    expect(isViewerOnlyRole(parseCognitoGroups('[Viewer]'))).toBe(true);
   });
 
   it('is false for Admin, Sales, FieldEngineering, and mixed groups', () => {
@@ -116,6 +148,8 @@ describe('isViewerOnlyRole', () => {
     expect(isViewerOnlyRole(['Sales'])).toBe(false);
     expect(isViewerOnlyRole(['FieldEngineering'])).toBe(false);
     expect(isViewerOnlyRole(['Admin', 'Viewer'])).toBe(false);
+    expect(isViewerOnlyRole(parseCognitoGroups('Viewer,Admin'))).toBe(false);
+    expect(isViewerOnlyRole(parseCognitoGroups('[Admin]'))).toBe(false);
   });
 });
 
@@ -135,6 +169,24 @@ describe('useIsViewerOnly', () => {
 
   it('returns false for an admin', async () => {
     mockSession(['Admin']);
+
+    const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isViewerOnly).toBe(false);
+  });
+
+  it('returns true for a bracketed or lowercase viewer claim', async () => {
+    mockSession('[Viewer]');
+
+    const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
+
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(result.current.isViewerOnly).toBe(true);
+  });
+
+  it('returns false when the claim string includes Admin', async () => {
+    mockSession('Viewer,Admin');
 
     const { result } = renderHook(() => useIsViewerOnly(), { wrapper: createWrapper() });
 

@@ -629,6 +629,24 @@ describe('owner redaction', () => {
     expect(device.assigned_to_name).toBe('Pat Owner');
   });
 
+  it('omits owner fields for API Gateway viewer claims and keeps them when Admin is present', async () => {
+    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+
+    for (const claim of ['[Viewer]', '["Viewer"]', 'viewer']) {
+      const result = await handler(withGroups(claim));
+      const device = JSON.parse(result.body).devices[0];
+      expect(device).not.toHaveProperty('assigned_to');
+      expect(device).not.toHaveProperty('assigned_to_name');
+    }
+
+    for (const claim of ['[Admin]', 'Viewer,Admin', '["Admin"]', '[Admin Viewer]']) {
+      const result = await handler(withGroups(claim));
+      const device = JSON.parse(result.body).devices[0];
+      expect(device.assigned_to).toBe('pat@example.com');
+      expect(device.assigned_to_name).toBe('Pat Owner');
+    }
+  });
+
   it('keeps owner fields for Sales and FieldEngineering', async () => {
     ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
 
