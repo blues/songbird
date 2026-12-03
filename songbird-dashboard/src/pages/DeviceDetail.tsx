@@ -27,6 +27,7 @@ import { JourneyMap, JourneySelector, LocationHistoryTable } from '@/components/
 import { useDevice } from '@/hooks/useDevices';
 import { useTelemetry, useLocationHistory, usePowerHistory, useHealthHistory } from '@/hooks/useTelemetry';
 import { useJourneys, useJourneyDetail, useLocationHistoryFull, useLatestJourney, useMapMatch, useDeleteJourney } from '@/hooks/useJourneys';
+import { useJourneyTimeframeSeries } from '@/hooks/useJourneyTimeframeSeries';
 import { useVisitedCities } from '@/hooks/useVisitedCities';
 import { VisitedCitiesMap } from '@/components/maps/VisitedCitiesMap';
 import { useCommands } from '@/hooks/useCommands';
@@ -43,7 +44,7 @@ import {
   getTemperatureUnit,
 } from '@/utils/formatters';
 import { getLocationSourceInfo } from '@/utils/locationSource';
-import type { Alert, HealthPoint, Journey } from '@/types';
+import type { Alert, HealthPoint, Journey, PowerPoint, TelemetryPoint } from '@/types';
 
 const alertTypeLabels: Record<string, string> = {
   temp_high: 'High Temperature',
@@ -74,8 +75,13 @@ interface DeviceDetailProps {
   mapboxToken: string;
 }
 
-// Stable while journeys are still loading so the clear-invalid-id effect does not re-run every render.
+// Stable empty lists. `journeys` is a dependency of the invalid-id effect, and
+// the series arrays are dependencies of the journey-window memos. A fresh `[]`
+// on each render would rerun those hooks while data is still loading.
 const EMPTY_JOURNEYS: Journey[] = [];
+const EMPTY_TELEMETRY: TelemetryPoint[] = [];
+const EMPTY_POWER: PowerPoint[] = [];
+const EMPTY_HEALTH: HealthPoint[] = [];
 
 export function DeviceDetail({ mapboxToken }: DeviceDetailProps) {
   const { serialNumber } = useParams<{ serialNumber: string }>();
@@ -200,12 +206,12 @@ export function DeviceDetail({ mapboxToken }: DeviceDetailProps) {
 
   const canDeleteJourneys = isAdmin || (currentUserEmail && device?.assigned_to === currentUserEmail);
 
-  const telemetry = telemetryData?.telemetry || [];
+  const telemetry = telemetryData?.telemetry ?? EMPTY_TELEMETRY;
   const alerts = alertsData?.alerts || [];
   const activeAlerts = alerts.filter((a: Alert) => a.acknowledged === 'false' || a.acknowledged === false);
   const locations = locationData?.locations || [];
-  const power = powerData?.power || [];
-  const health = healthData?.health || [];
+  const power = powerData?.power ?? EMPTY_POWER;
+  const health = healthData?.health ?? EMPTY_HEALTH;
   const lastCommand = commandsData?.commands?.[0];
 
   // Journey data
@@ -215,39 +221,24 @@ export function DeviceDetail({ mapboxToken }: DeviceDetailProps) {
   // Determine if we're viewing a journey (for filtering and UI)
   const isViewingJourney = locationTab === 'journeys' && selectedJourney;
 
-  // Filter data to journey timeframe when a journey is selected
-  const filteredTelemetry = isViewingJourney && selectedJourney
-    ? telemetry.filter(t => {
-        const time = new Date(t.time).getTime();
-        const startTime = new Date(selectedJourney.start_time).getTime();
-        const endTime = selectedJourney.end_time
-          ? new Date(selectedJourney.end_time).getTime()
-          : Date.now();
-        return time >= startTime && time <= endTime;
-      })
-    : telemetry;
-
-  const filteredPower = isViewingJourney && selectedJourney
-    ? power.filter(p => {
-        const time = new Date(p.time).getTime();
-        const startTime = new Date(selectedJourney.start_time).getTime();
-        const endTime = selectedJourney.end_time
-          ? new Date(selectedJourney.end_time).getTime()
-          : Date.now();
-        return time >= startTime && time <= endTime;
-      })
-    : power;
-
-  const filteredHealth = isViewingJourney && selectedJourney
-    ? health.filter(h => {
-        const time = new Date(h.time).getTime();
-        const startTime = new Date(selectedJourney.start_time).getTime();
-        const endTime = selectedJourney.end_time
-          ? new Date(selectedJourney.end_time).getTime()
-          : Date.now();
-        return time >= startTime && time <= endTime;
-      })
-    : health;
+  // Scans run only when the series reference, the viewing flag, or the
+  // selected journey changes. An open journey's end bound is Date.now() at
+  // that moment, so unrelated renders do not rescan.
+  const filteredTelemetry = useJourneyTimeframeSeries(
+    telemetry,
+    Boolean(isViewingJourney),
+    selectedJourney ?? null,
+  );
+  const filteredPower = useJourneyTimeframeSeries(
+    power,
+    Boolean(isViewingJourney),
+    selectedJourney ?? null,
+  );
+  const filteredHealth = useJourneyTimeframeSeries(
+    health,
+    Boolean(isViewingJourney),
+    selectedJourney ?? null,
+  );
 
   // Get latest values and sparkline data
   // Find first telemetry record with actual sensor data (not just location-only events)
