@@ -58,6 +58,27 @@ function makeEvent(overrides: Record<string, any> = {}) {
   } as any;
 }
 
+function loggedText(
+  ...spies: Array<{ mock: { calls: unknown[][] } }>
+): string {
+  return spies
+    .flatMap((spy) => spy.mock.calls)
+    .map((args) =>
+      args
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if (part instanceof Error) return `${part.name}: ${part.message}`;
+          try {
+            return JSON.stringify(part);
+          } catch {
+            return String(part);
+          }
+        })
+        .join(' ')
+    )
+    .join('\n');
+}
+
 function makeAdminContext(method: string, path: string) {
   return {
     http: { method, path },
@@ -148,6 +169,38 @@ describe('API Firmware Lambda', () => {
       expect(body.firmware[0].created).toBeDefined();
     });
 
+    it('redacts secrets in the raw firmware response log', async () => {
+      const secret = 'firmware-response-secret';
+      const urlSecret = 'firmware-url-secret';
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        text: () => Promise.resolve(JSON.stringify([
+          {
+            filename: 'songbird-v1.2.0.bin',
+            version: '1.2.0',
+            type: 'host',
+            password: secret,
+            url: `https://example.com/fw?access_token=${urlSecret}&file=track.qo`,
+          },
+        ])),
+      });
+
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const result = await handler(makeEvent());
+        expect(result.statusCode).toBe(200);
+        const logged = loggedText(logSpy, errSpy);
+        expect(logged).not.toContain(secret);
+        expect(logged).not.toContain(urlSecret);
+        expect(logged).toContain('songbird-v1.2.0.bin');
+        expect(logged).toContain('track.qo');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
+
     it('extracts version from version object', async () => {
       fetchMock.mockResolvedValueOnce({
         ok: true,
@@ -229,6 +282,43 @@ describe('API Firmware Lambda', () => {
         requested_version: '1.2.0',
         status: 'downloading',
       });
+    });
+
+    it('redacts secrets in the raw DFU status log', async () => {
+      const secret = 'dfu-status-secret';
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        text: () => Promise.resolve(JSON.stringify({
+          firmware_type: 'host',
+          devices: [
+            {
+              device_uid: 'dev:1234',
+              sn: 'songbird01',
+              password: secret,
+              current: { version: '1.0.0' },
+            },
+          ],
+        })),
+      });
+
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const event = makeEvent({
+          rawPath: '/v1/firmware/status',
+          requestContext: makeAdminContext('GET', '/v1/firmware/status'),
+        });
+        const result = await handler(event);
+        expect(result.statusCode).toBe(200);
+        const logged = loggedText(logSpy, errSpy);
+        expect(logged).not.toContain(secret);
+        expect(logged).toContain('songbird01');
+        expect(logged).toContain('dev:1234');
+        expect(logged).toContain('host');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
     });
   });
 
@@ -352,6 +442,35 @@ describe('API Firmware Lambda', () => {
   });
 
   describe('error handling', () => {
+    it('returns the Notehub error text in the HTTP 500 body without logging it', async () => {
+      const errorText = 'upstream-notehub-detail invalid _wifi ["fwSSID","fw-password"]';
+      fetchMock.mockResolvedValueOnce({
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        text: () => Promise.resolve(errorText),
+      });
+
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const result = await handler(makeEvent());
+        expect(result.statusCode).toBe(500);
+        const message = JSON.parse(result.body as string).error as string;
+        expect(message).toContain(errorText);
+        expect(message).toContain('fw-password');
+        expect(message).toContain('Notehub API error');
+
+        const logged = loggedText(logSpy, errSpy);
+        expect(logged).not.toContain('fwSSID');
+        expect(logged).not.toContain('fw-password');
+        expect(logged).toContain('upstream-notehub-detail');
+      } finally {
+        logSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+    });
+
     it('returns 500 with error message when Notehub API fails', async () => {
       fetchMock.mockResolvedValueOnce({
         ok: false,

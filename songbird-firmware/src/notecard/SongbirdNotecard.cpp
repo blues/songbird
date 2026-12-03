@@ -685,20 +685,29 @@ bool notecardGetCommand(Command* cmd) {
 // Device Information
 // =============================================================================
 
-float notecardGetVoltage(bool* usbPowered) {
+bool notecardReadInstantVoltage(float* volts, bool* usbPowered) {
+    if (volts) {
+        *volts = 0.0f;
+    }
     if (!s_initialized) {
         if (usbPowered) *usbPowered = false;
-        return 0.0f;
+        return false;
     }
 
+    // now:true skips the trailing 15-minute average. Host 1.7.3 read that
+    // average for alerts and shutdown notes; the same value stayed
+    // millivolt-flat on _session.qo while _log.qo kept falling. Polling the
+    // instantaneous reading is the host's contribution to the voltage the
+    // Notecard snapshots onto the next session.
     J* req = s_notecard.newRequest("card.voltage");
+    JAddBoolToObject(req, "now", true);
 
     J* rsp = s_notecard.requestAndResponse(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
         if (rsp) s_notecard.deleteResponse(rsp);
         if (usbPowered) *usbPowered = false;
         NC_ERROR();
-        return 0.0f;
+        return false;
     }
 
     float voltage = JGetNumber(rsp, "value");
@@ -710,21 +719,111 @@ float notecardGetVoltage(bool* usbPowered) {
 
     s_notecard.deleteResponse(rsp);
 
+    if (volts) {
+        *volts = voltage;
+    }
+    return voltage > 0.0f;
+}
+
+float notecardGetVoltage(bool* usbPowered) {
+    float voltage = 0.0f;
+    if (!notecardReadInstantVoltage(&voltage, usbPowered)) {
+        return 0.0f;
+    }
     return voltage;
 }
+
+float notecardGetPowerLogVoltage(void) {
+    #ifdef SONGBIRD_REVA
+    // Rev A has no Mojo, so card.power has nothing to report. Returning 0
+    // ("no sample") leaves voltageDecide() with the instant card.voltage
+    // reading alone and saves a failing request on every sensor read.
+    return 0.0f;
+    #else
+    if (!s_initialized) {
+        return 0.0f;
+    }
+
+    // Bare card.power returns the current Mojo reading (the _log.qo voltage),
+    // not the card.voltage average. A missing Mojo is normal.
+    J* req = s_notecard.newRequest("card.power");
+    J* rsp = s_notecard.requestAndResponse(req);
+    if (rsp == NULL || s_notecard.responseError(rsp)) {
+        if (rsp) s_notecard.deleteResponse(rsp);
+        return 0.0f;
+    }
+
+    float voltage = JGetNumber(rsp, "voltage");
+    s_notecard.deleteResponse(rsp);
+    return voltage;
+    #endif // SONGBIRD_REVA
+}
+
+#ifdef SONGBIRD_REVA
+/**
+ * @brief Remove the Notecard's series-diode allowance from its V+ reading
+ *
+ * When it is not on USB the Notecard adds a calibration offset to the
+ * voltage it reports, to stand in for the diode that Blues carriers place
+ * between the battery and V+. Rev A has no such diode: V+ is the charger's
+ * system rail. Left alone, every battery-powered reading on board 1 was
+ * 0.19 V above the cell (4.397 V reported, 4.21 V measured), which moves
+ * every threshold by the same amount.
+ *
+ * Sent once per boot, as its own request in the form that was tried by hand.
+ * The setting persists in the Notecard, so repeating it is harmless, but it
+ * is not repeated on every mode change because the Notecard's voltage
+ * history appeared to restart when it was first applied.
+ */
+static void notecardClearVoltageCalibration(void) {
+    static bool s_done = false;
+    if (s_done) {
+        return;
+    }
+
+    J* req = s_notecard.newRequest("card.voltage");
+    JAddNumberToObject(req, "calibration", BOARD_VOLTAGE_CALIBRATION_V);
+    JAddBoolToObject(req, "set", true);
+
+    J* rsp = s_notecard.requestAndResponse(req);
+    if (rsp == NULL || s_notecard.responseError(rsp)) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[Notecard] card.voltage calibration set failed");
+        #endif
+        if (rsp) s_notecard.deleteResponse(rsp);
+        return;     // not counted as an error; tried again at the next configure
+    }
+    s_notecard.deleteResponse(rsp);
+    s_done = true;
+
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.println("[Notecard] Voltage calibration set to 0 V (no series diode on Rev A)");
+    #endif
+}
+#endif // SONGBIRD_REVA
 
 bool notecardConfigureVoltage(void) {
     if (!s_initialized) {
         return false;
     }
 
+    #ifdef SONGBIRD_REVA
+    notecardClearVoltageCalibration();
+    #endif
+
     // Configure voltage monitoring for LiPo battery
     // See: https://dev.blues.io/api-reference/notecard-api/card-requests/#card-voltage
     J* req = s_notecard.newRequest("card.voltage");
 
+    #ifdef SONGBIRD_REVA
+    // Rev A carries an 18650 Li-Ion cell, for which the Notecard has no
+    // preset. Thresholds are set explicitly; see BOARD_VOLTAGE_MODE.
+    JAddStringToObject(req, "mode", BOARD_VOLTAGE_MODE);
+    #else
     // Set mode to "lipo" for accurate LiPo battery discharge curve
     // This enables voltage-variable behaviors based on battery state
     JAddStringToObject(req, "mode", "lipo");
+    #endif
 
     // Enable USB power detection
     JAddBoolToObject(req, "usb", true);
@@ -750,13 +849,24 @@ bool notecardConfigureVoltage(void) {
     s_notecard.deleteResponse(rsp);
 
     #ifdef DEBUG_MODE
+    #ifdef SONGBIRD_REVA
+    DEBUG_SERIAL.println("[Notecard] Voltage monitoring configured (" BOARD_VOLTAGE_MODE ", alerts enabled)");
+    #else
     DEBUG_SERIAL.println("[Notecard] Voltage monitoring configured (lipo mode, alerts enabled)");
+    #endif
     #endif
 
     return true;
 }
 
 bool notecardConfigureMojo(bool enabled, OperatingMode mode) {
+    #ifdef SONGBIRD_REVA
+    // Rev A has no Mojo fitted, and card.power fails without one. Callers
+    // treat the monitor as optional, so report success and send nothing.
+    (void)enabled;
+    (void)mode;
+    return true;
+    #else
     if (!s_initialized) {
         return false;
     }
@@ -800,6 +910,7 @@ bool notecardConfigureMojo(bool enabled, OperatingMode mode) {
 
     s_notecard.deleteResponse(rsp);
     return true;
+    #endif // SONGBIRD_REVA
 }
 
 bool notecardGetMotion(void) {

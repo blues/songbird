@@ -69,10 +69,16 @@ describe('backfill handler', () => {
 
     const rdsCalls = rdsMock.commandCalls(ExecuteStatementCommand);
     expect(rdsCalls.length).toBe(1);
-    const sql = rdsCalls[0].args[0].input.sql!;
-    expect(sql).toContain('INSERT INTO analytics.devices');
-    expect(sql).toContain("'sb01'");
-    expect(sql).toContain('ON CONFLICT');
+    const input = rdsCalls[0].args[0].input;
+    expect(input.sql).toContain('INSERT INTO analytics.devices');
+    expect(input.sql).toContain('ON CONFLICT');
+    expect(input.sql).not.toContain('sb01');
+    expect(input.sql).not.toContain('Songbird 01');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'serial_number', value: { stringValue: 'sb01' } },
+      { name: 'name', value: { stringValue: 'Songbird 01' } },
+      { name: 'status', value: { stringValue: 'active' } },
+    ]));
   });
 
   it('handles pagination via LastEvaluatedKey', async () => {
@@ -109,9 +115,13 @@ describe('backfill handler', () => {
 
     await handler({ tables: ['songbird-telemetry'] });
 
-    const rdsCalls = rdsMock.commandCalls(ExecuteStatementCommand);
-    const sql = rdsCalls[0].args[0].input.sql!;
-    expect(sql).toContain('TO_TIMESTAMP(1704067200)');
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toContain('TO_TIMESTAMP(:time)');
+    expect(input.sql).not.toContain('1704067200');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'time', value: { doubleValue: 1704067200 } },
+      { name: 'temperature', value: { doubleValue: 22.5 } },
+    ]));
   });
 
   it('handles boolean values correctly', async () => {
@@ -125,9 +135,12 @@ describe('backfill handler', () => {
 
     await handler({ tables: ['songbird-alerts'] });
 
-    const rdsCalls = rdsMock.commandCalls(ExecuteStatementCommand);
-    const sql = rdsCalls[0].args[0].input.sql!;
-    expect(sql).toContain('TRUE');
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toContain(':acknowledged');
+    expect(input.sql).not.toContain('TRUE');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'acknowledged', value: { booleanValue: true } },
+    ]));
   });
 
   it('escapes single quotes in string values', async () => {
@@ -141,9 +154,12 @@ describe('backfill handler', () => {
 
     await handler({ tables: ['songbird-devices'] });
 
-    const rdsCalls = rdsMock.commandCalls(ExecuteStatementCommand);
-    const sql = rdsCalls[0].args[0].input.sql!;
-    expect(sql).toContain("O''Brien''s");
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).not.toContain("O'Brien");
+    expect(input.sql).not.toContain("O''Brien");
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'name', value: { stringValue: "O'Brien's" } },
+    ]));
   });
 
   it('counts individual insert errors without failing the whole table', async () => {
@@ -204,9 +220,30 @@ describe('backfill handler', () => {
 
     await handler({ tables: ['songbird-journeys'] });
 
-    const rdsCalls = rdsMock.commandCalls(ExecuteStatementCommand);
-    const sql = rdsCalls[0].args[0].input.sql!;
-    expect(sql).toContain('distance_km');
-    expect(sql).toContain('42.5');
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toContain('distance_km');
+    expect(input.sql).not.toContain('42.5');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'distance_km', value: { doubleValue: 42.5 } },
+    ]));
+  });
+
+  it('keeps hostile row values in parameters', async () => {
+    const payload = "allowed'); DROP TABLE analytics.devices; --";
+    ddbMock.on(ScanCommand).resolves({
+      Items: [{ serial_number: payload, device_uid: 'dev:1', name: payload }],
+      LastEvaluatedKey: undefined,
+    });
+    rdsMock.on(ExecuteStatementCommand).resolves({});
+
+    await handler({ tables: ['songbird-devices'] });
+
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).not.toContain('DROP TABLE');
+    expect(input.sql).not.toContain(payload);
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'serial_number', value: { stringValue: payload } },
+      { name: 'name', value: { stringValue: payload } },
+    ]));
   });
 });
