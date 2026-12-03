@@ -87,6 +87,24 @@ const EMPTY_TELEMETRY: TelemetryPoint[] = [];
 const EMPTY_POWER: PowerPoint[] = [];
 const EMPTY_HEALTH: HealthPoint[] = [];
 
+/** Saved chart range, in hours. An absent or invalid preference is 24h. */
+function chartRangeHours(value: string | undefined): number {
+  const hours = Number(value);
+  return Number.isFinite(hours) && hours > 0 ? hours : 24;
+}
+
+/**
+ * Newest numeric sample for one sensor.
+ * The telemetry API returns points newest-first.
+ */
+function newestSample(
+  points: TelemetryPoint[],
+  key: 'temperature' | 'humidity' | 'pressure',
+): number | undefined {
+  const point = points.find((sample) => typeof sample[key] === 'number');
+  return point?.[key];
+}
+
 function DeviceNotFound({ serialNumber }: { serialNumber: string }) {
   return (
     <div className="flex items-center justify-center h-96">
@@ -120,7 +138,7 @@ function DeviceLoadError({ message }: { message: string }) {
 export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailProps) {
   const { serialNumber } = useParams<{ serialNumber: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { preferences } = usePreferences();
+  const { preferences, isLoading: preferencesLoading } = usePreferences();
   const tempUnit = preferences.temp_unit === 'fahrenheit' ? 'F' : 'C';
 
   // Read journey ID from URL query param
@@ -128,7 +146,12 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
   const initialJourneyId = journeyIdFromUrl ? parseInt(journeyIdFromUrl, 10) : null;
 
   const [showConfig, setShowConfig] = useState(false);
-  const [timeRange, setTimeRange] = useState<number | null>(null);
+  // null until the profile has loaded or the user picks a range. The context
+  // publishes the 24h default while preferences are still loading, and writing
+  // that placeholder into state would ignore the saved range when it arrives.
+  const [timeRange, setTimeRange] = useState<number | null>(() =>
+    preferencesLoading ? null : chartRangeHours(preferences.default_time_range)
+  );
   const [chartTab, setChartTab] = useState('telemetry');
   const [locationTab, setLocationTab] = useState(journeyIdFromUrl ? 'journeys' : 'current');
   const [selectedJourneyId, setSelectedJourneyId] = useState<number | null>(initialJourneyId);
@@ -150,14 +173,18 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     });
   }, [setSearchParams]);
 
-  // Set default time range from preferences once loaded
+  // Apply the saved range once the profile is available. A range already in
+  // state was chosen on this page (or applied from a loaded preference) and
+  // must not be replaced when preferences finish loading or change later.
   useEffect(() => {
-    if (timeRange === null && preferences.default_time_range) {
-      setTimeRange(Number(preferences.default_time_range));
-    }
-  }, [preferences.default_time_range, timeRange]);
+    if (preferencesLoading || timeRange !== null) return;
+    setTimeRange(chartRangeHours(preferences.default_time_range));
+  }, [preferencesLoading, preferences.default_time_range, timeRange]);
 
-  // Use 24h as fallback until preferences are loaded
+  // Stay unset until the profile has loaded or the user picks a range. Falling
+  // through to 24h here would fetch that window and highlight its tab, then
+  // replace both when the saved range arrives.
+  const chartRangeReady = timeRange !== null;
   const effectiveTimeRange = timeRange ?? 24;
 
   const serial = serialNumber ?? '';
@@ -219,18 +246,22 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
 
+  // Range-scoped reads stay idle until the chart range is real. Health is
+  // always at least 7 days, so the placeholder 24h does not change its query.
+  const ranged = { enabled: dependent.enabled && chartRangeReady };
+
   const { data: telemetryData, isLoading: telemetryLoading } = useTelemetry(
     serial,
     dataTimeRange,
     telemetryLimit,
-    dependent,
+    ranged,
   );
-  const { data: locationData } = useLocationHistory(serial, dataTimeRange, dependent);
+  const { data: locationData } = useLocationHistory(serial, dataTimeRange, ranged);
   // Use higher limit when viewing journeys or longer time ranges to ensure we get all data
   const powerLimit = (locationTab === 'journeys' && selectedJourneyId)
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
-  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serial, dataTimeRange, powerLimit, dependent);
+  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serial, dataTimeRange, powerLimit, ranged);
   const { data: healthData, isLoading: healthLoading } = useHealthHistory(serial, Math.max(dataTimeRange, 168), dependent); // At least 7 days for health
   const { data: commandsData } = useCommands(serial, dependent);
   const { data: alertsData } = useDeviceAlerts(serial, dependent);
@@ -248,7 +279,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
   // Journey and location history hooks
   const { data: journeyDetailData, isLoading: journeyDetailLoading } = useJourneyDetail(serial, selectedJourneyId, dependent);
-  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serial, dataTimeRange, undefined, dependent);
+  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serial, dataTimeRange, undefined, ranged);
   const { data: latestJourney } = useLatestJourney(serial, dependent);
   const mapMatchMutation = useMapMatch(serialNumber!, selectedJourneyId);
   const deleteJourneyMutation = useDeleteJourney();
@@ -303,19 +334,13 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     selectedJourney ?? null,
   );
 
-  // Get latest values and sparkline data
-  // Find first telemetry record with actual sensor data (not just location-only events)
-  const telemetryWithSensorData = telemetry.find(t =>
-    t.temperature !== undefined || t.humidity !== undefined || t.pressure !== undefined
-  );
-  // Use telemetry API data if available, otherwise fall back to device.last_telemetry
-  const latestTelemetry = telemetryWithSensorData || (device ? {
-    temperature: device.temperature,
-    humidity: device.humidity,
-    pressure: device.pressure,
-    voltage: device.voltage,
-    time: device.last_seen,
-  } : undefined);
+  // Live cards read the device record, which stores the latest sample. The
+  // telemetry series is limited to the chart range, and a long window is
+  // truncated to its oldest points, so neither end of that series is "now".
+  // Fall back to the newest series sample only when the record has no value.
+  const latestTemperature = device?.temperature ?? newestSample(telemetry, 'temperature');
+  const latestHumidity = device?.humidity ?? newestSample(telemetry, 'humidity');
+  const latestPressure = device?.pressure ?? newestSample(telemetry, 'pressure');
   const sparklineTemp = telemetry.slice(0, 20).map((t) => convertTemperature(t.temperature, tempUnit) || 0);
   const sparklineHumidity = telemetry.slice(0, 20).map((t) => t.humidity || 0);
 
@@ -464,26 +489,26 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
           <div className="grid gap-3 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 mb-6 w-full">
             <GaugeCard
               title="Temperature"
-              value={convertTemperature(latestTelemetry?.temperature, tempUnit)?.toFixed(1) || '--'}
+              value={convertTemperature(latestTemperature, tempUnit)?.toFixed(1) || '--'}
               unit={getTemperatureUnit(tempUnit)}
               icon={<Thermometer className="h-4 w-4 text-orange-500" />}
               sparklineData={sparklineTemp}
               status={
-                latestTelemetry?.temperature && latestTelemetry.temperature > 35
+                latestTemperature !== undefined && latestTemperature > 35
                   ? 'warning'
                   : 'normal'
               }
             />
             <GaugeCard
               title="Humidity"
-              value={latestTelemetry?.humidity?.toFixed(1) || '--'}
+              value={latestHumidity?.toFixed(1) || '--'}
               unit="%"
               icon={<Droplets className="h-4 w-4 text-blue-500" />}
               sparklineData={sparklineHumidity}
             />
             <GaugeCard
               title="Pressure"
-              value={latestTelemetry?.pressure?.toFixed(0) || '--'}
+              value={latestPressure?.toFixed(0) || '--'}
               unit="hPa"
               icon={<Gauge className="h-4 w-4 text-purple-500" />}
             />
@@ -699,7 +724,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                   </TabsList>
                 </Tabs>
                 {!isViewingJourney && (
-                  <Tabs value={String(effectiveTimeRange)} onValueChange={(v) => setTimeRange(Number(v))} className="w-full sm:w-auto">
+                  <Tabs value={chartRangeReady ? String(timeRange) : ''} onValueChange={(v) => setTimeRange(Number(v))} className="w-full sm:w-auto">
                     <TabsList className="grid grid-cols-4 w-full sm:w-auto sm:inline-flex">
                       <TabsTrigger value="1" className="text-xs sm:text-sm px-1.5 sm:px-3">1h</TabsTrigger>
                       <TabsTrigger value="4" className="text-xs sm:text-sm px-1.5 sm:px-3">4h</TabsTrigger>
@@ -713,7 +738,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
             <CardContent>
               {chartTab === 'telemetry' && (
                 <>
-                  {telemetryLoading ? (
+                  {telemetryLoading || !chartRangeReady ? (
                     <div className="h-[300px] flex items-center justify-center">
                       <span className="text-muted-foreground">Loading chart...</span>
                     </div>
@@ -738,7 +763,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
               )}
               {chartTab === 'power' && (
                 <>
-                  {powerLoading ? (
+                  {powerLoading || !chartRangeReady ? (
                     <div className="h-[300px] flex items-center justify-center">
                       <span className="text-muted-foreground">Loading chart...</span>
                     </div>
