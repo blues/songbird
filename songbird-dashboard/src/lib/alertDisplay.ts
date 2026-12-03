@@ -9,6 +9,13 @@
  * message is the instruction "Battery voltage low. Charge now." The numbers
  * are shown in volts and that instruction is kept.
  *
+ * Pressure is hPa, the same unit as the telemetry charts and `formatPressure`.
+ * A `pressure_change` `value` is the absolute reading and `threshold` is a
+ * delta in that unit, not a level to compare against, so the threshold is
+ * labeled as a change ("10 hPa change"). A firmware sentence that already
+ * says hPa is kept. Activity rows replace it with "Pressure change alert:
+ * 892.9", which has no unit, so that label is rebuilt from the numbers.
+ *
  * Firmware raises temperature and humidity with a strict inequality
  * (`value > threshold` for high, `value < threshold` for low) and prints both
  * numbers with `%.1f`. An equal pair does not trip those checks. The
@@ -185,11 +192,46 @@ function formatLowBattery(alert: AlertMessageInput, stored: string): FormattedAl
   };
 }
 
+/** Activity copy is "Pressure change alert" or "Pressure change alert: 892.9". */
+const GENERIC_PRESSURE_ACTIVITY = /^pressure change alert\b/i;
+
+/**
+ * Whole deltas stay whole ("10"). A fractional delta keeps up to two decimals
+ * ("2.5", "2.25") so it does not pick up the absolute reading's trailing zero.
+ */
+function formatPressureDelta(value: number): string {
+  const text = value.toFixed(2);
+  return text.replace(/\.00$/, '').replace(/(\.\d)0$/, '$1');
+}
+
+/**
+ * `value` is the current pressure and `threshold` is how far it moved.
+ * Comparing them as a level ("892.89 hPa exceeds 10 hPa") would be wrong.
+ */
+function formatPressureChange(alert: AlertMessageInput, stored: string): FormattedAlert {
+  const value = alert.value;
+  const threshold = alert.threshold;
+  const hasValue = finite(value);
+  const hasThreshold = finite(threshold);
+  const valueLabel = hasValue ? `${value.toFixed(2)} hPa` : undefined;
+  const deltaText = hasThreshold ? formatPressureDelta(threshold) : undefined;
+  const thresholdLabel = deltaText !== undefined ? `${deltaText} hPa change` : undefined;
+
+  const genericActivity = GENERIC_PRESSURE_ACTIVITY.test(stored);
+  const missingUnit = !/\bhPa\b/.test(stored);
+  let message = stored;
+  if (hasValue && hasThreshold && (genericActivity || missingUnit)) {
+    message = `Pressure ${valueLabel} changed by ${deltaText} hPa`;
+  } else if (hasValue && (genericActivity || stored.length === 0)) {
+    message = `Pressure ${valueLabel}`;
+  }
+
+  return { message, valueLabel, thresholdLabel };
+}
+
 /**
  * Build the sentence from `type`, `value`, and `threshold`.
- * Pressure alerts store the current pressure in `value` and a delta in
- * `threshold`, so those two numbers are not a level comparison; the stored
- * message is kept. Any alert missing a number falls back to `message`.
+ * Any alert missing a number falls back to `message`.
  */
 export function formatAlert(
   alert: AlertMessageInput,
@@ -198,6 +240,9 @@ export function formatAlert(
   const stored = alert.message?.trim() ?? '';
   if (alert.type === 'low_battery') {
     return formatLowBattery(alert, stored);
+  }
+  if (alert.type === 'pressure_change') {
+    return formatPressureChange(alert, stored);
   }
   const spec = alert.type ? COMPARABLE[alert.type] : undefined;
   const value = alert.value;

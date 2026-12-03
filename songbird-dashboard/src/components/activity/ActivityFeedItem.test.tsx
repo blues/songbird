@@ -65,6 +65,26 @@ describe('ActivityFeedItem', () => {
     expect(screen.getByTitle(/<script>alert\(1\)<\/script>/)).toBeInTheDocument();
   });
 
+  it('shows hPa on a pressure-change activity row', () => {
+    render(
+      <ActivityFeedItem
+        item={{
+          id: 'alert-pressure',
+          type: 'alert',
+          device_uid: 'dev:1',
+          device_name: 'Lobby Kit',
+          message: 'Pressure change alert: 892.9',
+          timestamp: '2026-12-01T15:00:00.000Z',
+          data: { alert_type: 'pressure_change', value: 892.89, threshold: 10 },
+        }}
+        onSelect={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Pressure 892.89 hPa changed by 10 hPa')).toBeInTheDocument();
+    expect(screen.queryByText('Pressure change alert: 892.9')).not.toBeInTheDocument();
+  });
+
   it('formats an alert in Fahrenheit and shortens a raw device uid', () => {
     render(
       <PreferencesContext.Provider

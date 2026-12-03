@@ -97,14 +97,47 @@ describe('formatAlertMessage', () => {
     ).toBe('Unable to obtain GPS location');
   });
 
-  it('keeps a pressure message because threshold is a delta, not a pressure level', () => {
-    const message = 'Pressure changed significantly to 1013.0 hPa';
+  it('labels a pressure reading in hPa and the threshold as a change', () => {
+    // 892.89 hPa is an absolute reading. 10 is the delta that tripped the
+    // alert, not a pressure of 10 hPa. Fahrenheit must not convert either.
+    const message = 'Pressure changed significantly to 892.9 hPa';
     expect(
-      formatAlertMessage(
-        { type: 'pressure_change', value: 1013, threshold: 10, message },
+      formatAlert(
+        { type: 'pressure_change', value: 892.89, threshold: 10, message },
         'F',
       ),
-    ).toBe(message);
+    ).toEqual({
+      message,
+      valueLabel: '892.89 hPa',
+      thresholdLabel: '10 hPa change',
+    });
+  });
+
+  it('keeps a fractional pressure delta from looking like a whole number of hPa', () => {
+    expect(
+      formatAlert(
+        {
+          type: 'pressure_change',
+          value: 1004.5,
+          threshold: 2.5,
+          message: 'Pressure changed significantly to 1004.5 hPa',
+        },
+        'C',
+      ).thresholdLabel,
+    ).toBe('2.5 hPa change');
+  });
+
+  it('rebuilds a unitless pressure activity label from the stored numbers', () => {
+    expect(
+      formatActivityAlertMessage(
+        {
+          type: 'alert',
+          message: 'Pressure change alert: 892.9',
+          data: { alert_type: 'pressure_change', value: 892.89, threshold: 10 },
+        },
+        'F',
+      ),
+    ).toBe('Pressure 892.89 hPa changed by 10 hPa');
   });
 
   it('keeps an ingest battery message that has a voltage but no threshold', () => {
