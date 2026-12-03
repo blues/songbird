@@ -7,6 +7,7 @@
 
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 
 const secretsClient = new SecretsManagerClient({});
 
@@ -223,7 +224,7 @@ async function getDfuStatus(): Promise<DfuStatusResponse> {
 }
 
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
-  console.log('Event:', JSON.stringify(event, null, 2));
+  console.log('Event:', safeStringify(event, 2));
 
   const method = event.requestContext.http.method;
   const path = event.rawPath;
@@ -247,8 +248,8 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     if (method === 'GET' && path === '/v1/firmware') {
       const firmware = await getHostFirmware();
 
-      // Debug: log raw firmware response
-      console.log('Raw firmware response:', JSON.stringify(firmware, null, 2));
+      // Debug: log raw firmware response with secrets masked.
+      console.log('Raw firmware response:', safeStringify(firmware, 2));
 
       return {
         statusCode: 200,
@@ -300,8 +301,8 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
     if (method === 'GET' && path === '/v1/firmware/status') {
       const status = await getDfuStatus();
 
-      // Debug: log raw DFU status response
-      console.log('Raw DFU status response:', JSON.stringify(status, null, 2));
+      // Debug: log raw DFU status response with secrets masked.
+      console.log('Raw DFU status response:', safeStringify(status, 2));
 
       return {
         statusCode: 200,
@@ -399,8 +400,10 @@ export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): P
       body: JSON.stringify({ error: 'Not found' }),
     };
   } catch (error) {
-    console.error('Error:', error);
     const errorMessage = error instanceof Error ? error.message : 'Internal server error';
+    // The HTTP body keeps the Notehub error text. The log must not: that
+    // text can echo request credentials.
+    console.error('Error:', safeStringify(errorMessage));
 
     return {
       statusCode: 500,

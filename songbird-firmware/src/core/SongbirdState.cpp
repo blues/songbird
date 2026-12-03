@@ -264,16 +264,21 @@ bool stateGetAndClearMotion(void) {
 }
 
 void statePrepareForSleep(void) {
+    taskENTER_CRITICAL();
     // Calculate uptime for this wake cycle
     uint32_t currentUptime = (millis() - s_bootStartTime) / 1000;
     s_state.uptimeAtSleep = millis();
     s_state.totalUptimeSec += currentUptime;
+    taskEXIT_CRITICAL();
 }
 
 uint32_t stateGetTotalUptimeSec(void) {
+    taskENTER_CRITICAL();
     // Current session uptime + accumulated from previous sessions
     uint32_t currentSession = (millis() - s_bootStartTime) / 1000;
-    return s_state.totalUptimeSec + currentSession;
+    uint32_t total = s_state.totalUptimeSec + currentSession;
+    taskEXIT_CRITICAL();
+    return total;
 }
 
 uint32_t stateGetBootCount(void) {
@@ -338,10 +343,24 @@ OperatingMode stateGetPreDemoMode(void) {
 
 void stateUpdateLockLED(void) {
     taskENTER_CRITICAL();
-    bool lockActive = s_state.transitLocked || s_state.demoLocked;
+    bool transitLocked = s_state.transitLocked;
+    bool demoLocked = s_state.demoLocked;
     taskEXIT_CRITICAL();
+    bool lockActive = transitLocked || demoLocked;
+    (void)lockActive;   // only read in some build configurations
+
+    #ifdef SONGBIRD_REVA
+    // The button has a red and a green LED under one diffusing cap, and shows
+    // the dashboard's badge colours: Transit Lock amber (red + green), Demo
+    // Lock green. Transit wins if both are set. Outputs are active low.
+    bool red = transitLocked;
+    bool green = transitLocked || demoLocked;
+    digitalWrite(BOARD_BTN_LED_RED_PIN, red ? BOARD_LED_ON : BOARD_LED_OFF);
+    digitalWrite(BOARD_BTN_LED_GREEN_PIN, green ? BOARD_LED_ON : BOARD_LED_OFF);
+    #else
     // Note: LED is active-high (GPIO HIGH = LED on)
     digitalWrite(LOCK_LED_PIN, lockActive ? HIGH : LOW);
+    #endif
 
     #ifdef DEBUG_MODE
     DEBUG_SERIAL.print("[State] Lock LED: ");
@@ -441,32 +460,57 @@ bool stateValidateChecksum(const SongbirdState* state) {
 
 void stateSetShutdownReason(const char* reason) {
     if (reason == NULL) return;
+    taskENTER_CRITICAL();
     strncpy(s_state.lastShutdownReason, reason, sizeof(s_state.lastShutdownReason) - 1);
     s_state.lastShutdownReason[sizeof(s_state.lastShutdownReason) - 1] = '\0';
+    taskEXIT_CRITICAL();
 }
 
-const char* stateGetShutdownReason(void) {
-    return s_state.lastShutdownReason;
+void stateGetShutdownReason(char* out, size_t outSize) {
+    if (out == NULL || outSize == 0) return;
+    taskENTER_CRITICAL();
+    strncpy(out, s_state.lastShutdownReason, outSize - 1);
+    out[outSize - 1] = '\0';
+    taskEXIT_CRITICAL();
 }
 
 void stateIncrementConsecutiveBrownouts(void) {
+    taskENTER_CRITICAL();
     if (s_state.consecutiveBrownouts < 255) {
         s_state.consecutiveBrownouts++;
     }
+    taskEXIT_CRITICAL();
 }
 
 void stateResetConsecutiveBrownouts(void) {
+    taskENTER_CRITICAL();
     s_state.consecutiveBrownouts = 0;
+    taskEXIT_CRITICAL();
 }
 
 uint8_t stateGetConsecutiveBrownouts(void) {
-    return s_state.consecutiveBrownouts;
+    taskENTER_CRITICAL();
+    uint8_t count = s_state.consecutiveBrownouts;
+    taskEXIT_CRITICAL();
+    return count;
 }
 
 void stateRecordBootTimestamp(void) {
+    taskENTER_CRITICAL();
     s_state.lastBootTimestamp = millis();
+    taskEXIT_CRITICAL();
 }
 
 uint32_t stateGetBootTimestamp(void) {
-    return s_state.lastBootTimestamp;
+    taskENTER_CRITICAL();
+    uint32_t ts = s_state.lastBootTimestamp;
+    taskEXIT_CRITICAL();
+    return ts;
+}
+
+OperatingMode stateGetMode(void) {
+    taskENTER_CRITICAL();
+    OperatingMode mode = s_state.currentMode;
+    taskEXIT_CRITICAL();
+    return mode;
 }

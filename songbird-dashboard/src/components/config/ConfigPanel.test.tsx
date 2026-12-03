@@ -35,7 +35,7 @@ vi.mock('@/hooks/useUserProfile', () => ({
   useUserProfile: () => mockUseUserProfile(),
 }));
 
-vi.mock('@/contexts/PreferencesContext', () => ({
+vi.mock('@/contexts/usePreferences', () => ({
   usePreferences: vi.fn(() => ({
     preferences: { temp_unit: 'celsius' },
     isLoading: false,
