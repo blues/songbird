@@ -131,17 +131,36 @@ async function loadAliasesBySerial(): Promise<Map<string, CurrentAlias>> {
   return bySerial;
 }
 
-/** Keep the row when this serial has no alias, or this uid is the alias's current one. */
-function isCurrentDevice(item: any, aliases: Map<string, CurrentAlias>): boolean {
-  const serial = item?.serial_number;
-  if (typeof serial !== 'string' || serial.length === 0) {
-    return true;
+/**
+ * Hide a non-current uid only when this page also includes the alias's current
+ * row for that serial. The alias can move before the new devices row is written,
+ * and a fleet or status page can contain only the retired row. In those cases
+ * keep the rows that were fetched so the serial stays on the list.
+ */
+function withoutRetiredDuplicates(items: any[], aliases: Map<string, CurrentAlias>): any[] {
+  const serialsWithCurrentRow = new Set<string>();
+  for (const item of items) {
+    const serial = item?.serial_number;
+    if (typeof serial !== 'string' || serial.length === 0) {
+      continue;
+    }
+    const alias = aliases.get(serial);
+    if (alias && item.device_uid === alias.device_uid) {
+      serialsWithCurrentRow.add(serial);
+    }
   }
-  const alias = aliases.get(serial);
-  if (!alias) {
-    return true;
-  }
-  return item.device_uid === alias.device_uid;
+
+  return items.filter((item) => {
+    const serial = item?.serial_number;
+    if (typeof serial !== 'string' || serial.length === 0) {
+      return true;
+    }
+    const alias = aliases.get(serial);
+    if (!alias || item.device_uid === alias.device_uid) {
+      return true;
+    }
+    return !serialsWithCurrentRow.has(serial);
+  });
 }
 
 function attachDeviceUidHistory(device: any, aliases: Map<string, CurrentAlias>): any {
@@ -165,8 +184,10 @@ async function listDevices(
   const status = queryParams.status;
   const limit = parseIntParam(queryParams.limit, 100, 500);
 
-  let items: any[] = [];
+  // Start the alias scan before the device read, then await the two together.
+  const aliasesPromise = loadAliasesBySerial();
 
+  let devicesPromise: Promise<any[]>;
   if (fleet) {
     // Query by fleet using GSI
     const command = new QueryCommand({
@@ -178,9 +199,7 @@ async function listDevices(
       Limit: limit,
       ScanIndexForward: false, // Most recent first
     });
-
-    const result = await docClient.send(command);
-    items = result.Items || [];
+    devicesPromise = docClient.send(command).then((result) => result.Items || []);
   } else if (status) {
     // Query by status using GSI
     const command = new QueryCommand({
@@ -192,24 +211,18 @@ async function listDevices(
       Limit: limit,
       ScanIndexForward: false,
     });
-
-    const result = await docClient.send(command);
-    items = result.Items || [];
+    devicesPromise = docClient.send(command).then((result) => result.Items || []);
   } else {
     // Scan all devices (for small fleets)
     const command = new ScanCommand({
       TableName: DEVICES_TABLE,
       Limit: limit,
     });
-
-    const result = await docClient.send(command);
-    items = result.Items || [];
+    devicesPromise = docClient.send(command).then((result) => result.Items || []);
   }
 
-  // A Notecard swap leaves the old devices-table row in place. Drop it when
-  // the alias's current device_uid is a different row for the same serial.
-  const aliases = await loadAliasesBySerial();
-  const activeItems = items.filter((item) => isCurrentDevice(item, aliases));
+  const [aliases, items] = await Promise.all([aliasesPromise, devicesPromise]);
+  const activeItems = withoutRetiredDuplicates(items, aliases);
 
   // Transform and calculate fleet stats. Owner identity is omitted for viewers.
   // Stats use the filtered rows so a retired Notecard is not counted again.

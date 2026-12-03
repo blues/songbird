@@ -296,11 +296,10 @@ export function devicesByUid(
 }
 
 /**
- * Uid lookup, then serial. The device list does not include
- * `device_uid_history` (only the single-device response does). After a
- * Notecard swap the alert still carries the old uid and the stable serial,
- * which is enough to find the current row. History entries are still honored
- * when a caller has them.
+ * Uid lookup, then serial. The device list includes `device_uid_history`
+ * after a Notecard swap, so an alert that still carries the old uid resolves
+ * to the current row. Serial match covers a list item that has no history.
+ * History entries are still honored when a caller has them.
  */
 function deviceForAlert(
   alert: { device_uid: string; serial_number?: string },

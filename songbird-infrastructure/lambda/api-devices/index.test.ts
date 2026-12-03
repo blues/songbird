@@ -25,7 +25,8 @@ beforeEach(() => {
   ddbMock.reset();
   vi.mocked(resolveDevice).mockReset();
   vi.mocked(getAliasBySerial).mockReset();
-  // List reads aliases with its own Scan. Empty means "no alias row": keep the device.
+  // TableName is required. A ScanCommand mock with no table name also matches this
+  // scan, so a device fixture must not be registered that way.
   ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({ Items: [] });
 });
 
@@ -296,6 +297,30 @@ describe('GET /devices - list devices', () => {
     expect(aliasScans).toHaveLength(2);
     expect(aliasScans[1].args[0].input.ExclusiveStartKey).toEqual({ serial_number: 'songbird-01' });
     expectOnlyCurrentSongbird20(JSON.parse(result.body), now);
+  });
+
+  it('keeps the retired songbird-20 row when the current uid was not fetched', async () => {
+    const now = Date.now();
+    const [retired] = songbird20SwapRows(now);
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({
+      Items: [retired],
+    });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({
+      Items: [songbird20Alias()],
+    });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+
+    const body = JSON.parse(result.body);
+    expect(body.devices).toHaveLength(1);
+    expect(body.count).toBe(1);
+    expect(body.devices[0].device_uid).toBe(RETIRED_UID);
+    expect(body.devices[0].serial_number).toBe(SWAPPED_SERIAL);
+    expect(body.devices[0].voltage).toBe(4.191);
+    expect(body.stats.total).toBe(1);
+    expect(body.stats.offline).toBe(1);
+    expect(body.stats.online).toBe(0);
   });
 });
 
