@@ -994,7 +994,27 @@ async function writeAppHealthEvent(event: SongbirdEvent): Promise<void> {
 }
 
 /**
+ * Copy for a low-battery alert.
+ *
+ * `_health.qo` restarts stay worded as restarts. App `health.qo` shutdown
+ * notes (brownout/PVD) are shutdowns, not restarts. A missing or non-numeric
+ * voltage is labeled unknown so the text never becomes "undefinedV".
+ */
+function lowBatteryAlertMessage(event: SongbirdEvent): string {
+  const voltage = event.body.voltage;
+  const voltageLabel =
+    typeof voltage === 'number' && Number.isFinite(voltage)
+      ? `${voltage.toFixed(2)}V`
+      : 'voltage unknown';
+  if (typeof event.body.shutdown === 'string') {
+    return `Device shut down due to low battery (${voltageLabel})`;
+  }
+  return `Device restarted due to low battery (${voltageLabel})`;
+}
+
+/**
  * Create a low battery alert when device restarts due to insufficient power
+ * or shuts down on a brownout/PVD note.
  */
 async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   // Skip if unacknowledged alert already exists
@@ -1005,6 +1025,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   const now = Date.now();
   const ttl = Math.floor(now / 1000) + TTL_SECONDS;
   const alertId = `alert_${randomUUID()}`;
+  const message = lowBatteryAlertMessage(event);
 
   const alertRecord = {
     alert_id: alertId,
@@ -1013,7 +1034,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
     fleet: event.fleet || 'default',
     type: 'low_battery',
     value: event.body.voltage,
-    message: `Device restarted due to low battery (${event.body.voltage?.toFixed(2)}V)`,
+    message,
     created_at: now,
     event_timestamp: event.timestamp * 1000,
     acknowledged: ACKNOWLEDGED.FALSE,
@@ -1036,7 +1057,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
   });
 
   await docClient.send(command);
-  console.log(`Created low battery alert ${alertId} for ${event.device_uid} (${event.body.voltage?.toFixed(2)}V)`);
+  console.log(`Created low battery alert ${alertId} for ${event.device_uid}: ${message}`);
 
   // Publish to SNS for notifications
   const alertMessage = {
@@ -1045,7 +1066,7 @@ async function createLowBatteryAlert(event: SongbirdEvent): Promise<void> {
     fleet: event.fleet,
     alert_type: 'low_battery',
     value: event.body.voltage,
-    message: `Device restarted due to low battery (${event.body.voltage?.toFixed(2)}V)`,
+    message,
     timestamp: event.timestamp,
     location: event.location,
   };

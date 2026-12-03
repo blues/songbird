@@ -793,7 +793,9 @@ describe('handler - _health.qo events', () => {
       c => c.args[0].input.Item?.type === 'low_battery'
     );
     expect(lowBatteryAlert).toBeDefined();
-    expect(lowBatteryAlert!.args[0].input.Item?.message).toContain('2.80V');
+    expect(lowBatteryAlert!.args[0].input.Item?.message).toBe(
+      'Device restarted due to low battery (2.80V)'
+    );
 
     // Should also publish to SNS
     const snsCalls = snsMock.commandCalls(PublishCommand);
@@ -923,6 +925,59 @@ describe('handler - app health.qo events (firmware-emitted)', () => {
       c => c.args[0].input.Item?.type === 'low_battery'
     );
     expect(alert).toBeDefined();
+  });
+
+  it('words a brownout alert as a shutdown and includes the reported voltage', async () => {
+    const notehubEvent = makeNotehubEvent({
+      file: 'health.qo',
+      body: { shutdown: 'pvd_brownout', voltage: 2.85 },
+    });
+
+    await handler(makeEvent(notehubEvent));
+
+    const alert = ddbMock.commandCalls(PutCommand).find(
+      c => c.args[0].input.Item?.type === 'low_battery'
+    );
+    expect(alert).toBeDefined();
+    expect(alert!.args[0].input.Item?.message).toBe(
+      'Device shut down due to low battery (2.85V)'
+    );
+    expect(String(alert!.args[0].input.Item?.message)).not.toContain('undefined');
+    expect(String(alert!.args[0].input.Item?.message)).not.toContain('restarted');
+
+    const sns = snsMock.commandCalls(PublishCommand).find(
+      c => c.args[0].input.MessageAttributes?.alert_type?.StringValue === 'low_battery'
+    );
+    expect(sns).toBeDefined();
+    const published = JSON.parse(sns!.args[0].input.Message!);
+    expect(published.message).toBe('Device shut down due to low battery (2.85V)');
+    expect(sns!.args[0].input.Message).not.toContain('undefinedV');
+  });
+
+  it('words a brownout with no voltage as unknown and never undefinedV', async () => {
+    const notehubEvent = makeNotehubEvent({
+      file: 'health.qo',
+      body: { shutdown: 'pvd_brownout', uptime_sec: 9 },
+    });
+
+    await handler(makeEvent(notehubEvent));
+
+    const alert = ddbMock.commandCalls(PutCommand).find(
+      c => c.args[0].input.Item?.type === 'low_battery'
+    );
+    expect(alert).toBeDefined();
+    expect(alert!.args[0].input.Item?.message).toBe(
+      'Device shut down due to low battery (voltage unknown)'
+    );
+    expect(String(alert!.args[0].input.Item?.message)).not.toContain('undefined');
+
+    const sns = snsMock.commandCalls(PublishCommand).find(
+      c => c.args[0].input.MessageAttributes?.alert_type?.StringValue === 'low_battery'
+    );
+    expect(sns).toBeDefined();
+    const published = JSON.parse(sns!.args[0].input.Message!);
+    expect(published.message).toBe('Device shut down due to low battery (voltage unknown)');
+    expect(sns!.args[0].input.Message).not.toContain('undefinedV');
   });
 
   it('does NOT raise a low battery alert for a firmware health note', async () => {
