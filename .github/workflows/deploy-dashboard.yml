@@ -25,7 +25,7 @@ env:
 jobs:
   # Typecheck, lint, and test before any deploy step runs. The deploy job
   # needs this one, so a failure skips the S3 sync and CloudFront invalidation.
-  verify:
+  test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:
@@ -58,7 +58,7 @@ jobs:
         run: npm test
 
   deploy:
-    needs: verify
+    needs: test
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     defaults:

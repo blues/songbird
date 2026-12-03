@@ -47,7 +47,7 @@ jobs:
         run: npm test
 
   # Browser smoke runs on pull requests only. It is not part of
-  # deploy-dashboard.yml's verify job: that job gates the production asset
+  # deploy-dashboard.yml's test job: that job gates the production asset
   # build, while this suite drives the Vite dev server with auth and Mapbox
   # stubbed out. The production bundle is what deploy publishes.
   e2e:
