@@ -668,7 +668,7 @@ void MainTask(void* pvParameters) {
         }
     } else {
         // Warm boot - restore mode from state
-        s_currentConfig.mode = stateGet()->currentMode;
+        s_currentConfig.mode = stateGetMode();
 
         #ifdef SONGBIRD_REVA
         // The voltage thresholds and the zero V+ calibration are facts about
