@@ -3,6 +3,7 @@
  */
 
 import { apiGet, apiPatch, apiPost, apiFetch } from './client';
+import { API_LIST_LIMIT_MAX } from '@/lib/apiListLimits';
 import type { Device, DevicesResponse } from '@/types';
 
 interface MergeDevicesRequest {
@@ -25,9 +26,14 @@ interface MergeDevicesResponse {
  * `fleetUid` is a Notehub fleet UID (the header selector value). The devices
  * API reads the query param `fleet` and matches it against the device `fleet`
  * attribute, which ingest sets from the same Notehub fleet UID.
+ *
+ * `limit` is the API maximum. The handler does not page, and the fleet query
+ * reads `fleet-index` (partition `fleet`, sort `last_seen`), so a device with
+ * no `last_seen` is absent from a selected fleet and cannot be recovered here.
  */
 export async function getDevices(fleetUid?: string): Promise<DevicesResponse> {
-  const params = fleetUid ? { fleet: fleetUid } : undefined;
+  const params: Record<string, string | number> = { limit: API_LIST_LIMIT_MAX };
+  if (fleetUid) params.fleet = fleetUid;
   return apiGet<DevicesResponse>('/v1/devices', params);
 }
 

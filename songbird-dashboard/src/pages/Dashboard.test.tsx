@@ -143,4 +143,73 @@ describe('Dashboard Active Alerts fleet scope', () => {
     expect(statValue('Total Devices')).toBe('0');
     expect(statValue('Active Alerts')).toBe('0');
   });
+
+  it('counts both songbird-20 device_uids in the selected fleet', () => {
+    const songbird20 = [
+      device('dev:songbird-20-a', 'fleet-a'),
+      device('dev:songbird-20-b', 'fleet-a'),
+    ];
+    songbird20[0].serial_number = 'songbird-20';
+    songbird20[1].serial_number = 'songbird-20';
+    mockUseDevices.mockImplementation((fleetUid?: string) => ({
+      data: {
+        devices: fleetUid === 'fleet-a' ? songbird20 : [],
+        total: fleetUid === 'fleet-a' ? songbird20.length : 0,
+      },
+      isLoading: false,
+    }));
+    mockUseActiveAlerts.mockReturnValue({
+      data: {
+        alerts: [alert('s1', 'dev:songbird-20-a'), alert('s2', 'dev:songbird-20-b')],
+        count: 2,
+        active_count: 2,
+      },
+      isLoading: false,
+    });
+
+    renderDashboard('fleet-a');
+
+    expect(statValue('Total Devices')).toBe('2');
+    expect(statValue('Active Alerts')).toBe('2');
+  });
+
+  it('does not flash 0 Active Alerts while alerts are still loading', () => {
+    mockUseActiveAlerts.mockReturnValue({
+      data: undefined,
+      isLoading: true,
+      isPending: true,
+    });
+
+    renderDashboard('all');
+
+    const value = screen.getByText('Active Alerts').previousElementSibling;
+    expect(value).toHaveAttribute('data-pending', 'true');
+    expect(value).not.toHaveTextContent('0');
+  });
+
+  it('does not flash 0 Active Alerts while the selected fleet devices are loading', () => {
+    mockUseDevices.mockImplementation(() => ({
+      data: undefined,
+      isLoading: true,
+      isPending: true,
+    }));
+
+    renderDashboard('fleet-a');
+
+    const value = screen.getByText('Active Alerts').previousElementSibling;
+    expect(value).toHaveAttribute('data-pending', 'true');
+    expect(value).not.toHaveTextContent('0');
+  });
+
+  it('shows All fleets Active Alerts without waiting for the device list', () => {
+    mockUseDevices.mockImplementation(() => ({
+      data: undefined,
+      isLoading: true,
+      isPending: true,
+    }));
+
+    renderDashboard('all');
+
+    expect(statValue('Active Alerts')).toBe('5');
+  });
 });

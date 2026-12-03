@@ -64,6 +64,23 @@ describe('scopeAlertsToDevices', () => {
     expect(fleet.alerts.map((item) => item.alert_id)).toEqual(['a1', 'a2', 'a3']);
   });
 
+  it('counts both device rows that share the serial songbird-20', () => {
+    const songbird20 = [
+      { device_uid: 'dev:songbird-20-a', serial_number: 'songbird-20' },
+      { device_uid: 'dev:songbird-20-b', serial_number: 'songbird-20' },
+    ];
+    const rows = [
+      alert('s1', 'dev:songbird-20-a'),
+      alert('s2', 'dev:songbird-20-b'),
+    ];
+
+    const scope = scopeAlertsToDevices(rows, songbird20, false);
+
+    expect(scope.activeAlertCount).toBe(2);
+    expect(scope.devicesWithAlerts).toBe(2);
+    expect(scope.alerts.map((item) => item.alert_id)).toEqual(['s1', 's2']);
+  });
+
   it('returns 0 alerts and 0 devices for an empty fleet', () => {
     const scope = scopeAlertsToDevices(alerts, [], false);
 

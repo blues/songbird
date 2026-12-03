@@ -113,6 +113,20 @@ describe('Devices alert summary', () => {
     expect(screen.getByText('1 device with alerts')).toBeInTheDocument();
   });
 
+  it('counts each listed row when two devices share the serial songbird-20', () => {
+    const older = device('dev:songbird-20-a');
+    const newer = device('dev:songbird-20-b');
+    older.serial_number = 'songbird-20';
+    newer.serial_number = 'songbird-20';
+
+    renderDevices(
+      [older, newer],
+      [alert('s1', 'dev:songbird-20-a'), alert('s2', 'dev:songbird-20-b')]
+    );
+
+    expect(screen.getByText('2 devices with alerts')).toBeInTheDocument();
+  });
+
   it('omits the phrase when no listed device has an alert', () => {
     renderDevices([device('dev:1')], [alert('a1', ORPHAN_UID)]);
 

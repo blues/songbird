@@ -7,9 +7,14 @@ export type StatsCardType = 'total' | 'online' | 'offline' | 'alerts' | 'lowBatt
 interface StatsCardsProps {
   stats: DashboardStats;
   onCardClick?: (cardType: StatsCardType) => void;
+  /**
+   * Cards whose value is not ready. Render a placeholder instead of the
+   * number so a loading zero is not shown as a real count.
+   */
+  pending?: readonly StatsCardType[];
 }
 
-export function StatsCards({ stats, onCardClick }: StatsCardsProps) {
+export function StatsCards({ stats, onCardClick, pending }: StatsCardsProps) {
   const cards: Array<{
     label: string;
     value: number;
@@ -56,21 +61,34 @@ export function StatsCards({ stats, onCardClick }: StatsCardsProps) {
 
   return (
     <div className="grid gap-4 grid-cols-2 md:grid-cols-3 lg:grid-cols-5">
-      {cards.map((card) => (
-        <Card
-          key={card.label}
-          className={onCardClick ? 'cursor-pointer hover:bg-muted/50 transition-colors' : ''}
-          onClick={() => onCardClick?.(card.type)}
-        >
-          <CardContent className="pt-6">
-            <div className="flex flex-col items-center text-center">
-              <card.icon className={`h-8 w-8 mb-2 ${card.color}`} />
-              <div className="text-3xl font-bold">{card.value}</div>
-              <div className="text-sm text-muted-foreground">{card.label}</div>
-            </div>
-          </CardContent>
-        </Card>
-      ))}
+      {cards.map((card) => {
+        const isPending = pending?.includes(card.type) ?? false;
+        return (
+          <Card
+            key={card.label}
+            className={onCardClick ? 'cursor-pointer hover:bg-muted/50 transition-colors' : ''}
+            onClick={() => onCardClick?.(card.type)}
+          >
+            <CardContent className="pt-6">
+              <div className="flex flex-col items-center text-center">
+                <card.icon className={`h-8 w-8 mb-2 ${card.color}`} />
+                {isPending ? (
+                  <div
+                    className="text-3xl font-bold text-muted-foreground"
+                    data-pending="true"
+                    aria-busy="true"
+                  >
+                    …
+                  </div>
+                ) : (
+                  <div className="text-3xl font-bold">{card.value}</div>
+                )}
+                <div className="text-sm text-muted-foreground">{card.label}</div>
+              </div>
+            </CardContent>
+          </Card>
+        );
+      })}
     </div>
   );
 }

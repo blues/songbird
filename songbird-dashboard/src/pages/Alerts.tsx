@@ -23,6 +23,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { useAlerts, useAcknowledgeAlert, useBulkAcknowledgeAlerts } from '@/hooks/useAlerts';
+import { API_LIST_LIMIT_MAX } from '@/lib/apiListLimits';
 import { useCanSendCommands } from '@/hooks/useAuth';
 import { useToast } from '@/components/ui/use-toast';
 import { formatRelativeTime } from '@/utils/formatters';
@@ -146,7 +147,7 @@ export function Alerts() {
   const { canSend: canAcknowledgeAlerts } = useCanSendCommands();
   const { data, isLoading, error } = useAlerts({
     acknowledged: showAcknowledged ? undefined : false,
-    limit: 100,
+    limit: API_LIST_LIMIT_MAX,
   });
 
   const acknowledgeMutation = useAcknowledgeAlert();

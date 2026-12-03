@@ -69,7 +69,7 @@ describe('useActiveAlerts', () => {
     });
 
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(getAlerts).toHaveBeenCalledWith({ acknowledged: false });
+    expect(getAlerts).toHaveBeenCalledWith({ acknowledged: false, limit: 500 });
   });
 });
 

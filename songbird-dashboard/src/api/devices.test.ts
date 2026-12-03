@@ -18,14 +18,14 @@ beforeEach(() => {
 });
 
 describe('getDevices', () => {
-  it('calls apiGet with /v1/devices and no params when no fleetUid', async () => {
+  it('calls apiGet with /v1/devices and the max page when no fleetUid', async () => {
     await getDevices();
-    expect(apiGet).toHaveBeenCalledWith('/v1/devices', undefined);
+    expect(apiGet).toHaveBeenCalledWith('/v1/devices', { limit: 500 });
   });
 
   it('calls apiGet with the fleet param the devices API reads', async () => {
     await getDevices('fleet:abc123');
-    expect(apiGet).toHaveBeenCalledWith('/v1/devices', { fleet: 'fleet:abc123' });
+    expect(apiGet).toHaveBeenCalledWith('/v1/devices', { fleet: 'fleet:abc123', limit: 500 });
   });
 });
 

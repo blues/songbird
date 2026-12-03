@@ -22,10 +22,10 @@ const EMPTY_ALERTS: Alert[] = [];
 
 export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
   const navigate = useNavigate();
-  const { data: devicesData, isLoading } = useDevices(
+  const { data: devicesData, isLoading, isError: devicesError } = useDevices(
     selectedFleet === 'all' ? undefined : selectedFleet
   );
-  const { data: alertsData } = useActiveAlerts();
+  const { data: alertsData, isError: alertsError } = useActiveAlerts();
   const { data: activityData, isLoading: activityLoading } = useActivity(24, 20);
 
   const devices = devicesData?.devices ?? EMPTY_DEVICES;
@@ -33,9 +33,16 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
   const recentActivity = activityData?.activities || [];
 
   // useDevices is already fleet-scoped. The alerts query is not: it has no
-  // fleet param and active_count is the global total. Join on device_uid.
-  // Alerts with no device record count only while All fleets is selected.
+  // fleet param. Join on device_uid. useActiveAlerts requests the API max
+  // page; active_count is the unacknowledged rows in that page, not a count
+  // past it. Alerts with no device record count only while All fleets is selected.
   const fleetSelected = Boolean(selectedFleet && selectedFleet !== 'all');
+  // All fleets counts every returned alert, so it does not wait on devices.
+  // A selected fleet joins against the device list; an in-flight empty list
+  // is not a real zero. A failed query has no number to wait for.
+  const alertsAwaiting = alertsData === undefined && !alertsError;
+  const devicesAwaiting = devicesData === undefined && !devicesError;
+  const activeAlertsPending = alertsAwaiting || (fleetSelected && devicesAwaiting);
   const scopedAlerts = useMemo(
     () => scopeAlertsToDevices(activeAlerts, devices, !fleetSelected),
     [activeAlerts, devices, fleetSelected]
@@ -95,7 +102,11 @@ export function Dashboard({ mapboxToken, selectedFleet }: DashboardProps) {
       <h1 className="text-3xl font-bold">Fleet Dashboard</h1>
 
       {/* Stats Cards */}
-      <StatsCards stats={stats} onCardClick={handleStatsCardClick} />
+      <StatsCards
+        stats={stats}
+        onCardClick={handleStatsCardClick}
+        pending={activeAlertsPending ? ['alerts'] : undefined}
+      />
 
       {/* Map and Activity */}
       <div className="grid gap-6 lg:grid-cols-3">
