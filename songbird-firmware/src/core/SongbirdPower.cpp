@@ -8,9 +8,9 @@
 
 #include "SongbirdPower.h"
 #include "SongbirdState.h"
+#include "SongbirdWatchdogBudget.h"
 
-#include <Arduino.h>
-#include <stm32l4xx_hal.h>
+#include <Arduino.h>   // pulls in the HAL for the selected MCU family (L4 or U5)
 
 // =============================================================================
 // Module State
@@ -42,6 +42,18 @@ static uint8_t  s_sramBrownoutCount = 0;
 // Declared extern in SongbirdSync.h — defined here as the owning translation unit.
 // Must be volatile so the compiler does not optimize away reads in the task loop.
 volatile bool g_pvdShutdownRequested = false;
+
+// =============================================================================
+// Independent Watchdog (IWDG) State
+// =============================================================================
+
+// Cygnet and Rev A. Guarded by s_watchdogStarted so powerWatchdogRefresh()
+// is a safe no-op before powerWatchdogInit() runs. Rev A Stop 2 leaves the
+// counter running (factory IWDG_STOP); see powerWatchdogInit.
+#if defined(SONGBIRD_IWDG)
+static IWDG_HandleTypeDef s_iwdg;
+static bool s_watchdogStarted = false;
+#endif
 
 // =============================================================================
 // Initialization
@@ -179,15 +191,88 @@ bool powerCheckAndHandleBootLoop(void) {
     while (millis() - start < holdMs) {
         // Blink built-in LED slowly to indicate hold
         ledState = !ledState;
-        digitalWrite(LED_PIN, ledState ? HIGH : LOW);
+        digitalWrite(LED_PIN, ledState ? LED_ON_LEVEL : LED_OFF_LEVEL);
         delay(500);
     }
 
-    digitalWrite(LED_PIN, LOW);
+    digitalWrite(LED_PIN, LED_OFF_LEVEL);
 
     DEBUG_SERIAL.println("[Power] Boot-loop hold complete. Resuming boot.");
     return true;
 }
+
+// =============================================================================
+// Independent Watchdog (IWDG)
+// =============================================================================
+
+#if defined(SONGBIRD_IWDG)
+
+void powerWatchdogInit(void) {
+    // Nominal programming assumes a 32 kHz LSI. The STM32L433 datasheet
+    // rates that oscillator at ±5%, so the fast end expires sooner. The
+    // reload itself is unchanged: one Notecard segment still fits under
+    // that shorter window (see SongbirdWatchdogBudget.h).
+    // Rev A (STM32U5): factory FLASH_OPTR IWDG_STOP = 1 means the counter
+    // keeps running in Stop 2. That is the behavior we want. Do not program
+    // the option byte. If a board has it cleared, the counter would freeze
+    // for every Stop 2 slice and a hung idle would not reset, so do not arm.
+    #if defined(SONGBIRD_REVA) && defined(FLASH_OPTR_IWDG_STOP)
+    if ((FLASH->OPTR & FLASH_OPTR_IWDG_STOP) == 0U) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[Power] FLASH_OPTR IWDG_STOP is clear; IWDG not armed");
+        #endif
+        return;
+    }
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.println("[Power] FLASH_OPTR IWDG_STOP=1 (runs in Stop)");
+    #endif
+    #endif
+
+    uint32_t reload = iwdgReloadForTimeoutMs(WATCHDOG_TIMEOUT_MS);
+
+    s_iwdg.Instance       = IWDG;
+    s_iwdg.Init.Prescaler = IWDG_PRESCALER_256;
+    s_iwdg.Init.Reload    = reload;
+    s_iwdg.Init.Window    = IWDG_WINDOW_DISABLE;   // No lower window — refresh any time
+    // STM32U5 adds an early-wakeup field the L4 init struct does not have.
+    // 0 disables it. Leaving it unset would still be 0, but the U5 assert
+    // in HAL_IWDG_Init checks the value explicitly.
+    #if defined(IWDG_EWI_DISABLE)
+    s_iwdg.Init.EWI       = IWDG_EWI_DISABLE;
+    #endif
+
+    if (HAL_IWDG_Init(&s_iwdg) != HAL_OK) {
+        // If the watchdog can't start, continue without it rather than hang —
+        // the device is still functional, just without hang-recovery.
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.println("[Power] WARNING: IWDG init failed");
+        #endif
+        return;
+    }
+
+    s_watchdogStarted = true;
+
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.print("[Power] IWDG started (~");
+    DEBUG_SERIAL.print(WATCHDOG_TIMEOUT_MS / 1000);
+    DEBUG_SERIAL.println("s timeout)");
+    #endif
+}
+
+void powerWatchdogRefresh(void) {
+    if (!s_watchdogStarted) {
+        return;
+    }
+    HAL_IWDG_Refresh(&s_iwdg);
+}
+
+#else
+
+void powerWatchdogInit(void) {}
+
+void powerWatchdogRefresh(void) {}
+
+#endif
 
 // =============================================================================
 // PVD Interrupt Handler
@@ -210,4 +295,16 @@ extern "C" void PVD_PVM_IRQHandler(void) {
  */
 extern "C" void HAL_PWR_PVDCallback(void) {
     g_pvdShutdownRequested = true;
+}
+
+bool powerIsVddBelowPvd(void) {
+    // PVDO is 1 when VDD is below the selected PVD level (~2.9 V).
+    #if defined(PWR_SVMSR_PVDO)
+    // STM32U5 (Rev A): the flag lives in the supply voltage monitoring
+    // status register.
+    return (PWR->SVMSR & PWR_SVMSR_PVDO) != 0U;
+    #else
+    // STM32L4 (Cygnet): PWR_SR2.
+    return (PWR->SR2 & PWR_SR2_PVDO) != 0U;
+    #endif
 }

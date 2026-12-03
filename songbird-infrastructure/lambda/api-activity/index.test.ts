@@ -82,6 +82,33 @@ function setupDdbMock(data: {
 }
 
 describe('Activity Feed API Lambda', () => {
+  describe('logging', () => {
+    it('does not log the Cognito bearer JWT', async () => {
+      const jwt = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.super-secret-payload.sig';
+      const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const event = makeEvent({
+          headers: { Authorization: `Bearer ${jwt}` },
+          httpMethod: 'OPTIONS',
+          path: '/activity',
+          requestContext: { http: { method: 'OPTIONS', path: '/activity' } } as any,
+        });
+
+        const result = await handler(event);
+
+        expect(result.statusCode).toBe(200);
+        const logged = spy.mock.calls.map((args) => args.map((a) => String(a)).join(' ')).join('\n');
+        expect(logged).not.toContain(jwt);
+        expect(logged).not.toContain('super-secret-payload');
+        expect(logged).toContain('[REDACTED]');
+        expect(logged).toContain('/activity');
+        expect(logged).toContain('OPTIONS');
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
   describe('OPTIONS', () => {
     it('returns 200 for OPTIONS request', async () => {
       const event = makeEvent({

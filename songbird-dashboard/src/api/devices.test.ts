@@ -23,9 +23,9 @@ describe('getDevices', () => {
     expect(apiGet).toHaveBeenCalledWith('/v1/devices', undefined);
   });
 
-  it('calls apiGet with fleet_uid param when fleetUid provided', async () => {
-    await getDevices('fleet-123');
-    expect(apiGet).toHaveBeenCalledWith('/v1/devices', { fleet_uid: 'fleet-123' });
+  it('calls apiGet with the fleet param the devices API reads', async () => {
+    await getDevices('fleet:abc123');
+    expect(apiGet).toHaveBeenCalledWith('/v1/devices', { fleet: 'fleet:abc123' });
   });
 });
 

@@ -3,7 +3,7 @@ import Map, { Marker, Popup, NavigationControl } from 'react-map-gl';
 import type { MapRef } from 'react-map-gl';
 import { MapPin, Calendar, Hash } from 'lucide-react';
 import { MAP_STYLES, DEFAULT_MAP_CENTER } from '@/config/mapConfig';
-import { usePreferences } from '@/contexts/PreferencesContext';
+import { usePreferences } from '@/contexts/usePreferences';
 import { formatDateTime } from '@/utils/formatters';
 import type { VisitedCity } from '@/types';
 import 'mapbox-gl/dist/mapbox-gl.css';
