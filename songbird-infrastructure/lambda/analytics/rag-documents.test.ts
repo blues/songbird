@@ -96,8 +96,31 @@ describe('analytics/rag-documents handler', () => {
       queryStringParameters: { doc_type: 'example' },
     }));
 
-    const sql = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input.sql!;
-    expect(sql).toMatch(/WHERE doc_type = 'example'/);
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toMatch(/WHERE doc_type = :doc_type/);
+    expect(input.sql).not.toContain("'example'");
+    expect(input.parameters).toEqual([
+      { name: 'doc_type', value: { stringValue: 'example' } },
+    ]);
+  });
+
+  it('GET keeps a quoted doc_type in a parameter', async () => {
+    rdsMock.on(ExecuteStatementCommand).resolves({
+      columnMetadata: [{ name: 'id' }],
+      records: [],
+    });
+    const docType = "example' OR '1'='1";
+
+    await handler(makeEvent({
+      queryStringParameters: { doc_type: docType },
+    }));
+
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).not.toContain(docType);
+    expect(input.sql).not.toContain("''");
+    expect(input.parameters).toEqual([
+      { name: 'doc_type', value: { stringValue: docType } },
+    ]);
   });
 
   it('GET returns empty list when no documents', async () => {
@@ -136,8 +159,47 @@ describe('analytics/rag-documents handler', () => {
     const body = JSON.parse(result.body);
     expect(body.document.doc_type).toBe('example');
 
-    const sql = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input.sql!;
-    expect(sql).toMatch(/INSERT INTO analytics\.rag_documents/);
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toMatch(/INSERT INTO analytics\.rag_documents/);
+    expect(input.sql).toContain('CAST(:embedding AS vector)');
+    expect(input.sql).toContain('CAST(:metadata AS jsonb)');
+    expect(input.sql).not.toContain('content here');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'doc_type', value: { stringValue: 'example' } },
+      { name: 'title', value: { stringValue: 'Test doc' } },
+      { name: 'content', value: { stringValue: 'content here' } },
+    ]));
+  });
+
+  it('POST keeps quotes and document text out of the statement', async () => {
+    rdsMock.on(ExecuteStatementCommand).resolves({
+      columnMetadata: [{ name: 'id' }],
+      records: [[{ stringValue: DOC_UUID }]],
+    });
+    const content = "O'Reilly note: victim-serial-SN-999 secret-rag";
+
+    const result = await handler(makeEvent({
+      httpMethod: 'POST',
+      requestContext: { http: { method: 'POST', path: '/analytics/rag-documents' } },
+      body: JSON.stringify({
+        doc_type: 'domain',
+        title: "O'Reilly",
+        content,
+        metadata: { note: "it's fine" },
+      }),
+    }));
+
+    expect(result.statusCode).toBe(201);
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).not.toContain("O'Reilly");
+    expect(input.sql).not.toContain('victim-serial-SN-999');
+    expect(input.sql).not.toContain('::vector');
+    expect(input.sql).not.toContain('::jsonb');
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'title', value: { stringValue: "O'Reilly" } },
+      { name: 'content', value: { stringValue: content } },
+      { name: 'metadata', value: { stringValue: '{"note":"it\'s fine"}' } },
+    ]));
   });
 
   it('POST returns 400 when doc_type is missing', async () => {
@@ -189,6 +251,15 @@ describe('analytics/rag-documents handler', () => {
 
     expect(result.statusCode).toBe(200);
     expect(JSON.parse(result.body)).toEqual({ id: DOC_UUID, pinned: true });
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toContain('pinned = :pinned');
+    expect(input.sql).toContain('CAST(:id AS uuid)');
+    expect(input.sql).not.toContain('TRUE');
+    expect(input.sql).not.toContain(DOC_UUID);
+    expect(input.parameters).toEqual([
+      { name: 'pinned', value: { booleanValue: true } },
+      { name: 'id', value: { stringValue: DOC_UUID } },
+    ]);
   });
 
   it('PATCH returns 404 when document not found', async () => {
@@ -230,8 +301,17 @@ describe('analytics/rag-documents handler', () => {
 
     expect(result.statusCode).toBe(200);
     expect(embedText).toHaveBeenCalled();
-    const sql = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input.sql!;
-    expect(sql).toMatch(/UPDATE analytics\.rag_documents/);
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toMatch(/UPDATE analytics\.rag_documents/);
+    expect(input.sql).toContain('CAST(:embedding AS vector)');
+    expect(input.sql).toContain('CAST(:id AS uuid)');
+    expect(input.sql).not.toContain('new content');
+    expect(input.sql).not.toContain(DOC_UUID);
+    expect(input.parameters).toEqual(expect.arrayContaining([
+      { name: 'content', value: { stringValue: 'new content' } },
+      { name: 'title', value: { stringValue: 'Updated' } },
+      { name: 'id', value: { stringValue: DOC_UUID } },
+    ]));
   });
 
   it('PUT returns 400 when content is missing', async () => {
@@ -259,6 +339,12 @@ describe('analytics/rag-documents handler', () => {
 
     expect(result.statusCode).toBe(200);
     expect(JSON.parse(result.body).message).toBe('Document deleted');
+    const input = rdsMock.commandCalls(ExecuteStatementCommand)[0].args[0].input;
+    expect(input.sql).toBe('DELETE FROM analytics.rag_documents WHERE id = CAST(:id AS uuid)');
+    expect(input.sql).not.toContain(DOC_UUID);
+    expect(input.parameters).toEqual([
+      { name: 'id', value: { stringValue: DOC_UUID } },
+    ]);
   });
 
   it('DELETE returns 404 when document not found', async () => {

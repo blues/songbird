@@ -57,6 +57,11 @@ songbird-dashboard/*.local
 songbird-dashboard/public/config.json
 !songbird-dashboard/public/config.json.example
 
+# Playwright
+songbird-dashboard/playwright-report/
+songbird-dashboard/test-results/
+songbird-dashboard/blob-report/
+
 # =============================================================================
 # Environment and Secrets
 # =============================================================================
@@ -101,3 +106,6 @@ out/
 # package-lock.json
 # yarn.lock
 songbird-infrastructure/dist/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/

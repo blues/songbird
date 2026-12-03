@@ -13,6 +13,7 @@ import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient, GetCommand, PutCommand, QueryCommand } from '@aws-sdk/lib-dynamodb';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import type { APIGatewayProxyEventV2WithJWTAuthorizer, APIGatewayProxyResultV2 } from 'aws-lambda';
+import { safeStringify } from '../shared/utils';
 
 const client = new DynamoDBClient({});
 const docClient = DynamoDBDocumentClient.from(client);
@@ -156,7 +157,7 @@ async function pushToNotehub(fleetUid: string, config: FleetDefaults): Promise<{
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error('Notehub API error:', response.status, errorText);
+      console.error('Notehub API error:', response.status, safeStringify(errorText));
       return { success: false, error: `Notehub API error: ${response.status}` };
     }
 
@@ -208,7 +209,7 @@ function validateFleetDefaults(config: Record<string, unknown>): { valid: boolea
 }
 
 export async function handler(event: APIGatewayProxyEventV2WithJWTAuthorizer): Promise<APIGatewayProxyResultV2> {
-  console.log('Event:', JSON.stringify(event, null, 2));
+  console.log('Event:', safeStringify(event, 2));
 
   const method = event.requestContext.http.method;
   const path = event.rawPath;
