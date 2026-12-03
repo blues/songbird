@@ -109,13 +109,28 @@ interface CommandRowProps {
   canDelete: boolean;
 }
 
+function deviceOptionValue(device: Device): string | null {
+  return device.device_uid || device.serial_number || null;
+}
+
+function deviceOptionLabel(device: Device): string {
+  if (device.name) return device.name;
+  if (device.serial_number) return device.serial_number;
+  if (device.device_uid) return device.device_uid.slice(0, 12);
+  return 'Unknown device';
+}
+
 function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete, isDeleting, canDelete }: CommandRowProps) {
+  const uidLabel = command.device_uid
+    ? `${command.device_uid.slice(0, 12)}...`
+    : 'Unknown device';
+
   return (
     <TableRow>
       <TableCell>
         <div className="flex items-center gap-2">
-          {commandTypeIcons[command.cmd]}
-          <span className="font-medium">{commandTypeLabels[command.cmd] || command.cmd}</span>
+          {command.cmd ? commandTypeIcons[command.cmd] : null}
+          <span className="font-medium">{(command.cmd && commandTypeLabels[command.cmd]) || command.cmd || 'Unknown'}</span>
         </div>
       </TableCell>
       <TableCell>
@@ -128,7 +143,7 @@ function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete
           </button>
         ) : (
           <span className="text-muted-foreground">
-            {deviceName || command.device_uid.substring(0, 12)}...
+            {deviceName || uidLabel}
           </span>
         )}
       </TableCell>
@@ -139,11 +154,7 @@ function CommandRow({ command, deviceName, serialNumber, onDeviceClick, onDelete
         {command.ack_message || '-'}
       </TableCell>
       <TableCell className="text-muted-foreground">
-        {formatRelativeTime(
-          typeof command.created_at === 'number'
-            ? new Date(command.created_at)
-            : command.created_at
-        )}
+        {formatRelativeTime(command.created_at)}
       </TableCell>
       <TableCell>
         {canDelete && (
@@ -188,8 +199,15 @@ export function Commands() {
   const melodyMutation = useSendPlayMelody();
   const deleteMutation = useDeleteCommand();
 
-  const devices = devicesData?.devices || [];
-  const commands = commandsData?.commands || [];
+  const devices = (Array.isArray(devicesData?.devices) ? devicesData.devices : []).filter(
+    (device): device is Device => device != null
+  );
+  // Ack-only rows (and other partial records) must not be assumed to be a
+  // dense array of fully populated commands. A single bad element used to
+  // throw during render and blank the app.
+  const commands = (Array.isArray(commandsData?.commands) ? commandsData.commands : []).filter(
+    (command): command is Command => command != null
+  );
 
   // Create maps for device names and serial numbers
   // deviceNameMap: shows device name if set, otherwise serial number
@@ -197,6 +215,7 @@ export function Commands() {
   const deviceNameMap = new Map<string, string>();
   const deviceSerialMap = new Map<string, string>();
   devices.forEach((d: Device) => {
+    if (!d.device_uid) return;
     // Prefer showing name, fall back to serial_number
     deviceNameMap.set(d.device_uid, d.name || d.serial_number);
     if (d.serial_number) {
@@ -328,11 +347,15 @@ export function Commands() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">All Devices ({devices.length})</SelectItem>
-                    {devices.map((device: Device) => (
-                      <SelectItem key={device.device_uid} value={device.device_uid}>
-                        {device.name || device.serial_number || device.device_uid.substring(0, 12)}
-                      </SelectItem>
-                    ))}
+                    {devices.map((device: Device) => {
+                      const value = deviceOptionValue(device);
+                      if (!value) return null;
+                      return (
+                        <SelectItem key={value} value={value}>
+                          {deviceOptionLabel(device)}
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
               </div>
@@ -415,11 +438,15 @@ export function Commands() {
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Devices</SelectItem>
-                {devices.map((device: Device) => (
-                  <SelectItem key={device.device_uid} value={device.device_uid}>
-                    {device.name || device.serial_number || device.device_uid.substring(0, 12)}
-                  </SelectItem>
-                ))}
+                {devices.map((device: Device) => {
+                  const value = deviceOptionValue(device);
+                  if (!value) return null;
+                  return (
+                    <SelectItem key={`filter-${value}`} value={value}>
+                      {deviceOptionLabel(device)}
+                    </SelectItem>
+                  );
+                })}
               </SelectContent>
             </Select>
           </div>
