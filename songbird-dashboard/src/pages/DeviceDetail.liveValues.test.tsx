@@ -58,8 +58,24 @@ const state = vi.hoisted(() => {
     telemetryFor(hours: number) {
       return hours >= 168 ? week : recent;
     },
+    telemetryCalls: [] as { hours: number; enabled: boolean }[],
+    locationCalls: [] as { hours: number; enabled: boolean }[],
+    powerCalls: [] as { hours: number; enabled: boolean }[],
+    locationFullCalls: [] as { hours: number; enabled: boolean }[],
   };
 });
+
+function recordRange(
+  calls: { hours: number; enabled: boolean }[],
+  hours: number,
+  options?: { enabled?: boolean },
+) {
+  calls.push({ hours, enabled: options?.enabled !== false });
+}
+
+function enabledHours(calls: { hours: number; enabled: boolean }[]) {
+  return calls.filter((call) => call.enabled).map((call) => call.hours);
+}
 
 vi.mock('@/contexts/usePreferences', () => ({
   usePreferences: () => ({
@@ -76,19 +92,32 @@ vi.mock('@/hooks/useDevices', () => ({
 }));
 
 vi.mock('@/hooks/useTelemetry', () => ({
-  useTelemetry: (_serial: string, hours: number) => ({
-    data: { telemetry: state.telemetryFor(hours) },
-    isLoading: false,
-  }),
-  useLocationHistory: () => ({ data: { locations: [] }, isLoading: false }),
-  usePowerHistory: () => ({ data: { power: [] }, isLoading: false }),
+  useTelemetry: (_serial: string, hours: number, _limit?: number, options?: { enabled?: boolean }) => {
+    const enabled = options?.enabled !== false;
+    recordRange(state.telemetryCalls, hours, options);
+    return {
+      data: { telemetry: enabled ? state.telemetryFor(hours) : [] },
+      isLoading: false,
+    };
+  },
+  useLocationHistory: (_serial: string, hours: number, options?: { enabled?: boolean }) => {
+    recordRange(state.locationCalls, hours, options);
+    return { data: { locations: [] }, isLoading: false };
+  },
+  usePowerHistory: (_serial: string, hours: number, _limit?: number, options?: { enabled?: boolean }) => {
+    recordRange(state.powerCalls, hours, options);
+    return { data: { power: [] }, isLoading: false };
+  },
   useHealthHistory: () => ({ data: { health: [] }, isLoading: false }),
 }));
 
 vi.mock('@/hooks/useJourneys', () => ({
   useJourneys: () => ({ data: { journeys: [] }, isLoading: false }),
   useJourneyDetail: () => ({ data: undefined, isLoading: false }),
-  useLocationHistoryFull: () => ({ data: { locations: [] }, isLoading: false }),
+  useLocationHistoryFull: (_serial: string, hours: number, _source?: string, options?: { enabled?: boolean }) => {
+    recordRange(state.locationFullCalls, hours, options);
+    return { data: { locations: [] }, isLoading: false };
+  },
   useLatestJourney: () => ({ data: undefined }),
   useMapMatch: () => ({ mutate: vi.fn(), isPending: false }),
   useDeleteJourney: () => ({ mutate: vi.fn(), isPending: false }),
@@ -166,6 +195,10 @@ beforeEach(() => {
   state.device.humidity = 55.5;
   state.device.pressure = 1013;
   state.device.voltage = 3.96;
+  state.telemetryCalls = [];
+  state.locationCalls = [];
+  state.powerCalls = [];
+  state.locationFullCalls = [];
 });
 
 describe('DeviceDetail live stat cards', () => {
@@ -202,16 +235,31 @@ describe('DeviceDetail live stat cards', () => {
     expect(cardValue('Temperature')).toBe('81.4°F');
     expect(cardValue('Temperature')).not.toBe('70.0°F');
   });
+
+  it('converts the device Celsius reading with the user preference', () => {
+    state.preferences.temp_unit = 'celsius';
+
+    render(page());
+
+    // 84.1°F stored as Celsius on the device, shown without a second conversion.
+    expect(cardValue('Temperature')).toBe('28.9°C');
+  });
 });
 
 describe('DeviceDetail default chart range', () => {
-  it('opens on the saved preference after the profile finishes loading', async () => {
+  it('waits for the profile and does not fetch the 24h placeholder first', async () => {
     // While the profile loads, the context still publishes the 24h placeholder.
     state.preferencesLoading = true;
     state.preferences.default_time_range = '24';
     const view = render(page());
 
-    expect(screen.getByRole('tab', { name: '24h' })).toHaveAttribute('data-state', 'active');
+    expect(screen.getByRole('tab', { name: '24h' })).toHaveAttribute('data-state', 'inactive');
+    expect(screen.getByRole('tab', { name: '4h' })).toHaveAttribute('data-state', 'inactive');
+    expect(screen.getByText('Loading chart...')).toBeInTheDocument();
+    expect(enabledHours(state.telemetryCalls)).toEqual([]);
+    expect(enabledHours(state.locationCalls)).toEqual([]);
+    expect(enabledHours(state.powerCalls)).toEqual([]);
+    expect(enabledHours(state.locationFullCalls)).toEqual([]);
 
     state.preferencesLoading = false;
     state.preferences.default_time_range = '4';
@@ -220,6 +268,17 @@ describe('DeviceDetail default chart range', () => {
     await waitFor(() => {
       expect(screen.getByRole('tab', { name: '4h' })).toHaveAttribute('data-state', 'active');
     });
+    expect(screen.getByRole('tab', { name: '24h' })).toHaveAttribute('data-state', 'inactive');
+    for (const calls of [
+      state.telemetryCalls,
+      state.locationCalls,
+      state.powerCalls,
+      state.locationFullCalls,
+    ]) {
+      const hours = enabledHours(calls);
+      expect(hours.length).toBeGreaterThan(0);
+      expect(hours.every((value) => value === 4)).toBe(true);
+    }
   });
 
   it('opens on a saved preference that is already loaded', () => {
@@ -256,5 +315,27 @@ describe('DeviceDetail default chart range', () => {
       expect(screen.getByRole('tab', { name: '7d' })).toHaveAttribute('data-state', 'active');
     });
     expect(screen.getByRole('tab', { name: '4h' })).toHaveAttribute('data-state', 'inactive');
+    expect(enabledHours(state.telemetryCalls)).not.toContain(4);
+    expect(enabledHours(state.telemetryCalls)).toContain(168);
+  });
+
+  it('keeps a manual range when the saved preference changes after load', async () => {
+    state.preferencesLoading = false;
+    state.preferences.default_time_range = '4';
+    const view = render(page());
+
+    expect(screen.getByRole('tab', { name: '4h' })).toHaveAttribute('data-state', 'active');
+
+    selectRange('7d');
+    expect(screen.getByRole('tab', { name: '7d' })).toHaveAttribute('data-state', 'active');
+
+    state.preferences.default_time_range = '1';
+    view.rerender(page());
+
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: '7d' })).toHaveAttribute('data-state', 'active');
+    });
+    expect(screen.getByRole('tab', { name: '1h' })).toHaveAttribute('data-state', 'inactive');
+    expect(enabledHours(state.telemetryCalls)).not.toContain(1);
   });
 });

@@ -175,13 +175,16 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
   // Apply the saved range once the profile is available. A range already in
   // state was chosen on this page (or applied from a loaded preference) and
-  // must not be replaced when preferences finish loading.
+  // must not be replaced when preferences finish loading or change later.
   useEffect(() => {
     if (preferencesLoading || timeRange !== null) return;
     setTimeRange(chartRangeHours(preferences.default_time_range));
   }, [preferencesLoading, preferences.default_time_range, timeRange]);
 
-  // Use 24h as fallback until preferences are loaded
+  // Stay unset until the profile has loaded or the user picks a range. Falling
+  // through to 24h here would fetch that window and highlight its tab, then
+  // replace both when the saved range arrives.
+  const chartRangeReady = timeRange !== null;
   const effectiveTimeRange = timeRange ?? 24;
 
   const serial = serialNumber ?? '';
@@ -243,18 +246,22 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
 
+  // Range-scoped reads stay idle until the chart range is real. Health is
+  // always at least 7 days, so the placeholder 24h does not change its query.
+  const ranged = { enabled: dependent.enabled && chartRangeReady };
+
   const { data: telemetryData, isLoading: telemetryLoading } = useTelemetry(
     serial,
     dataTimeRange,
     telemetryLimit,
-    dependent,
+    ranged,
   );
-  const { data: locationData } = useLocationHistory(serial, dataTimeRange, dependent);
+  const { data: locationData } = useLocationHistory(serial, dataTimeRange, ranged);
   // Use higher limit when viewing journeys or longer time ranges to ensure we get all data
   const powerLimit = (locationTab === 'journeys' && selectedJourneyId)
     ? 10000
     : dataTimeRange >= 168 ? 10000 : dataTimeRange >= 24 ? 2000 : 1000;
-  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serial, dataTimeRange, powerLimit, dependent);
+  const { data: powerData, isLoading: powerLoading } = usePowerHistory(serial, dataTimeRange, powerLimit, ranged);
   const { data: healthData, isLoading: healthLoading } = useHealthHistory(serial, Math.max(dataTimeRange, 168), dependent); // At least 7 days for health
   const { data: commandsData } = useCommands(serial, dependent);
   const { data: alertsData } = useDeviceAlerts(serial, dependent);
@@ -272,7 +279,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
   // Journey and location history hooks
   const { data: journeyDetailData, isLoading: journeyDetailLoading } = useJourneyDetail(serial, selectedJourneyId, dependent);
-  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serial, dataTimeRange, undefined, dependent);
+  const { data: locationHistoryData, isLoading: locationHistoryLoading } = useLocationHistoryFull(serial, dataTimeRange, undefined, ranged);
   const { data: latestJourney } = useLatestJourney(serial, dependent);
   const mapMatchMutation = useMapMatch(serialNumber!, selectedJourneyId);
   const deleteJourneyMutation = useDeleteJourney();
@@ -717,7 +724,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
                   </TabsList>
                 </Tabs>
                 {!isViewingJourney && (
-                  <Tabs value={String(effectiveTimeRange)} onValueChange={(v) => setTimeRange(Number(v))} className="w-full sm:w-auto">
+                  <Tabs value={chartRangeReady ? String(timeRange) : ''} onValueChange={(v) => setTimeRange(Number(v))} className="w-full sm:w-auto">
                     <TabsList className="grid grid-cols-4 w-full sm:w-auto sm:inline-flex">
                       <TabsTrigger value="1" className="text-xs sm:text-sm px-1.5 sm:px-3">1h</TabsTrigger>
                       <TabsTrigger value="4" className="text-xs sm:text-sm px-1.5 sm:px-3">4h</TabsTrigger>
@@ -731,7 +738,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
             <CardContent>
               {chartTab === 'telemetry' && (
                 <>
-                  {telemetryLoading ? (
+                  {telemetryLoading || !chartRangeReady ? (
                     <div className="h-[300px] flex items-center justify-center">
                       <span className="text-muted-foreground">Loading chart...</span>
                     </div>
@@ -756,7 +763,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
               )}
               {chartTab === 'power' && (
                 <>
-                  {powerLoading ? (
+                  {powerLoading || !chartRangeReady ? (
                     <div className="h-[300px] flex items-center justify-center">
                       <span className="text-muted-foreground">Loading chart...</span>
                     </div>
