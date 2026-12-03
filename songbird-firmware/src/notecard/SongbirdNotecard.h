@@ -461,17 +461,6 @@ void notecardEnterSleep(void);
 void notecardGetWakeReason(bool* timer, bool* motion, bool* command);
 
 /**
- * @brief Retrieve payload saved before sleep
- *
- * Caller must hold I2C mutex.
- *
- * @param buffer Buffer to store payload
- * @param bufferSize Size of buffer
- * @return Actual size of payload, or 0 if none
- */
-size_t notecardGetSleepPayload(uint8_t* buffer, size_t bufferSize);
-
-/**
  * @brief Read the Notecard clock (card.time)
  *
  * Caller must hold I2C mutex.
@@ -493,14 +482,30 @@ bool notecardGetEpoch(uint32_t* epochOut);
 bool notecardSaveLockRecord(const uint8_t* data, size_t len);
 
 /**
+ * Result of reading the single lock.dbx note.
+ * ABSENT is {note-noexist} or {notefile-noexist}: a normal cold boot.
+ * IO_ERROR is rsp == NULL, the Notecard not up yet, or any other note.get
+ * error, and is retried once.
+ */
+typedef enum {
+    NOTECARD_LOCK_LOAD_OK = 0,
+    NOTECARD_LOCK_LOAD_ABSENT,
+    NOTECARD_LOCK_LOAD_IO_ERROR
+} NotecardLockLoadStatus;
+
+/**
  * @brief Read the lock.dbx note into buffer
  *
  * Copies at most bufferSize decoded bytes. Does not delete the note.
- * Caller must hold I2C mutex.
+ * Once the scheduler is running the caller must hold the I2C mutex.
+ * setup() calls this before the scheduler starts, when no other task can
+ * use the bus.
  *
- * @return Decoded byte count, or 0 if there is no usable note
+ * On OK, *outLen is the decoded size (0 if the body was empty or not hex).
+ * On ABSENT or IO_ERROR, *outLen is 0.
  */
-size_t notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize);
+NotecardLockLoadStatus notecardLoadLockRecord(uint8_t* buffer, size_t bufferSize,
+                                               size_t* outLen);
 
 // =============================================================================
 // Error Handling

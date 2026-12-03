@@ -182,6 +182,184 @@ void test_cleared_lock_not_restored(void) {
     TEST_ASSERT_EQUAL_UINT8(MODE_STORAGE, out.preDemoMode);
 }
 
+static LockRestoreAction decide(const uint8_t* payload, size_t len,
+                                uint32_t nowEpoch, LockPersistRecord* out) {
+    return lockPersistDecideRestore(false, true, payload, len, nowEpoch,
+                                    LOCK_PERSIST_MAX_AGE_SEC,
+                                    LOCK_PERSIST_MAX_FUTURE_SEC, out);
+}
+
+void test_env_fetch_keeps_locked_mode(void) {
+    // Boot env fetch builds a config from envInitDefaults(), so the env
+    // result is DEMO when the locked device ignores the env mode var.
+    // The mode that is applied must stay the one in state.
+    TEST_ASSERT_EQUAL_UINT8(MODE_TRANSIT,
+                            lockPersistModeAfterEnv(MODE_TRANSIT, MODE_DEMO, true, false));
+    TEST_ASSERT_EQUAL_UINT8(MODE_DEMO,
+                            lockPersistModeAfterEnv(MODE_DEMO, MODE_STORAGE, false, true));
+    TEST_ASSERT_EQUAL_UINT8(MODE_TRANSIT,
+                            lockPersistModeAfterEnv(MODE_TRANSIT, MODE_DEMO, true, true));
+
+    // Unlocked: the env result wins, including that DEMO default.
+    TEST_ASSERT_EQUAL_UINT8(MODE_STORAGE,
+                            lockPersistModeAfterEnv(MODE_TRANSIT, MODE_STORAGE, false, false));
+    TEST_ASSERT_EQUAL_UINT8(MODE_DEMO,
+                            lockPersistModeAfterEnv(MODE_TRANSIT, MODE_DEMO, false, false));
+}
+
+void test_restore_applies_fresh_lock(void) {
+    LockPersistRecord rec = sampleRecord();
+    rec.savedAtEpoch = 1700000000ul;
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0, sizeof(out));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_APPLY,
+                          decide(buf, n, rec.savedAtEpoch + 60u, &out));
+    TEST_ASSERT_EQUAL_UINT8(1, out.transitLocked);
+    TEST_ASSERT_EQUAL_UINT8(MODE_TRANSIT, out.mode);
+    TEST_ASSERT_EQUAL_UINT8(MODE_STORAGE, out.preTransitMode);
+}
+
+void test_restore_stale_or_timeless_overwrites(void) {
+    LockPersistRecord rec = sampleRecord();
+    rec.savedAtEpoch = 1700000000ul;
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0xA5, sizeof(out));
+    uint32_t staleNow = rec.savedAtEpoch + LOCK_PERSIST_MAX_AGE_SEC + 1u;
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_OVERWRITE,
+                          decide(buf, n, staleNow, &out));
+    // Rejected copies do not apply the old lock.
+    TEST_ASSERT_EQUAL_UINT8(0xA5, out.transitLocked);
+
+    // card.time succeeded and reported 0. The record is locked, so it is
+    // replaced. A failed card.time request is not this case.
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_OVERWRITE,
+                          decide(buf, n, 0, &out));
+}
+
+void test_clock_read_failure_does_not_overwrite_lock(void) {
+    LockPersistRecord rec = sampleRecord();
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0xA5, sizeof(out));
+    // ioError is what stateRestore passes when notecardGetEpoch() returns
+    // false. nowEpoch 0 must not be treated as a successful zero clock.
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_IO_ERROR,
+                          lockPersistDecideRestore(true, true, buf, n, 0,
+                                                   LOCK_PERSIST_MAX_AGE_SEC,
+                                                   LOCK_PERSIST_MAX_FUTURE_SEC,
+                                                   &out));
+    TEST_ASSERT_EQUAL_UINT8(0xA5, out.transitLocked);
+}
+
+void test_cleared_record_kept_when_clock_is_zero(void) {
+    LockPersistRecord rec = sampleRecord();
+    rec.transitLocked = 0;
+    rec.demoLocked = 0;
+    rec.mode = MODE_DEMO;
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+
+    LockPersistRecord out;
+    memset(&out, 0xA5, sizeof(out));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP, decide(buf, n, 0, &out));
+    TEST_ASSERT_EQUAL_UINT8(0xA5, out.mode);
+
+    // A stale cleared record is also left in place.
+    uint32_t staleNow = rec.savedAtEpoch + LOCK_PERSIST_MAX_AGE_SEC + 1u;
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP, decide(buf, n, staleNow, &out));
+}
+
+void test_restore_future_stamp_rejected(void) {
+    LockPersistRecord rec = sampleRecord();
+    rec.savedAtEpoch = 1700000000ul + LOCK_PERSIST_MAX_FUTURE_SEC;
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+    uint32_t now = 1700000000ul;
+
+    // Exactly one day ahead is still accepted.
+    TEST_ASSERT_FALSE(lockPersistIsFuture(rec.savedAtEpoch, now, LOCK_PERSIST_MAX_FUTURE_SEC));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_APPLY, decide(buf, n, now, NULL));
+
+    rec.savedAtEpoch = now + LOCK_PERSIST_MAX_FUTURE_SEC + 1u;
+    n = lockPersistEncode(buf, sizeof(buf), &rec);
+    TEST_ASSERT_TRUE(lockPersistIsFuture(rec.savedAtEpoch, now, LOCK_PERSIST_MAX_FUTURE_SEC));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_OVERWRITE, decide(buf, n, now, NULL));
+}
+
+void test_restore_io_error_and_missing_note(void) {
+    LockPersistRecord out;
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_IO_ERROR,
+                          lockPersistDecideRestore(true, false, NULL, 0, 100u,
+                                                   LOCK_PERSIST_MAX_AGE_SEC,
+                                                   LOCK_PERSIST_MAX_FUTURE_SEC, &out));
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP,
+                          lockPersistDecideRestore(false, false, NULL, 0, 100u,
+                                                   LOCK_PERSIST_MAX_AGE_SEC,
+                                                   LOCK_PERSIST_MAX_FUTURE_SEC, &out));
+
+    LockPersistRecord rec = sampleRecord();
+    uint8_t buf[sizeof(LockPersistRecord)];
+    size_t n = lockPersistEncode(buf, sizeof(buf), &rec);
+    buf[0] ^= 0xff;
+    TEST_ASSERT_EQUAL_INT(LOCK_RESTORE_REJECT_KEEP,
+                          decide(buf, n, rec.savedAtEpoch + 10u, &out));
+}
+
+void test_dirty_generation_tracks_changes(void) {
+    LockPersistDirtyState state;
+    lockPersistDirtyInit(&state);
+    TEST_ASSERT_FALSE(state.dirty);
+
+    lockPersistDirtyMark(&state);
+    TEST_ASSERT_TRUE(state.dirty);
+    uint32_t first = state.generation;
+
+    lockPersistDirtyMark(&state);
+    TEST_ASSERT_FALSE(lockPersistDirtyClear(&state, first));
+    TEST_ASSERT_TRUE(state.dirty);
+
+    TEST_ASSERT_TRUE(lockPersistDirtyClear(&state, state.generation));
+    TEST_ASSERT_FALSE(state.dirty);
+    TEST_ASSERT_FALSE(lockPersistDirtyClear(&state, state.generation));
+}
+
+void test_daily_refresh_while_lock_held(void) {
+    uint32_t saved = 500000ul;
+    uint32_t day = LOCK_PERSIST_REFRESH_SEC;
+    TEST_ASSERT_EQUAL_UINT32(LOCK_PERSIST_DAY_SEC, day);
+
+    TEST_ASSERT_FALSE(lockPersistRefreshDue(true, false, saved, saved + day - 1u, day));
+    TEST_ASSERT_TRUE(lockPersistRefreshDue(true, false, saved, saved + day, day));
+    TEST_ASSERT_TRUE(lockPersistRefreshDue(false, true, saved, saved + day + 10u, day));
+    // No lock: do not keep rewriting a cleared record.
+    TEST_ASSERT_FALSE(lockPersistRefreshDue(false, false, saved, saved + day + 10u, day));
+    TEST_ASSERT_FALSE(lockPersistRefreshDue(true, false, 0, saved + day, day));
+    TEST_ASSERT_FALSE(lockPersistRefreshDue(true, false, saved, 0, day));
+}
+
+void test_cleared_record_written_without_clock(void) {
+    uint32_t stamp = 99u;
+    TEST_ASSERT_TRUE(lockPersistStampForSave(false, false, 0, &stamp));
+    TEST_ASSERT_EQUAL_UINT32(0, stamp);
+
+    stamp = 99u;
+    TEST_ASSERT_FALSE(lockPersistStampForSave(true, false, 0, &stamp));
+    TEST_ASSERT_EQUAL_UINT32(99u, stamp);
+
+    TEST_ASSERT_TRUE(lockPersistStampForSave(true, false, 1700000000ul, &stamp));
+    TEST_ASSERT_EQUAL_UINT32(1700000000ul, stamp);
+    TEST_ASSERT_TRUE(lockPersistStampForSave(false, true, 42u, &stamp));
+    TEST_ASSERT_EQUAL_UINT32(42u, stamp);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -192,5 +370,15 @@ int main(int argc, char** argv) {
     RUN_TEST(test_wrong_version_rejected);
     RUN_TEST(test_truncated_payload_rejected);
     RUN_TEST(test_cleared_lock_not_restored);
+    RUN_TEST(test_env_fetch_keeps_locked_mode);
+    RUN_TEST(test_restore_applies_fresh_lock);
+    RUN_TEST(test_restore_stale_or_timeless_overwrites);
+    RUN_TEST(test_clock_read_failure_does_not_overwrite_lock);
+    RUN_TEST(test_cleared_record_kept_when_clock_is_zero);
+    RUN_TEST(test_restore_future_stamp_rejected);
+    RUN_TEST(test_restore_io_error_and_missing_note);
+    RUN_TEST(test_dirty_generation_tracks_changes);
+    RUN_TEST(test_daily_refresh_while_lock_held);
+    RUN_TEST(test_cleared_record_written_without_clock);
     return UNITY_END();
 }

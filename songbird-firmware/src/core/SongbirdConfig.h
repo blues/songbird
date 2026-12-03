@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.16"
+#define FIRMWARE_VERSION "1.7.17"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -357,12 +357,6 @@ typedef enum {
 
 // Main task loop interval
 #define MAIN_LOOP_INTERVAL_MS           100     // 100ms
-
-// A restored lock/mode record older than this (card.time epoch seconds) is
-// a cold boot. Override with -D LOCK_PERSIST_MAX_AGE_SEC=...
-#ifndef LOCK_PERSIST_MAX_AGE_SEC
-#define LOCK_PERSIST_MAX_AGE_SEC        (7UL * 24UL * 60UL * 60UL)
-#endif
 
 // Periodic health check interval (MainTask)
 #define HEALTH_CHECK_INTERVAL_MS        60000   // Health check every 1 minute

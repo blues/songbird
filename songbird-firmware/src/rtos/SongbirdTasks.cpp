@@ -15,6 +15,7 @@
 #include "SongbirdEnv.h"
 #include "SongbirdCommands.h"
 #include "SongbirdState.h"
+#include "SongbirdLockPersist.h"
 #include "SongbirdPower.h"
 #include "SongbirdVoltage.h"
 #include "SongbirdLiveness.h"
@@ -654,7 +655,10 @@ void MainTask(void* pvParameters) {
     // on every boot, including after DFU, IWDG, brownout, and PVD. GPS,
     // tracking, and voltage are configured inside notecardConfigure().
     if (stateLocksRestored()) {
-        s_currentConfig.mode = stateGetMode();
+        if (syncAcquireConfig(100)) {
+            s_currentConfig.mode = stateGetMode();
+            syncReleaseConfig();
+        }
     }
 
     // Check PVD flag before any long blocking operation — the flag may have been
@@ -663,6 +667,18 @@ void MainTask(void* pvParameters) {
     if (g_pvdShutdownRequested) { pvdSafeShutdown(); }
 
     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        // One retry before configure and before notecardWaitConnection, so a
+        // locked unit is not configured in the default demo mode first. A
+        // second I/O failure stays a cold boot and does not overwrite the note.
+        if (stateLockRestoreIoFailed()) {
+            stateRestore();
+        }
+        if (stateLocksRestored()) {
+            if (syncAcquireConfig(100)) {
+                s_currentConfig.mode = stateGetMode();
+                syncReleaseConfig();
+            }
+        }
         notecardConfigure(s_currentConfig.mode);
         notecardSetupTemplates();
         syncReleaseI2C();
@@ -697,12 +713,19 @@ void MainTask(void* pvParameters) {
         }
     }
 
-    // Fetch initial configuration from environment variables
+    // Fetch initial configuration from environment variables.
+    // newConfig starts at DEMO. While a lock is held, the mode stays the one
+    // in state; otherwise the env result (or that DEMO default) is applied.
     OperatingMode initialMode = s_currentConfig.mode;
     if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
         SongbirdConfig newConfig;
         envInitDefaults(&newConfig);
         if (envFetchConfig(&newConfig)) {
+            newConfig.mode = (OperatingMode)lockPersistModeAfterEnv(
+                (uint8_t)stateGetMode(),
+                (uint8_t)newConfig.mode,
+                stateIsTransitLocked(),
+                stateIsDemoLocked());
             if (syncAcquireConfig(100)) {
                 memcpy(&s_currentConfig, &newConfig, sizeof(SongbirdConfig));
                 syncReleaseConfig();
@@ -768,6 +791,11 @@ void MainTask(void* pvParameters) {
             // Apply new configuration
             if (syncAcquireConfig(100)) {
                 OperatingMode oldMode = s_currentConfig.mode;
+                newConfig.mode = (OperatingMode)lockPersistModeAfterEnv(
+                    (uint8_t)stateGetMode(),
+                    (uint8_t)newConfig.mode,
+                    stateIsTransitLocked(),
+                    stateIsDemoLocked());
                 memcpy(&s_currentConfig, &newConfig, sizeof(SongbirdConfig));
                 syncReleaseConfig();
 
@@ -1067,6 +1095,26 @@ void MainTask(void* pvParameters) {
                 s_lastLockPersistTry = persistNow;
                 if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
                     statePersistLocks();
+                    syncReleaseI2C();
+                }
+            }
+        }
+
+        // While a lock is held, rewrite the same note about once a day so
+        // its card.time stamp does not age out at 7 days.
+        if (stateIsTransitLocked() || stateIsDemoLocked()) {
+            static uint32_t s_lastRefreshCheck = 0;
+            uint32_t refreshNow = millis();
+            if ((uint32_t)(refreshNow - s_lastRefreshCheck) >= LOCK_PERSIST_REFRESH_CHECK_MS) {
+                s_lastRefreshCheck = refreshNow;
+                if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+                    uint32_t epoch = 0;
+                    if (notecardGetEpoch(&epoch)) {
+                        stateConsiderLockRefresh(epoch);
+                    }
+                    if (stateLockPersistPending()) {
+                        statePersistLocks();
+                    }
                     syncReleaseI2C();
                 }
             }

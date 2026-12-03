@@ -21,19 +21,14 @@
 
 // Magic number to validate state data
 #define STATE_MAGIC 0x534F4E47  // "SONG"
-// STATE_VERSION bumped from 4 → 5 because:
-//   - Added brownout detection fields (lastBootTimestamp, consecutiveBrownouts,
-//     lastShutdownReason) to replace reserved[] placeholder.
-//   - stateCalculateChecksum() now normalises padding before computing CRC,
-//     so checksums computed by older firmware are no longer valid.
-// These changes require a clean state reset on first boot after upgrade.
+// STATE_VERSION 5 added the brownout fields. The struct is RAM-only now;
+// lock and mode have their own versioned record.
 #define STATE_VERSION 5
 
 /**
- * @brief Persistent state structure
+ * @brief In-RAM device state
  *
- * This structure is saved to Notecard payload before sleep
- * and restored after wake to maintain continuity.
+ * Lock and mode are the only fields stored on the Notecard.
  */
 typedef struct {
     uint32_t magic;             // Magic number for validation
@@ -62,8 +57,6 @@ typedef struct {
     uint32_t lastBootTimestamp;     // millis() at boot start (used for boot-loop detection)
     uint8_t consecutiveBrownouts;   // Number of back-to-back brownout resets
     char lastShutdownReason[16];    // "pvd", "brownout", "normal", "unknown"
-
-    uint32_t checksum;          // CRC32 checksum
 } SongbirdState;
 
 // =============================================================================
@@ -123,6 +116,22 @@ bool statePersistLocks(void);
  * @brief True when lock or mode changed and the note has not been updated
  */
 bool stateLockPersistPending(void);
+
+/**
+ * @brief True when the last restore could not read the note (I/O, not "no note")
+ *
+ * MainTask retries stateRestore() once before notecardConfigure(). setup()
+ * may observe this before the scheduler is running.
+ */
+bool stateLockRestoreIoFailed(void);
+
+/**
+ * @brief If a held lock's stamp is old enough, mark the note dirty
+ *
+ * Rewrites the same record with a fresh card.time. nowEpoch is the mocked
+ * or live Notecard clock. No I2C inside this call.
+ */
+void stateConsiderLockRefresh(uint32_t nowEpoch);
 
 /**
  * @brief True when this boot applied a fresh lock.dbx record
@@ -409,25 +418,5 @@ void stateRecordBootTimestamp(void);
  * @return millis() value at time of boot, or 0 if not recorded
  */
 uint32_t stateGetBootTimestamp(void);
-
-// =============================================================================
-// Checksum
-// =============================================================================
-
-/**
- * @brief Calculate CRC32 checksum of state
- *
- * @param state State structure
- * @return CRC32 checksum
- */
-uint32_t stateCalculateChecksum(const SongbirdState* state);
-
-/**
- * @brief Validate state checksum
- *
- * @param state State structure
- * @return true if checksum valid
- */
-bool stateValidateChecksum(const SongbirdState* state);
 
 #endif // SONGBIRD_STATE_H
