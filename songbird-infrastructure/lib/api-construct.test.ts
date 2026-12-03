@@ -11,9 +11,9 @@ import { Template, Match } from 'aws-cdk-lib/assertions';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import { StorageConstruct } from './storage-construct';
 import { AuthConstruct } from './auth-construct';
-import { ApiConstruct } from './api-construct';
+import { ApiConstruct, ApiConstructProps } from './api-construct';
 
-function synthApiTemplate(): Template {
+function synthApiTemplate(overrides: Partial<ApiConstructProps> = {}): Template {
   const app = new cdk.App();
   const stack = new cdk.Stack(app, 'TestApiStack', {
     env: { account: '123456789012', region: 'us-east-1' },
@@ -37,12 +37,48 @@ function synthApiTemplate(): Template {
     userPoolClient: auth.userPoolClient,
     notehubProjectUid: 'app:test-uid',
     alertTopic,
+    ...overrides,
   });
   return Template.fromStack(stack);
 }
 
+// Synthesizing ApiConstruct bundles every Lambda, which exceeds Vitest's
+// default 5s test timeout. Build the default template once and share it.
+const defaultTemplate = synthApiTemplate();
+
+describe('ApiConstruct - M9 CORS origins', () => {
+  it('does not allow a wildcard CORS origin', () => {
+    const apis = defaultTemplate.findResources('AWS::ApiGatewayV2::Api');
+    for (const [, resource] of Object.entries(apis)) {
+      const cors = (resource as any).Properties?.CorsConfiguration;
+      if (cors && cors.AllowOrigins) {
+        expect(cors.AllowOrigins).not.toContain('*');
+      }
+    }
+  });
+
+  it('restricts CORS to the dashboard domain by default', () => {
+    defaultTemplate.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: Match.objectLike({
+        AllowOrigins: Match.arrayWith(['https://songbird.live', 'https://www.songbird.live']),
+      }),
+    });
+  });
+
+  it('honors a caller-supplied list of allowed origins', () => {
+    const template = synthApiTemplate({
+      corsAllowedOrigins: ['https://staging.example.com'],
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      CorsConfiguration: Match.objectLike({
+        AllowOrigins: ['https://staging.example.com'],
+      }),
+    });
+  }, 60_000);
+});
+
 describe('ApiConstruct - H8 Mapbox token handling', () => {
-  const template = synthApiTemplate();
+  const template = defaultTemplate;
 
   it('does not expose the Mapbox token as a plaintext Lambda environment variable', () => {
     // The Journeys function must receive only the secret ARN, never a resolved
