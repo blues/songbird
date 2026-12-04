@@ -29,6 +29,55 @@ export function syncIntervalApplies(mode: string | null | undefined): boolean {
   return mode === 'transit' || mode === 'storage';
 }
 
+export const GPS_DISABLED_MODE_REASON =
+  'Disabled in this mode. GPS interval applies in transit only.';
+
+export const SYNC_DISABLED_MODE_REASON =
+  'Disabled in this mode. Sync interval applies in transit and storage.';
+
+export const GPS_DISABLED_PERMISSION_REASON =
+  'Disabled. Only the device owner or an admin can change the GPS interval.';
+
+export const SYNC_DISABLED_PERMISSION_REASON =
+  'Disabled. Only the device owner or an admin can change the sync interval.';
+
+/** Why a device-config slider is disabled, or null when the operator can move it. */
+export function gpsDisabledReason(mode: string | null | undefined, canEdit: boolean): string | null {
+  if (!gpsIntervalApplies(mode)) return GPS_DISABLED_MODE_REASON;
+  if (!canEdit) return GPS_DISABLED_PERMISSION_REASON;
+  return null;
+}
+
+export function syncDisabledReason(mode: string | null | undefined, canEdit: boolean): string | null {
+  if (!syncIntervalApplies(mode)) return SYNC_DISABLED_MODE_REASON;
+  if (!canEdit) return SYNC_DISABLED_PERMISSION_REASON;
+  return null;
+}
+
+/**
+ * Mode menu label. Fixed minute counts are the legacy schedule, so they are
+ * shown only when this device cannot override them.
+ */
+export function operatingModeLabel(
+  mode: 'demo' | 'transit' | 'storage' | 'sleep',
+  customIntervals: boolean,
+): string {
+  switch (mode) {
+    case 'demo':
+      return 'Demo (triangulation only, instant sync)';
+    case 'transit':
+      return customIntervals
+        ? 'Transit (GPS tracking enabled)'
+        : 'Transit (GPS tracking enabled, 15 min sync)';
+    case 'storage':
+      return customIntervals
+        ? 'Storage (triangulation only)'
+        : 'Storage (triangulation only, 60 min sync)';
+    case 'sleep':
+      return 'Sleep (motion wake only)';
+  }
+}
+
 /**
  * A minute count the firmware would apply, or null for the legacy schedule.
  * Non-integers are rejected (`"15x"` and `15.5` are not whole minutes).

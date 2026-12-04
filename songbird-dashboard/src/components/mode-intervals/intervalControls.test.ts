@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import { intervalReadout, intervalsForSave, parseIntervalMinutes } from './intervalControls';
+import {
+  GPS_DISABLED_MODE_REASON,
+  GPS_DISABLED_PERMISSION_REASON,
+  SYNC_DISABLED_MODE_REASON,
+  SYNC_DISABLED_PERMISSION_REASON,
+  gpsDisabledReason,
+  intervalReadout,
+  intervalsForSave,
+  operatingModeLabel,
+  parseIntervalMinutes,
+  syncDisabledReason,
+} from './intervalControls';
 
 describe('parseIntervalMinutes', () => {
   it.each([
@@ -101,6 +112,25 @@ describe('intervalsForSave', () => {
       sync: undefined,
       respectMode: true,
     })).toEqual({ gps_interval_min: 1440 });
+  });
+
+  it('names why a device slider is disabled and hides fixed minutes once intervals are editable', () => {
+    expect(gpsDisabledReason('demo', true)).toBe(GPS_DISABLED_MODE_REASON);
+    expect(syncDisabledReason('demo', true)).toBe(SYNC_DISABLED_MODE_REASON);
+    expect(gpsDisabledReason('storage', true)).toBe(GPS_DISABLED_MODE_REASON);
+    expect(syncDisabledReason('storage', true)).toBeNull();
+    expect(gpsDisabledReason('transit', true)).toBeNull();
+    expect(syncDisabledReason('transit', true)).toBeNull();
+    expect(gpsDisabledReason('sleep', true)).toBe(GPS_DISABLED_MODE_REASON);
+    expect(syncDisabledReason('sleep', true)).toBe(SYNC_DISABLED_MODE_REASON);
+    expect(gpsDisabledReason('transit', false)).toBe(GPS_DISABLED_PERMISSION_REASON);
+    expect(syncDisabledReason('transit', false)).toBe(SYNC_DISABLED_PERMISSION_REASON);
+
+    expect(operatingModeLabel('transit', false)).toContain('15 min sync');
+    expect(operatingModeLabel('storage', false)).toContain('60 min sync');
+    expect(operatingModeLabel('transit', true)).not.toContain('15 min');
+    expect(operatingModeLabel('storage', true)).not.toContain('60 min');
+    expect(operatingModeLabel('demo', true)).toContain('instant sync');
   });
 
   it('sends every valid fleet value even when the default mode does not apply it', () => {

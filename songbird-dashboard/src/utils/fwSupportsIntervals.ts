@@ -4,7 +4,8 @@ import { parseFirmwareVersion } from '@/utils/firmwareVersion';
  * Host firmware that honors `gps_interval_min` and `sync_interval_min`.
  * 1.7.18 is the first release that programs those Notehub env vars.
  * A suffix such as `-reva` is build metadata and is ignored, so
- * `1.7.18-reva` qualifies. Missing, empty, and unparseable values do not.
+ * `1.7.18-reva` qualifies. A single leading `v` is ignored, so
+ * `v1.7.18` qualifies too. Missing, empty, and unparseable values do not.
  *
  * The dashboard does not receive the raw `_session.qo` `firmware_host`
  * field. Ingest stores its parsed `version` on the device as
@@ -38,9 +39,12 @@ function hostVersion(firmwareHost: unknown): string | null {
   return version ? version : null;
 }
 
-/** `1.7.18-reva` and `1.7.18+build` both compare as 1.7.18. */
+/**
+ * `1.7.18-reva` and `1.7.18+build` both compare as 1.7.18.
+ * A single leading `v` or `V` is decoration, not a numeric component.
+ */
 function numericCore(version: string): number[] | null {
-  const core = version.split(/[-+]/, 1)[0]?.trim() ?? '';
+  const core = version.split(/[-+]/, 1)[0]?.trim().replace(/^[vV]/, '') ?? '';
   if (!core) return null;
   const pieces = core.split('.');
   if (pieces.length === 0 || pieces.some((piece) => !/^\d+$/.test(piece))) return null;

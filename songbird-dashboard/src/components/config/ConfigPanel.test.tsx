@@ -165,6 +165,9 @@ describe('ConfigPanel', () => {
       expect(gpsGroup).not.toHaveTextContent('5 min');
       expect(within(gpsGroup).queryByRole('slider')).not.toBeInTheDocument();
       expect(within(syncGroup).queryByRole('slider')).not.toBeInTheDocument();
+      const modeSelect = screen.getAllByRole('combobox')[0];
+      if (mode === 'transit') expect(modeSelect).toHaveTextContent('15 min sync');
+      if (mode === 'storage') expect(modeSelect).toHaveTextContent('60 min sync');
     },
   );
 
@@ -369,6 +372,9 @@ describe('ConfigPanel', () => {
       expect(sync).not.toHaveAttribute('data-disabled');
       expect(screen.getByText('Applies in transit mode only.')).toBeInTheDocument();
       expect(screen.getByText('Applies in transit and storage.')).toBeInTheDocument();
+      expect(screen.getAllByRole('combobox')[0]).not.toHaveTextContent('15 min');
+      expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('GPS tracking enabled');
+      expect(screen.queryByText(/Disabled in this mode/)).not.toBeInTheDocument();
     },
   );
 
@@ -381,21 +387,60 @@ describe('ConfigPanel', () => {
 
     expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
     expect(screen.getByRole('slider', { name: 'Sync Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByText('Disabled in this mode. GPS interval applies in transit only.')).toBeInTheDocument();
+    expect(screen.getByText('Disabled in this mode. Sync interval applies in transit and storage.')).toBeInTheDocument();
+    expect(screen.queryByText('Applies in transit mode only.')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')[0]).toHaveTextContent('instant sync');
+    expect(screen.getAllByRole('combobox')[0]).not.toHaveTextContent('15 min');
 
     fireEvent.click(screen.getAllByRole('combobox')[0]);
     fireEvent.click(screen.getByRole('option', { name: /Transit/ }));
     expect(screen.getByRole('slider', { name: 'GPS Interval' })).not.toHaveAttribute('data-disabled');
     expect(screen.getByRole('slider', { name: 'Sync Interval' })).not.toHaveAttribute('data-disabled');
+    expect(screen.getByText('Applies in transit mode only.')).toBeInTheDocument();
+    expect(screen.getByText('Applies in transit and storage.')).toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')[0]).not.toHaveTextContent('15 min');
+    expect(screen.queryByText(/Disabled in this mode/)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getAllByRole('combobox')[0]);
     fireEvent.click(screen.getByRole('option', { name: /Storage/ }));
     expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
     expect(screen.getByRole('slider', { name: 'Sync Interval' })).not.toHaveAttribute('data-disabled');
+    expect(screen.getByText('Disabled in this mode. GPS interval applies in transit only.')).toBeInTheDocument();
+    expect(screen.getByText('Applies in transit and storage.')).toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')[0]).not.toHaveTextContent('60 min');
 
     fireEvent.click(screen.getAllByRole('combobox')[0]);
     fireEvent.click(screen.getByRole('option', { name: /Sleep/ }));
     expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
     expect(screen.getByRole('slider', { name: 'Sync Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByText('Disabled in this mode. GPS interval applies in transit only.')).toBeInTheDocument();
+    expect(screen.getByText('Disabled in this mode. Sync interval applies in transit and storage.')).toBeInTheDocument();
+  });
+
+  it('explains that interval sliders are read-only when the viewer cannot edit', () => {
+    mockUseIsAdmin.mockReturnValue({ isAdmin: false });
+    mockUseUserProfile.mockReturnValue({ data: { email: 'other@test.com' } });
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: storedTransitIntervals },
+      isLoading: false,
+    });
+    renderPanel({
+      firmwareHost: '1.7.18',
+      currentMode: 'transit',
+      assignedTo: 'owner@test.com',
+    });
+
+    expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByRole('slider', { name: 'Sync Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByText(
+      'Disabled. Only the device owner or an admin can change the GPS interval.',
+    )).toBeInTheDocument();
+    expect(screen.getByText(
+      'Disabled. Only the device owner or an admin can change the sync interval.',
+    )).toBeInTheDocument();
+    expect(screen.queryByText('Applies in transit mode only.')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Disabled in this mode/)).not.toBeInTheDocument();
   });
 
   it('sends slider values for a supported device in transit and caps values above 1440', () => {

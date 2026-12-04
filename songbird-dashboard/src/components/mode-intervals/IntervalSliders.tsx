@@ -13,6 +13,9 @@ interface IntervalSlidersProps {
   sync: unknown;
   gpsDisabled?: boolean;
   syncDisabled?: boolean;
+  /** Shown instead of the usage hint while the slider cannot be moved. */
+  gpsDisabledReason?: string | null;
+  syncDisabledReason?: string | null;
   onGpsChange: (minutes: number) => void;
   onSyncChange: (minutes: number) => void;
 }
@@ -26,6 +29,8 @@ export function IntervalSliders({
   sync,
   gpsDisabled = false,
   syncDisabled = false,
+  gpsDisabledReason = null,
+  syncDisabledReason = null,
   onGpsChange,
   onSyncChange,
 }: IntervalSlidersProps) {
@@ -36,6 +41,7 @@ export function IntervalSliders({
         value={gps}
         fallback={LEGACY_GPS_SLIDER_MINUTES}
         disabled={gpsDisabled}
+        disabledReason={gpsDisabledReason}
         hint="Applies in transit mode only."
         onChange={onGpsChange}
       />
@@ -44,6 +50,7 @@ export function IntervalSliders({
         value={sync}
         fallback={LEGACY_SYNC_SLIDER_MINUTES}
         disabled={syncDisabled}
+        disabledReason={syncDisabledReason}
         hint="Applies in transit and storage."
         onChange={onSyncChange}
       />
@@ -56,6 +63,7 @@ function IntervalSlider({
   value,
   fallback,
   disabled,
+  disabledReason,
   hint,
   onChange,
 }: {
@@ -63,10 +71,13 @@ function IntervalSlider({
   value: unknown;
   fallback: number;
   disabled: boolean;
+  disabledReason: string | null;
   hint: string;
   onChange: (minutes: number) => void;
 }) {
   const readout = intervalReadout(value);
+  const reason = disabled && disabledReason ? disabledReason : null;
+  const valuetext = reason ? `${readout}. ${reason}` : readout;
 
   return (
     <div className="space-y-2">
@@ -76,7 +87,7 @@ function IntervalSlider({
       </div>
       <Slider
         aria-label={label}
-        aria-valuetext={readout}
+        aria-valuetext={valuetext}
         value={[intervalSliderMinutes(value, fallback)]}
         onValueChange={([minutes]) => onChange(minutes)}
         min={INTERVAL_MIN_MINUTES}
@@ -84,7 +95,7 @@ function IntervalSlider({
         step={1}
         disabled={disabled}
       />
-      <p className="text-xs text-muted-foreground">{hint}</p>
+      <p className="text-xs text-muted-foreground">{reason ?? hint}</p>
     </div>
   );
 }

@@ -21,9 +21,10 @@ import { IntervalSliders } from '@/components/mode-intervals/IntervalSliders';
 import { ModeIntervalPreset } from '@/components/mode-intervals/ModeIntervalPreset';
 import {
   CUSTOM_INTERVALS_FIRMWARE_NOTE,
-  gpsIntervalApplies,
+  gpsDisabledReason,
   intervalsForSave,
-  syncIntervalApplies,
+  operatingModeLabel,
+  syncDisabledReason,
 } from '@/components/mode-intervals/intervalControls';
 import { isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from '@/components/mode-intervals/modeIntervals';
 import { fwSupportsIntervals } from '@/utils/fwSupportsIntervals';
@@ -127,6 +128,9 @@ export function ConfigPanel({
       });
 
   const supportsIntervals = fwSupportsIntervals(firmwareHost);
+  const editable = Boolean(canEdit);
+  const gpsReason = supportsIntervals ? gpsDisabledReason(selectedMode, editable) : null;
+  const syncReason = supportsIntervals ? syncDisabledReason(selectedMode, editable) : null;
 
   const handleApply = () => {
     setApplyError(null);
@@ -193,10 +197,10 @@ export function ConfigPanel({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="demo">Demo (triangulation only, instant sync)</SelectItem>
-              <SelectItem value="transit">Transit (GPS tracking enabled, 15 min sync)</SelectItem>
-              <SelectItem value="storage">Storage (triangulation only, 60 min sync)</SelectItem>
-              <SelectItem value="sleep">Sleep (motion wake only)</SelectItem>
+              <SelectItem value="demo">{operatingModeLabel('demo', supportsIntervals)}</SelectItem>
+              <SelectItem value="transit">{operatingModeLabel('transit', supportsIntervals)}</SelectItem>
+              <SelectItem value="storage">{operatingModeLabel('storage', supportsIntervals)}</SelectItem>
+              <SelectItem value="sleep">{operatingModeLabel('sleep', supportsIntervals)}</SelectItem>
             </SelectContent>
           </Select>
           {pendingMode && pendingMode !== currentMode && (
@@ -212,7 +216,7 @@ export function ConfigPanel({
             <h4 className="text-sm font-medium">Intervals</h4>
             {supportsIntervals ? (
               <p className="text-xs text-muted-foreground">
-                1 to 1440 minutes. Unset, 0, or invalid keeps the legacy schedule.
+                1 to 1440 minutes. GPS applies in transit only, and sync applies in transit and storage. Unset, 0, or invalid keeps the legacy schedule.
               </p>
             ) : (
               <>
@@ -226,8 +230,10 @@ export function ConfigPanel({
             <IntervalSliders
               gps={localConfig.gps_interval_min}
               sync={localConfig.sync_interval_min}
-              gpsDisabled={!canEdit || !gpsIntervalApplies(selectedMode)}
-              syncDisabled={!canEdit || !syncIntervalApplies(selectedMode)}
+              gpsDisabled={gpsReason !== null}
+              syncDisabled={syncReason !== null}
+              gpsDisabledReason={gpsReason}
+              syncDisabledReason={syncReason}
               onGpsChange={(minutes) => updateLocalConfig('gps_interval_min', minutes)}
               onSyncChange={(minutes) => updateLocalConfig('sync_interval_min', minutes)}
             />

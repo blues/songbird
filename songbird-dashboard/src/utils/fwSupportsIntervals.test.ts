@@ -15,6 +15,12 @@ describe('fwSupportsIntervals', () => {
     '1.10.0',
     '2.0.0',
     '01.07.018',
+    'v1.7.18',
+    'V1.7.18',
+    'v1.7.18-reva',
+    'v1.8.0',
+    'v2.0.0',
+    '  v1.7.18  ',
   ])('accepts %s', (firmwareHost) => {
     expect(fwSupportsIntervals(firmwareHost)).toBe(true);
   });
@@ -26,10 +32,13 @@ describe('fwSupportsIntervals', () => {
     '   ',
     'not-a-version',
     '1.7.18reva',
-    'v1.7.18',
+    'vv1.7.18',
+    'version-1.7.18',
     '1.7',
     '1.7.9',
+    'v1.7.9',
     '1.7.17',
+    'v1.7.17',
     '1.7.17-reva',
     '1.6.99',
     '0.7.18',
