@@ -17,6 +17,7 @@
 #include <Arduino.h>
 #include <Notecard.h>
 #include "SongbirdConfig.h"
+#include "SongbirdSchedule.h"
 
 // Note: Template type macros (TFLOAT32, TUINT32, etc.) are defined in note.h
 // which is included via Notecard.h
@@ -45,13 +46,25 @@ bool notecardIsAvailable(void);
 /**
  * @brief Configure the Notecard for Songbird operation
  *
- * Sets up hub.set with product UID, sync mode, and other settings.
+ * Programs hub.set, GPS, and tracking from a resolved schedule.
  * Caller must hold I2C mutex.
  *
- * @param mode Operating mode (affects sync settings)
- * @return true if configuration successful
+ * @param schedule Result of notecardResolveSchedule() / notecardScheduleFor()
+ * @return true if hub.set, card.location.mode, and tracking succeeded
  */
-bool notecardConfigure(OperatingMode mode);
+bool notecardConfigure(const NotecardSchedule* schedule);
+
+/**
+ * @brief Apply outbound, inbound, and the transit GPS period only
+ *
+ * Used when the mode is unchanged. Does not run Mojo, ODFU, triangulation,
+ * voltage, or card.location.track, so an open _track.qo journey keeps going.
+ * Caller must hold I2C mutex.
+ *
+ * @param schedule Resolved schedule for the current mode
+ * @return true if the schedule requests succeeded
+ */
+bool notecardApplyIntervals(const NotecardSchedule* schedule);
 
 /**
  * @brief Set up Note templates for bandwidth optimization
@@ -284,14 +297,15 @@ bool notecardGetSerial(char* buffer, size_t bufferSize);
 // =============================================================================
 
 /**
- * @brief Configure GPS mode
+ * @brief Configure GPS mode from a resolved schedule
  *
+ * Transit is periodic at schedule->gpsPeriodSec. Every other mode is off.
  * Caller must hold I2C mutex.
  *
- * @param mode Operating mode (affects GPS settings)
+ * @param schedule Result of notecardResolveSchedule() / notecardScheduleFor()
  * @return true if configured successfully
  */
-bool notecardConfigureGPS(OperatingMode mode);
+bool notecardConfigureGPS(const NotecardSchedule* schedule);
 
 /**
  * @brief Configure location tracking
@@ -355,14 +369,16 @@ bool notecardDisableGPS(void);
 /**
  * @brief Re-enable GPS for transit mode tracking
  *
- * Re-enables periodic GPS with 60-second interval for transit tracking.
+ * Re-enables periodic GPS at the schedule's transit period. That is 60 s
+ * when gps_interval_min is unset, otherwise gps_interval_min * 60.
  * Used after a retry interval when GPS was disabled due to penalty box.
  *
  * Caller must hold I2C mutex.
  *
+ * @param schedule Transit schedule from notecardScheduleFor()
  * @return true if GPS enabled successfully
  */
-bool notecardEnableTransitGPS(void);
+bool notecardEnableTransitGPS(const NotecardSchedule* schedule);
 
 // =============================================================================
 // Environment Variables

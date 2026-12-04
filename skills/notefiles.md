@@ -277,11 +277,11 @@ Environment variables control behavior without a firmware flash. The complete se
 | Key | Type / units | Firmware default | Fetch range / values |
 | --- | --- | ---: | --- |
 | `mode` | string | `demo` | `demo`, `transit`, `storage`, `sleep`; ignored while transit/demo lock is active |
-| `gps_interval_min` | integer, minutes | 5 | 1–1440 |
-| `sync_interval_min` | integer, minutes | 15 | 1–1440 |
+| `gps_interval_min` | integer, minutes | unset (legacy transit GPS is 60 s) | 1–1440 when numeric; above 1440 clamps to 1440. 0, empty, and non-numeric are unset. Applies to transit GPS only; demo, storage, and sleep ignore it. Removing the key clears the setting without a reboot. |
+| `sync_interval_min` | integer, minutes | unset (legacy transit outbound 10 / inbound 15, storage 60/60) | 1–1440 when numeric; above 1440 clamps to 1440. 0, empty, and non-numeric are unset. Sets transit and storage outbound and inbound. Demo and sleep ignore it. Removing the key clears the setting without a reboot. |
 | `heartbeat_hours` | integer, hours | 24 | 1–168 |
 
-Mode presets are also documented in firmware: demo `gps=1`, `sync=1`, sensitivity high; transit `5`/`15`/medium; storage `60`/`60`/low; sleep GPS/sync off and motion wake enabled. `[documented:songbird-firmware/src/commands/SongbirdEnv.cpp:267-299; src/core/SongbirdConfig.h:112-117, reviewed 2026-10-01 conf:high]`
+With both interval keys unset the host programs the legacy Notecard schedule: demo continuous with immediate sync and GPS off; transit periodic outbound 10 / inbound 15 and GPS every 60 s; storage periodic 60/60 with GPS off; sleep minimum with GPS off. A set `sync_interval_min` replaces transit and storage outbound and inbound. A set `gps_interval_min` replaces the transit GPS period (minutes × 60). `[documented:songbird-firmware/src/core/SongbirdConfig.h mode table; src/notecard/SongbirdSchedule.cpp, reviewed 2026-12-04 conf:high]`
 
 ### Alert thresholds
 

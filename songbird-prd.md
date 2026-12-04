@@ -413,10 +413,10 @@ The device supports four operating modes, configurable via the `mode` environmen
 
 | Mode | GPS Interval | Sync Interval | Motion Sensitivity | Wake Behavior | Use Case |
 |------|--------------|---------------|-------------------|---------------|----------|
-| **demo** | 1 minute | Immediate | High | Always responsive | Live customer demonstrations |
-| **transit** | 5 minutes | 15 minutes | Medium | Motion + timer wake | Asset in active transit |
-| **storage** | 60 minutes | 60 minutes | Low | Motion + timer wake | Asset at rest, periodic check-in |
-| **sleep** | Disabled | On motion only | Wake-on-motion | Motion wake only | Long-term storage, maximum battery |
+| **demo** | Off | Immediate | High | Always responsive | Live customer demonstrations |
+| **transit** | 60 seconds, or `gps_interval_min` | Outbound 10 min / inbound 15 min, or `sync_interval_min` for both | Medium | Motion + timer wake | Asset in active transit |
+| **storage** | Off | 60 minutes, or `sync_interval_min` | Low | Motion + timer wake | Asset at rest, periodic check-in |
+| **sleep** | Off | Minimum | Wake-on-motion | Motion wake only | Long-term storage, maximum battery |
 
 ### 4.5 Environment Variables
 
@@ -432,8 +432,8 @@ All operational parameters are configurable via Notehub environment variables. C
 
 | Variable | Type | Default | Range | Description |
 |----------|------|---------|-------|-------------|
-| `gps_interval_min` | int | 5 | 1-1440 | GPS acquisition interval (minutes) |
-| `sync_interval_min` | int | 15 | 1-1440 | Notehub sync interval (minutes) |
+| `gps_interval_min` | int | unset | 1-1440 | Transit GPS period in minutes. Unset uses 60 s. Values above 1440 clamp to 1440. 0, empty, and non-numeric count as unset. Demo, storage, and sleep ignore it. |
+| `sync_interval_min` | int | unset | 1-1440 | Transit and storage outbound and inbound, in minutes. Unset uses transit outbound 10 / inbound 15 and storage 60/60. Values above 1440 clamp to 1440. 0, empty, and non-numeric count as unset. Demo and sleep ignore it. |
 | `heartbeat_hours` | int | 24 | 1-168 | Maximum time between syncs (hours) |
 
 #### 4.5.3 Alert Thresholds

@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.17"
+#define FIRMWARE_VERSION "1.7.18"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
@@ -146,12 +146,19 @@ typedef enum {
     MODE_SLEEP = 3      // Minimal activity, motion wake only
 } OperatingMode;
 
-// Mode preset intervals (in minutes unless noted)
-// Mode          GPS     Sync    Motion Sensitivity
-// demo          1       immediate   high
-// transit       5       15          medium
-// storage       60      60          low
-// sleep         off     on-motion   wake-on-motion
+// What the host programs on the Notecard when gps_interval_min and
+// sync_interval_min are absent. A present value (clamped to 1-1440 minutes)
+// replaces the transit GPS period and the transit/storage outbound and
+// inbound minutes. Demo and sleep ignore both intervals.
+//
+// demo:    hub.set continuous, sync now, outbound 1, inbound 1440,
+//          duration 15. GPS off.
+// transit: hub.set periodic, outbound 10, inbound 15.
+//          GPS periodic every 60 s. sync_interval_min replaces outbound
+//          and inbound. gps_interval_min * 60 replaces the GPS period.
+// storage: hub.set periodic, outbound 60, inbound 60. GPS off.
+//          sync_interval_min replaces outbound and inbound.
+// sleep:   hub.set minimum. GPS off.
 
 // =============================================================================
 // Motion Sensitivity
@@ -390,9 +397,13 @@ typedef struct {
     // Operating mode
     OperatingMode mode;
 
-    // Timing (in minutes)
+    // Timing (in minutes). The Set flags are true only when that env var
+    // was present. Unset leaves the legacy hub.set / card.location schedule
+    // in place; the numeric defaults are not programmed onto the Notecard.
     uint16_t gpsIntervalMin;
+    bool gpsIntervalSet;
     uint16_t syncIntervalMin;
+    bool syncIntervalSet;
     uint16_t heartbeatHours;
 
     // Alert thresholds
