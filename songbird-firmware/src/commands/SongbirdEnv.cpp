@@ -7,6 +7,7 @@
  */
 
 #include "SongbirdEnv.h"
+#include "SongbirdEnvParse.h"
 #include "SongbirdNotecard.h"
 #include "SongbirdState.h"
 
@@ -84,19 +85,19 @@ bool envFetchConfig(SongbirdConfig* config) {
         }
     }
 
-    // Timing
+    // Timing. 0, negative, empty, and non-numeric text clear the set flag
+    // so the legacy schedule returns without a reboot. A missing key does
+    // the same. Only these two vars clear when absent.
     int32_t intVal;
-    intVal = notecardEnvGetInt(ENV_GPS_INTERVAL_MIN, -1);
-    if (intVal >= 0) {
-        config->gpsIntervalMin = CLAMP(intVal, 1, 1440);
-        config->gpsIntervalSet = true;
+    bool gpsPresent = notecardEnvGet(ENV_GPS_INTERVAL_MIN, buffer, sizeof(buffer));
+    if (envApplyIntervalSetting(&config->gpsIntervalMin, &config->gpsIntervalSet,
+                                gpsPresent, gpsPresent ? buffer : NULL)) {
         anySuccess = true;
     }
 
-    intVal = notecardEnvGetInt(ENV_SYNC_INTERVAL_MIN, -1);
-    if (intVal >= 0) {
-        config->syncIntervalMin = CLAMP(intVal, 1, 1440);
-        config->syncIntervalSet = true;
+    bool syncPresent = notecardEnvGet(ENV_SYNC_INTERVAL_MIN, buffer, sizeof(buffer));
+    if (envApplyIntervalSetting(&config->syncIntervalMin, &config->syncIntervalSet,
+                                syncPresent, syncPresent ? buffer : NULL)) {
         anySuccess = true;
     }
 

@@ -425,8 +425,8 @@ Configuration is managed via Notehub environment variables:
 | Variable | Type | Default | Description |
 | --- | --- | --- | --- |
 | `mode` | string | demo | Operating mode |
-| `gps_interval_min` | number | 5 | GPS update interval (minutes) |
-| `sync_interval_min` | number | 15 | Cloud sync interval (minutes) |
+| `gps_interval_min` | number | unset | Transit GPS period in minutes. Unset keeps 60 s. Range 1–1440 (higher values clamp to 1440). 0, empty, and non-numeric count as unset. Demo, storage, and sleep ignore it. |
+| `sync_interval_min` | number | unset | Transit and storage hub outbound and inbound, in minutes. Unset keeps transit outbound 10 / inbound 15 and storage 60/60. Range 1–1440 (higher values clamp to 1440). 0, empty, and non-numeric count as unset. Demo and sleep ignore it. |
 | `temp_alert_high_c` | number | 35 | High temperature alert threshold |
 | `temp_alert_low_c` | number | 0 | Low temperature alert threshold |
 | `audio_enabled` | boolean | true | Enable audio feedback |

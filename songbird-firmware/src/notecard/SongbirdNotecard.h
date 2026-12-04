@@ -50,9 +50,21 @@ bool notecardIsAvailable(void);
  * Caller must hold I2C mutex.
  *
  * @param schedule Result of notecardResolveSchedule() / notecardScheduleFor()
- * @return true if hub.set succeeded
+ * @return true if hub.set, card.location.mode, and tracking succeeded
  */
 bool notecardConfigure(const NotecardSchedule* schedule);
+
+/**
+ * @brief Apply outbound, inbound, and the transit GPS period only
+ *
+ * Used when the mode is unchanged. Does not run Mojo, ODFU, triangulation,
+ * voltage, or card.location.track, so an open _track.qo journey keeps going.
+ * Caller must hold I2C mutex.
+ *
+ * @param schedule Resolved schedule for the current mode
+ * @return true if the schedule requests succeeded
+ */
+bool notecardApplyIntervals(const NotecardSchedule* schedule);
 
 /**
  * @brief Set up Note templates for bandwidth optimization

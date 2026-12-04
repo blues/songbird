@@ -187,3 +187,42 @@ bool notecardScheduleNeedsReconfigure(const NotecardSchedule* applied,
     }
     return false;
 }
+
+NotecardRequestPlan notecardRequestPlan(const NotecardSchedule* schedule,
+                                        bool intervalsOnly) {
+    NotecardRequestPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.intervalsOnly = intervalsOnly;
+    plan.hubMode = "minimum";
+    plan.locationMode = "off";
+    if (schedule == NULL) {
+        return plan;
+    }
+
+    plan.mode = schedule->mode;
+    plan.sendHubMode = (schedule->hubMode != NULL);
+    plan.hubMode = schedule->hubMode;
+    plan.sendOutboundInbound = schedule->setOutboundInbound;
+    plan.outboundMin = schedule->outboundMin;
+    plan.inboundMin = schedule->inboundMin;
+
+    // An interval-only update does not resend demo's sync/duration and does
+    // not turn location off again. Transit still refreshes the GPS period.
+    if (!intervalsOnly) {
+        plan.sendImmediateSync = schedule->immediateSync;
+        plan.sendDuration = schedule->setDuration;
+        plan.durationMin = schedule->durationMin;
+        plan.sendLocation = (schedule->locationMode != NULL);
+        plan.locationMode = schedule->locationMode;
+        plan.sendGpsSeconds = schedule->setGpsSeconds;
+        plan.gpsPeriodSec = schedule->gpsPeriodSec;
+        plan.sendAuxSetup = true;
+    } else if (schedule->setGpsSeconds) {
+        plan.sendLocation = true;
+        plan.locationMode = schedule->locationMode;
+        plan.sendGpsSeconds = true;
+        plan.gpsPeriodSec = schedule->gpsPeriodSec;
+    }
+
+    return plan;
+}

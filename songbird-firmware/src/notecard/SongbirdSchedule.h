@@ -74,4 +74,42 @@ NotecardSchedule notecardScheduleFor(OperatingMode mode, const SongbirdConfig* c
 bool notecardScheduleNeedsReconfigure(const NotecardSchedule* applied,
                                       const NotecardSchedule* next);
 
+// The hub.set and card.location.mode fields a configure path sends.
+// notecardConfigure() and notecardApplyIntervals() consume this and add a
+// JSON field only when the matching flag is set. sendAuxSetup is true for a
+// full configure (Mojo, ODFU, triangulation, voltage, tracking) and false
+// for an interval-only update, which leaves tracking running.
+typedef struct {
+    OperatingMode mode;
+    bool intervalsOnly;
+
+    bool sendHubMode;
+    const char* hubMode;
+    bool sendImmediateSync;
+    bool sendOutboundInbound;
+    uint16_t outboundMin;
+    uint16_t inboundMin;
+    bool sendDuration;
+    uint16_t durationMin;
+
+    bool sendLocation;
+    const char* locationMode;
+    bool sendGpsSeconds;
+    uint32_t gpsPeriodSec;
+
+    bool sendAuxSetup;
+} NotecardRequestPlan;
+
+/**
+ * @brief Fields the Notecard requests will actually carry
+ *
+ * intervalsOnly is the path used when the mode is unchanged: hub.set mode,
+ * outbound, and inbound, plus card.location.mode seconds when transit GPS is
+ * periodic. It does not send sync, duration, or the aux setup. A full plan
+ * sends every field the schedule uses, including location off with no seconds.
+ * A NULL schedule yields an empty plan.
+ */
+NotecardRequestPlan notecardRequestPlan(const NotecardSchedule* schedule,
+                                        bool intervalsOnly);
+
 #endif // SONGBIRD_SCHEDULE_H

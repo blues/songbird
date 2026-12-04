@@ -85,6 +85,12 @@ static void beatDelayUntil(TickType_t* lastWake, uint32_t intervalMs) {
 
 static SongbirdConfig s_currentConfig;
 
+// Last hub.set / card.location.mode that the Notecard accepted. Compared
+// with the desired schedule from s_currentConfig. Updated only after the
+// requests succeed, so a busy bus or a failed request is retried.
+static NotecardSchedule s_appliedSchedule;
+static bool s_haveAppliedSchedule = false;
+
 // =============================================================================
 // Button State (for mute toggle, transit lock, and demo lock)
 // =============================================================================
@@ -627,6 +633,69 @@ void tasksLogStackUsage(void) {
     #endif
 }
 
+static void resetGpsPowerBookkeeping(void) {
+    stateSetGpsPowerSaving(false);
+    stateSetGpsWasActive(false);
+    stateSetGpsActiveStartTime(0);
+    stateSetLastGpsRetryTime(0);
+    #ifdef DEBUG_MODE
+    DEBUG_SERIAL.println("[MainTask] GPS power state reset after Notecard schedule apply");
+    #endif
+}
+
+static void rememberAppliedSchedule(const NotecardSchedule* desired, bool full) {
+    bool had = s_haveAppliedSchedule;
+    OperatingMode previous = had ? s_appliedSchedule.mode : desired->mode;
+    if (full && had && (desired->mode == MODE_TRANSIT || previous == MODE_TRANSIT)) {
+        resetGpsPowerBookkeeping();
+    } else if (!full && desired->mode == MODE_TRANSIT) {
+        resetGpsPowerBookkeeping();
+    }
+    s_appliedSchedule = *desired;
+    s_haveAppliedSchedule = true;
+}
+
+// Caller holds the I2C mutex. full is a mode change or the first program;
+// otherwise only outbound, inbound, and the transit GPS period are sent.
+static bool sendScheduleOnBus(const NotecardSchedule* desired, bool full,
+                              bool sendTrackNote, bool persistLocks) {
+    bool ok = full ? notecardConfigure(desired) : notecardApplyIntervals(desired);
+    if (!ok) {
+        return false;
+    }
+    if (sendTrackNote) {
+        queueImmediateTrackNote(desired->mode);
+    }
+    if (persistLocks) {
+        statePersistLocks();
+    }
+    return true;
+}
+
+// Program s_currentConfig's schedule when it differs from the last success.
+// sendTrackNoteOnModeChange is false during boot, before the host is ready.
+// A mode change still persists the lock note. The applied record moves only
+// after the Notecard requests succeed.
+static bool programDesiredSchedule(bool sendTrackNoteOnModeChange) {
+    NotecardSchedule desired = notecardScheduleFor(s_currentConfig.mode, &s_currentConfig);
+    if (s_haveAppliedSchedule &&
+        !notecardScheduleNeedsReconfigure(&s_appliedSchedule, &desired)) {
+        return true;
+    }
+    bool modeChanged = s_haveAppliedSchedule && s_appliedSchedule.mode != desired.mode;
+    bool full = !s_haveAppliedSchedule || modeChanged;
+    bool sendTrack = sendTrackNoteOnModeChange && modeChanged;
+    if (!syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        return false;
+    }
+    bool ok = sendScheduleOnBus(&desired, full, sendTrack, modeChanged);
+    syncReleaseI2C();
+    if (ok) {
+        rememberAppliedSchedule(&desired, full);
+    }
+    return ok;
+}
+
 // =============================================================================
 // MainTask Implementation
 // =============================================================================
@@ -654,10 +723,8 @@ void MainTask(void* pvParameters) {
     // not a warm boot: notecardConfigure() and notecardSetupTemplates() run
     // on every boot, including after DFU, IWDG, brownout, and PVD. GPS,
     // tracking, and voltage are configured inside notecardConfigure().
-    // appliedSchedule is what that first configure programmed, so the env
-    // fetch below can reconfigure when a set interval changes it.
-    NotecardSchedule appliedSchedule = {};
-    bool notecardConfigured = false;
+    // The applied-schedule record is updated only when that configure
+    // succeeds, so the main loop retries a failed boot program.
     if (stateLocksRestored()) {
         if (syncAcquireConfig(100)) {
             s_currentConfig.mode = stateGetMode();
@@ -683,9 +750,10 @@ void MainTask(void* pvParameters) {
                 syncReleaseConfig();
             }
         }
-        appliedSchedule = notecardScheduleFor(s_currentConfig.mode, &s_currentConfig);
-        notecardConfigure(&appliedSchedule);
-        notecardConfigured = true;
+        NotecardSchedule bootSchedule = notecardScheduleFor(s_currentConfig.mode, &s_currentConfig);
+        if (notecardConfigure(&bootSchedule)) {
+            rememberAppliedSchedule(&bootSchedule, true);
+        }
         notecardSetupTemplates();
         syncReleaseI2C();
     }
@@ -737,37 +805,22 @@ void MainTask(void* pvParameters) {
                 syncReleaseConfig();
             }
         }
-
-        // Reconfigure when the mode changed, or when a set interval changes
-        // the schedule that the first configure programmed. An unset interval
-        // leaves that schedule alone. Lock persistence stays on the mode change.
-        NotecardSchedule fetchedSchedule = notecardScheduleFor(s_currentConfig.mode, &s_currentConfig);
-        bool modeChanged = s_currentConfig.mode != initialMode;
-        bool scheduleChanged = notecardConfigured &&
-            notecardScheduleNeedsReconfigure(&appliedSchedule, &fetchedSchedule);
-        if (modeChanged || scheduleChanged) {
-            if (modeChanged) {
-                #ifdef DEBUG_MODE
-                DEBUG_SERIAL.print("[MainTask] Mode changed from env vars: ");
-                DEBUG_SERIAL.print(envGetModeName(initialMode));
-                DEBUG_SERIAL.print(" -> ");
-                DEBUG_SERIAL.println(envGetModeName(s_currentConfig.mode));
-                #endif
-                stateSetMode(s_currentConfig.mode);
-            }
-            #ifdef DEBUG_MODE
-            if (!modeChanged) {
-                DEBUG_SERIAL.println("[MainTask] Interval changed from env vars - reconfiguring Notecard");
-            }
-            #endif
-            notecardConfigure(&fetchedSchedule);
-            if (modeChanged) {
-                statePersistLocks();
-            }
-        }
-
         syncReleaseI2C();
     }
+
+    // A mode change uses the full configure. An interval-only change sends
+    // hub.set and, in transit, the GPS period. No track note yet: the host
+    // is not marked ready. A failed program is retried from the main loop.
+    if (s_currentConfig.mode != initialMode) {
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.print("[MainTask] Mode changed from env vars: ");
+        DEBUG_SERIAL.print(envGetModeName(initialMode));
+        DEBUG_SERIAL.print(" -> ");
+        DEBUG_SERIAL.println(envGetModeName(s_currentConfig.mode));
+        #endif
+        stateSetMode(s_currentConfig.mode);
+    }
+    programDesiredSchedule(false);
 
     // Signal system ready
     g_systemReady = true;
@@ -811,50 +864,21 @@ void MainTask(void* pvParameters) {
             // Apply new configuration
             if (syncAcquireConfig(100)) {
                 OperatingMode oldMode = s_currentConfig.mode;
-                NotecardSchedule oldSchedule = notecardScheduleFor(oldMode, &s_currentConfig);
                 newConfig.mode = (OperatingMode)lockPersistModeAfterEnv(
                     (uint8_t)stateGetMode(),
                     (uint8_t)newConfig.mode,
                     stateIsTransitLocked(),
                     stateIsDemoLocked());
-                NotecardSchedule newSchedule = notecardScheduleFor(newConfig.mode, &newConfig);
                 bool modeChanged = oldMode != newConfig.mode;
-                // True for a mode change and for an interval the new mode
-                // applies. Demo and sleep ignore both intervals.
-                bool reconfigure = notecardScheduleNeedsReconfigure(&oldSchedule, &newSchedule);
                 memcpy(&s_currentConfig, &newConfig, sizeof(SongbirdConfig));
                 syncReleaseConfig();
 
                 if (modeChanged) {
                     stateSetMode(newConfig.mode);
                 }
-                if (reconfigure) {
-                    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                        notecardConfigure(&newSchedule);
-                        if (modeChanged) {
-                            // Queue immediate track.qo with new mode and current readings
-                            queueImmediateTrackNote(newConfig.mode);
-                            statePersistLocks();
-                        }
-                        syncReleaseI2C();
-                    }
-                }
 
-                // notecardConfigure() rewrites card.location.mode. Clear the
-                // penalty-box bookkeeping when that rewrite touches transit,
-                // including an interval-only change that turns GPS back on.
-                if (reconfigure &&
-                    (newConfig.mode == MODE_TRANSIT || oldMode == MODE_TRANSIT)) {
-                    stateSetGpsPowerSaving(false);
-                    stateSetGpsWasActive(false);
-                    stateSetGpsActiveStartTime(0);
-                    stateSetLastGpsRetryTime(0);
-                    #ifdef DEBUG_MODE
-                    DEBUG_SERIAL.println(modeChanged
-                        ? "[MainTask] GPS power state reset for mode change"
-                        : "[MainTask] GPS power state reset after interval change");
-                    #endif
-                }
+                // The Notecard program runs at the end of the loop, against
+                // the last schedule that was actually accepted.
 
                 // Update audio settings
                 audioSetEnabled(newConfig.audioEnabled);
@@ -965,14 +989,10 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireConfig(100)) {
                         s_currentConfig.mode = previousMode;
                         syncReleaseConfig();
+                    } else {
+                        s_currentConfig.mode = previousMode;
                     }
-                    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                        NotecardSchedule schedule = notecardScheduleFor(previousMode, &s_currentConfig);
-                        notecardConfigure(&schedule);
-                        queueImmediateTrackNote(previousMode);
-                        statePersistLocks();
-                        syncReleaseI2C();
-                    }
+                    programDesiredSchedule(true);
 
                     audioQueueEvent(AUDIO_EVENT_DEMO_LOCK_OFF);
                     stateUpdateLockLED();
@@ -991,14 +1011,10 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireConfig(100)) {
                         s_currentConfig.mode = MODE_DEMO;
                         syncReleaseConfig();
+                    } else {
+                        s_currentConfig.mode = MODE_DEMO;
                     }
-                    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                        NotecardSchedule schedule = notecardScheduleFor(MODE_DEMO, &s_currentConfig);
-                        notecardConfigure(&schedule);
-                        queueImmediateTrackNote(MODE_DEMO);
-                        statePersistLocks();
-                        syncReleaseI2C();
-                    }
+                    programDesiredSchedule(true);
 
                     audioQueueEvent(AUDIO_EVENT_DEMO_LOCK_ON);
                     stateUpdateLockLED();
@@ -1035,14 +1051,10 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireConfig(100)) {
                         s_currentConfig.mode = previousMode;
                         syncReleaseConfig();
+                    } else {
+                        s_currentConfig.mode = previousMode;
                     }
-                    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                        NotecardSchedule schedule = notecardScheduleFor(previousMode, &s_currentConfig);
-                        notecardConfigure(&schedule);
-                        queueImmediateTrackNote(previousMode);
-                        statePersistLocks();
-                        syncReleaseI2C();
-                    }
+                    programDesiredSchedule(true);
 
                     audioQueueEvent(AUDIO_EVENT_TRANSIT_LOCK_OFF);
                     stateUpdateLockLED();
@@ -1061,14 +1073,10 @@ void MainTask(void* pvParameters) {
                     if (syncAcquireConfig(100)) {
                         s_currentConfig.mode = MODE_TRANSIT;
                         syncReleaseConfig();
+                    } else {
+                        s_currentConfig.mode = MODE_TRANSIT;
                     }
-                    if (syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
-                        NotecardSchedule schedule = notecardScheduleFor(MODE_TRANSIT, &s_currentConfig);
-                        notecardConfigure(&schedule);
-                        queueImmediateTrackNote(MODE_TRANSIT);
-                        statePersistLocks();
-                        syncReleaseI2C();
-                    }
+                    programDesiredSchedule(true);
 
                     audioQueueEvent(AUDIO_EVENT_TRANSIT_LOCK_ON);
                     stateUpdateLockLED();
@@ -1155,6 +1163,11 @@ void MainTask(void* pvParameters) {
                 }
             }
         }
+
+        // Retry a schedule the Notecard has not accepted yet. An unchanged
+        // mode sends only the interval requests; a mode change does the
+        // full configure. Success is what advances s_appliedSchedule.
+        programDesiredSchedule(true);
 
         vTaskDelay(pdMS_TO_TICKS(MAIN_LOOP_INTERVAL_MS));
     }

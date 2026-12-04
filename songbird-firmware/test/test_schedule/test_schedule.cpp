@@ -199,6 +199,106 @@ void test_interval_only_change_reconfigures(void) {
     TEST_ASSERT_TRUE(notecardScheduleNeedsReconfigure(&transitLegacy, &storageLegacy));
 }
 
+static void assert_no_gps_seconds(const NotecardRequestPlan* plan) {
+    TEST_ASSERT_FALSE(plan->sendGpsSeconds);
+    TEST_ASSERT_EQUAL_UINT32(0, plan->gpsPeriodSec);
+}
+
+void test_request_plan_fields_for_each_mode(void) {
+    NotecardSchedule demo = resolve(MODE_DEMO, 9, true, 9, true);
+    NotecardRequestPlan demoPlan = notecardRequestPlan(&demo, false);
+    TEST_ASSERT_TRUE(demoPlan.sendAuxSetup);
+    TEST_ASSERT_FALSE(demoPlan.intervalsOnly);
+    TEST_ASSERT_TRUE(demoPlan.sendHubMode);
+    TEST_ASSERT_EQUAL_STRING("continuous", demoPlan.hubMode);
+    TEST_ASSERT_TRUE(demoPlan.sendImmediateSync);
+    TEST_ASSERT_TRUE(demoPlan.sendOutboundInbound);
+    TEST_ASSERT_EQUAL_UINT16(1, demoPlan.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(1440, demoPlan.inboundMin);
+    TEST_ASSERT_TRUE(demoPlan.sendDuration);
+    TEST_ASSERT_EQUAL_UINT16(15, demoPlan.durationMin);
+    TEST_ASSERT_TRUE(demoPlan.sendLocation);
+    TEST_ASSERT_EQUAL_STRING("off", demoPlan.locationMode);
+    assert_no_gps_seconds(&demoPlan);
+
+    NotecardSchedule transit = resolve(MODE_TRANSIT, 0, false, 0, false);
+    NotecardRequestPlan transitPlan = notecardRequestPlan(&transit, false);
+    TEST_ASSERT_TRUE(transitPlan.sendAuxSetup);
+    TEST_ASSERT_EQUAL_STRING("periodic", transitPlan.hubMode);
+    TEST_ASSERT_FALSE(transitPlan.sendImmediateSync);
+    TEST_ASSERT_FALSE(transitPlan.sendDuration);
+    TEST_ASSERT_TRUE(transitPlan.sendOutboundInbound);
+    TEST_ASSERT_EQUAL_UINT16(10, transitPlan.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(15, transitPlan.inboundMin);
+    TEST_ASSERT_TRUE(transitPlan.sendLocation);
+    TEST_ASSERT_EQUAL_STRING("periodic", transitPlan.locationMode);
+    TEST_ASSERT_TRUE(transitPlan.sendGpsSeconds);
+    TEST_ASSERT_EQUAL_UINT32(60, transitPlan.gpsPeriodSec);
+
+    NotecardSchedule transitSet = resolve(MODE_TRANSIT, 5, true, 30, true);
+    NotecardRequestPlan transitSetPlan = notecardRequestPlan(&transitSet, false);
+    TEST_ASSERT_EQUAL_UINT16(30, transitSetPlan.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(30, transitSetPlan.inboundMin);
+    TEST_ASSERT_EQUAL_UINT32(300, transitSetPlan.gpsPeriodSec);
+    TEST_ASSERT_FALSE(transitSetPlan.sendDuration);
+    TEST_ASSERT_FALSE(transitSetPlan.sendImmediateSync);
+
+    NotecardSchedule storage = resolve(MODE_STORAGE, 5, true, 0, false);
+    NotecardRequestPlan storagePlan = notecardRequestPlan(&storage, false);
+    TEST_ASSERT_TRUE(storagePlan.sendOutboundInbound);
+    TEST_ASSERT_EQUAL_UINT16(60, storagePlan.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(60, storagePlan.inboundMin);
+    TEST_ASSERT_TRUE(storagePlan.sendLocation);
+    TEST_ASSERT_EQUAL_STRING("off", storagePlan.locationMode);
+    assert_no_gps_seconds(&storagePlan);
+    TEST_ASSERT_FALSE(storagePlan.sendDuration);
+
+    NotecardSchedule storageSet = resolve(MODE_STORAGE, 0, false, 15, true);
+    NotecardRequestPlan storageSetPlan = notecardRequestPlan(&storageSet, false);
+    TEST_ASSERT_EQUAL_UINT16(15, storageSetPlan.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(15, storageSetPlan.inboundMin);
+    assert_no_gps_seconds(&storageSetPlan);
+
+    NotecardSchedule sleep = resolve(MODE_SLEEP, 1440, true, 1440, true);
+    NotecardRequestPlan sleepPlan = notecardRequestPlan(&sleep, false);
+    TEST_ASSERT_TRUE(sleepPlan.sendAuxSetup);
+    TEST_ASSERT_EQUAL_STRING("minimum", sleepPlan.hubMode);
+    TEST_ASSERT_FALSE(sleepPlan.sendImmediateSync);
+    TEST_ASSERT_FALSE(sleepPlan.sendOutboundInbound);
+    TEST_ASSERT_FALSE(sleepPlan.sendDuration);
+    TEST_ASSERT_TRUE(sleepPlan.sendLocation);
+    TEST_ASSERT_EQUAL_STRING("off", sleepPlan.locationMode);
+    assert_no_gps_seconds(&sleepPlan);
+}
+
+void test_interval_only_plan_leaves_tracking_setup_off(void) {
+    NotecardSchedule transit = resolve(MODE_TRANSIT, 2, true, 20, true);
+    NotecardRequestPlan only = notecardRequestPlan(&transit, true);
+    TEST_ASSERT_TRUE(only.intervalsOnly);
+    TEST_ASSERT_FALSE(only.sendAuxSetup);
+    TEST_ASSERT_TRUE(only.sendHubMode);
+    TEST_ASSERT_EQUAL_STRING("periodic", only.hubMode);
+    TEST_ASSERT_FALSE(only.sendImmediateSync);
+    TEST_ASSERT_FALSE(only.sendDuration);
+    TEST_ASSERT_TRUE(only.sendOutboundInbound);
+    TEST_ASSERT_EQUAL_UINT16(20, only.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(20, only.inboundMin);
+    TEST_ASSERT_TRUE(only.sendLocation);
+    TEST_ASSERT_TRUE(only.sendGpsSeconds);
+    TEST_ASSERT_EQUAL_UINT32(120, only.gpsPeriodSec);
+
+    // Storage has no GPS period, so the interval path does not send location.
+    NotecardSchedule storage = resolve(MODE_STORAGE, 2, true, 20, true);
+    NotecardRequestPlan storageOnly = notecardRequestPlan(&storage, true);
+    TEST_ASSERT_FALSE(storageOnly.sendAuxSetup);
+    TEST_ASSERT_TRUE(storageOnly.sendOutboundInbound);
+    TEST_ASSERT_EQUAL_UINT16(20, storageOnly.outboundMin);
+    TEST_ASSERT_EQUAL_UINT16(20, storageOnly.inboundMin);
+    TEST_ASSERT_FALSE(storageOnly.sendLocation);
+    assert_no_gps_seconds(&storageOnly);
+    TEST_ASSERT_FALSE(storageOnly.sendDuration);
+}
+
 void test_identical_config_does_not_reconfigure(void) {
     NotecardSchedule a = resolve(MODE_TRANSIT, 5, true, 15, true);
     NotecardSchedule b = resolve(MODE_TRANSIT, 5, true, 15, true);
@@ -238,6 +338,8 @@ int main(int argc, char** argv) {
     RUN_TEST(test_demo_and_sleep_ignore_both_intervals);
     RUN_TEST(test_clamp_edges_one_and_1440);
     RUN_TEST(test_interval_only_change_reconfigures);
+    RUN_TEST(test_request_plan_fields_for_each_mode);
+    RUN_TEST(test_interval_only_plan_leaves_tracking_setup_off);
     RUN_TEST(test_identical_config_does_not_reconfigure);
     return UNITY_END();
 }
