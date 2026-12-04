@@ -213,6 +213,66 @@ describe('GET /public/devices/{serial_number}', () => {
     expect(JSON.stringify(body)).not.toContain('pat@example.com');
     expect(JSON.stringify(body)).not.toContain('Pat Owner');
   });
+
+  it('returns offline when stored status is online but last_seen is 20 minutes ago', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        status: 'online',
+        last_seen: Date.now() - 20 * 60 * 1000,
+      }),
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('offline');
+  });
+
+  it('returns online when last_seen is 1 minute ago', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        status: 'online',
+        last_seen: Date.now() - 60 * 1000,
+      }),
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('online');
+  });
+
+  it('returns offline when last_seen is missing, matching api-devices', async () => {
+    vi.mocked(resolveDevice).mockResolvedValue({
+      serial_number: 'sb01',
+      device_uid: 'dev:1234',
+      all_device_uids: ['dev:1234'],
+    });
+
+    ddbMock.on(GetCommand).resolves({
+      Item: makeDdbDevice({
+        status: 'online',
+        last_seen: undefined,
+      }),
+    });
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+    expect(JSON.parse(result.body).status).toBe('offline');
+  });
 });
 
 describe('audit logging', () => {

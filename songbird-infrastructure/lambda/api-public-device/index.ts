@@ -17,6 +17,7 @@ import {
 } from '@aws-sdk/lib-dynamodb';
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { resolveDevice } from '../shared/device-lookup';
+import { calculateDeviceStatus } from '../shared/deviceStatus';
 import { redactOwnerFields } from '../shared/redactForRole';
 import { safeStringify } from '../shared/utils';
 
@@ -163,7 +164,7 @@ function transformDevice(item: any): any {
     serial_number: item.serial_number,
     name: item.name,
     fleet: item.fleet,
-    status: item.status,
+    status: calculateDeviceStatus(item),
     last_seen: item.last_seen ? new Date(item.last_seen).toISOString() : undefined,
     mode: item.current_mode,
     pending_mode: item.pending_mode || null,
