@@ -86,17 +86,6 @@ bool envCheckModified(void);
 bool envConfigChanged(const SongbirdConfig* a, const SongbirdConfig* b);
 
 /**
- * @brief Apply mode preset values to configuration
- *
- * Updates timing-related config values based on mode presets.
- * Does not fetch from Notehub - just applies preset values.
- *
- * @param config Configuration to update
- * @param mode Mode to apply
- */
-void envApplyModePreset(SongbirdConfig* config, OperatingMode mode);
-
-/**
  * @brief Get sensor read interval for current mode (ms)
  *
  * @param config Current configuration
@@ -111,22 +100,6 @@ uint32_t envGetSensorIntervalMs(const SongbirdConfig* config);
  * @return Interval in milliseconds
  */
 uint32_t envGetCommandPollIntervalMs(const SongbirdConfig* config);
-
-/**
- * @brief Get sync interval for current mode (ms)
- *
- * @param config Current configuration
- * @return Interval in milliseconds
- */
-uint32_t envGetSyncIntervalMs(const SongbirdConfig* config);
-
-/**
- * @brief Get sleep duration for current mode (seconds)
- *
- * @param config Current configuration
- * @return Duration in seconds (0 for no sleep)
- */
-uint32_t envGetSleepDurationSec(const SongbirdConfig* config);
 
 /**
  * @brief Parse operating mode from string

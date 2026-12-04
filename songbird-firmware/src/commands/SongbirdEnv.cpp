@@ -20,8 +20,13 @@ void envInitDefaults(SongbirdConfig* config) {
     }
 
     config->mode = DEFAULT_MODE;
+    // Numeric defaults stay in the struct for logging. The Set flags stay
+    // false so the Notecard keeps the legacy hardcoded schedule until the
+    // env var is actually present.
     config->gpsIntervalMin = DEFAULT_GPS_INTERVAL_MIN;
+    config->gpsIntervalSet = false;
     config->syncIntervalMin = DEFAULT_SYNC_INTERVAL_MIN;
+    config->syncIntervalSet = false;
     config->heartbeatHours = DEFAULT_HEARTBEAT_HOURS;
 
     config->tempAlertHighC = DEFAULT_TEMP_ALERT_HIGH_C;
@@ -84,12 +89,14 @@ bool envFetchConfig(SongbirdConfig* config) {
     intVal = notecardEnvGetInt(ENV_GPS_INTERVAL_MIN, -1);
     if (intVal >= 0) {
         config->gpsIntervalMin = CLAMP(intVal, 1, 1440);
+        config->gpsIntervalSet = true;
         anySuccess = true;
     }
 
     intVal = notecardEnvGetInt(ENV_SYNC_INTERVAL_MIN, -1);
     if (intVal >= 0) {
         config->syncIntervalMin = CLAMP(intVal, 1, 1440);
+        config->syncIntervalSet = true;
         anySuccess = true;
     }
 
@@ -228,7 +235,9 @@ bool envConfigChanged(const SongbirdConfig* a, const SongbirdConfig* b) {
     // Compare all fields
     if (a->mode != b->mode) return true;
     if (a->gpsIntervalMin != b->gpsIntervalMin) return true;
+    if (a->gpsIntervalSet != b->gpsIntervalSet) return true;
     if (a->syncIntervalMin != b->syncIntervalMin) return true;
+    if (a->syncIntervalSet != b->syncIntervalSet) return true;
     if (a->heartbeatHours != b->heartbeatHours) return true;
 
     if (a->tempAlertHighC != b->tempAlertHighC) return true;
@@ -258,45 +267,6 @@ bool envConfigChanged(const SongbirdConfig* a, const SongbirdConfig* b) {
     if (a->gpsRetryIntervalMin != b->gpsRetryIntervalMin) return true;
 
     return false;
-}
-
-// =============================================================================
-// Mode Presets
-// =============================================================================
-
-void envApplyModePreset(SongbirdConfig* config, OperatingMode mode) {
-    if (config == NULL) {
-        return;
-    }
-
-    config->mode = mode;
-
-    switch (mode) {
-        case MODE_DEMO:
-            config->gpsIntervalMin = 1;
-            config->syncIntervalMin = 1;  // Continuous sync
-            config->motionSensitivity = MOTION_SENSITIVITY_HIGH;
-            break;
-
-        case MODE_TRANSIT:
-            config->gpsIntervalMin = 5;
-            config->syncIntervalMin = 15;
-            config->motionSensitivity = MOTION_SENSITIVITY_MEDIUM;
-            break;
-
-        case MODE_STORAGE:
-            config->gpsIntervalMin = 60;
-            config->syncIntervalMin = 60;
-            config->motionSensitivity = MOTION_SENSITIVITY_LOW;
-            break;
-
-        case MODE_SLEEP:
-            config->gpsIntervalMin = 0;  // Disabled
-            config->syncIntervalMin = 0;  // On motion only
-            config->motionSensitivity = MOTION_SENSITIVITY_MEDIUM;
-            config->motionWakeEnabled = true;
-            break;
-    }
 }
 
 // =============================================================================
@@ -338,33 +308,6 @@ uint32_t envGetCommandPollIntervalMs(const SongbirdConfig* config) {
             return COMMAND_POLL_SLEEP_MS;
         default:
             return COMMAND_POLL_DEMO_MS;
-    }
-}
-
-uint32_t envGetSyncIntervalMs(const SongbirdConfig* config) {
-    if (config == NULL) {
-        return MINUTES_TO_MS(DEFAULT_SYNC_INTERVAL_MIN);
-    }
-
-    return MINUTES_TO_MS(config->syncIntervalMin);
-}
-
-uint32_t envGetSleepDurationSec(const SongbirdConfig* config) {
-    if (config == NULL) {
-        return 0;
-    }
-
-    switch (config->mode) {
-        case MODE_DEMO:
-            return 0;  // No sleep in demo mode
-        case MODE_TRANSIT:
-            return config->gpsIntervalMin * 60;
-        case MODE_STORAGE:
-            return config->gpsIntervalMin * 60;
-        case MODE_SLEEP:
-            return 0;  // Wake on motion only
-        default:
-            return 0;
     }
 }
 
@@ -436,11 +379,19 @@ void envLogConfig(const SongbirdConfig* config) {
     DEBUG_SERIAL.print("  Mode: ");
     DEBUG_SERIAL.println(envGetModeName(config->mode));
     DEBUG_SERIAL.print("  GPS Interval: ");
-    DEBUG_SERIAL.print(config->gpsIntervalMin);
-    DEBUG_SERIAL.println(" min");
+    if (config->gpsIntervalSet) {
+        DEBUG_SERIAL.print(config->gpsIntervalMin);
+        DEBUG_SERIAL.println(" min");
+    } else {
+        DEBUG_SERIAL.println("unset");
+    }
     DEBUG_SERIAL.print("  Sync Interval: ");
-    DEBUG_SERIAL.print(config->syncIntervalMin);
-    DEBUG_SERIAL.println(" min");
+    if (config->syncIntervalSet) {
+        DEBUG_SERIAL.print(config->syncIntervalMin);
+        DEBUG_SERIAL.println(" min");
+    } else {
+        DEBUG_SERIAL.println("unset");
+    }
     DEBUG_SERIAL.print("  Heartbeat: ");
     DEBUG_SERIAL.print(config->heartbeatHours);
     DEBUG_SERIAL.println(" hrs");
@@ -507,17 +458,35 @@ void envLogConfigChanges(const SongbirdConfig* oldConfig, const SongbirdConfig* 
     }
 
     // Timing
-    if (oldConfig->gpsIntervalMin != newConfig->gpsIntervalMin) {
+    if (oldConfig->gpsIntervalMin != newConfig->gpsIntervalMin ||
+        oldConfig->gpsIntervalSet != newConfig->gpsIntervalSet) {
         DEBUG_SERIAL.print("  gps_interval_min: ");
-        DEBUG_SERIAL.print(oldConfig->gpsIntervalMin);
+        if (oldConfig->gpsIntervalSet) {
+            DEBUG_SERIAL.print(oldConfig->gpsIntervalMin);
+        } else {
+            DEBUG_SERIAL.print("unset");
+        }
         DEBUG_SERIAL.print(" -> ");
-        DEBUG_SERIAL.println(newConfig->gpsIntervalMin);
+        if (newConfig->gpsIntervalSet) {
+            DEBUG_SERIAL.println(newConfig->gpsIntervalMin);
+        } else {
+            DEBUG_SERIAL.println("unset");
+        }
     }
-    if (oldConfig->syncIntervalMin != newConfig->syncIntervalMin) {
+    if (oldConfig->syncIntervalMin != newConfig->syncIntervalMin ||
+        oldConfig->syncIntervalSet != newConfig->syncIntervalSet) {
         DEBUG_SERIAL.print("  sync_interval_min: ");
-        DEBUG_SERIAL.print(oldConfig->syncIntervalMin);
+        if (oldConfig->syncIntervalSet) {
+            DEBUG_SERIAL.print(oldConfig->syncIntervalMin);
+        } else {
+            DEBUG_SERIAL.print("unset");
+        }
         DEBUG_SERIAL.print(" -> ");
-        DEBUG_SERIAL.println(newConfig->syncIntervalMin);
+        if (newConfig->syncIntervalSet) {
+            DEBUG_SERIAL.println(newConfig->syncIntervalMin);
+        } else {
+            DEBUG_SERIAL.println("unset");
+        }
     }
     if (oldConfig->heartbeatHours != newConfig->heartbeatHours) {
         DEBUG_SERIAL.print("  heartbeat_hours: ");

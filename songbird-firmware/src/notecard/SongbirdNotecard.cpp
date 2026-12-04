@@ -7,6 +7,7 @@
  */
 
 #include "SongbirdNotecard.h"
+#include "SongbirdSchedule.h"
 #include "SongbirdState.h"
 #include "SongbirdLockPersist.h"
 #include "SongbirdPower.h"
@@ -139,37 +140,26 @@ Notecard* notecardGetInstance(void) {
 // Configuration
 // =============================================================================
 
-bool notecardConfigure(OperatingMode mode) {
-    if (!s_initialized) {
+bool notecardConfigure(const NotecardSchedule* schedule) {
+    if (!s_initialized || schedule == NULL || schedule->hubMode == NULL) {
         return false;
     }
 
-    // Configure hub.set
+    // Configure hub.set from the resolved schedule. Field presence matches
+    // the legacy requests: demo sends sync, outbound, inbound, and duration;
+    // periodic modes send outbound and inbound; sleep sends the mode only.
     J* req = s_notecard.newRequest("hub.set");
     JAddStringToObject(req, "product", PRODUCT_UID);
-
-    // Set mode based on operating mode
-    switch (mode) {
-        case MODE_DEMO:
-            JAddStringToObject(req, "mode", "continuous");
-            JAddBoolToObject(req, "sync", true);  // Immediate sync
-            JAddNumberToObject(req, "outbound", 1);  // 1 minute
-            JAddNumberToObject(req, "inbound", 1440);  // 24 hours (sync:true handles immediate)
-            JAddNumberToObject(req, "duration", 15);
-            break;
-        case MODE_TRANSIT:
-            JAddStringToObject(req, "mode", "periodic");
-            JAddNumberToObject(req, "outbound", 10);  // 10 minutes
-            JAddNumberToObject(req, "inbound", DEFAULT_SYNC_INTERVAL_MIN);
-            break;
-        case MODE_STORAGE:
-            JAddStringToObject(req, "mode", "periodic");
-            JAddNumberToObject(req, "outbound", 60);
-            JAddNumberToObject(req, "inbound", 60);
-            break;
-        case MODE_SLEEP:
-            JAddStringToObject(req, "mode", "minimum");
-            break;
+    JAddStringToObject(req, "mode", schedule->hubMode);
+    if (schedule->immediateSync) {
+        JAddBoolToObject(req, "sync", true);
+    }
+    if (schedule->setOutboundInbound) {
+        JAddNumberToObject(req, "outbound", schedule->outboundMin);
+        JAddNumberToObject(req, "inbound", schedule->inboundMin);
+    }
+    if (schedule->setDuration) {
+        JAddNumberToObject(req, "duration", schedule->durationMin);
     }
 
     J* rsp = notecardRequest(req);
@@ -184,14 +174,21 @@ bool notecardConfigure(OperatingMode mode) {
     s_notecard.deleteResponse(rsp);
 
     #ifdef DEBUG_MODE
-    DEBUG_SERIAL.print("[Notecard] Configured for mode ");
-    DEBUG_SERIAL.println(mode);
+    DEBUG_SERIAL.print("[Notecard] Configured hub.set ");
+    DEBUG_SERIAL.print(schedule->hubMode);
+    if (schedule->setOutboundInbound) {
+        DEBUG_SERIAL.print(" outbound ");
+        DEBUG_SERIAL.print(schedule->outboundMin);
+        DEBUG_SERIAL.print(" inbound ");
+        DEBUG_SERIAL.print(schedule->inboundMin);
+    }
+    DEBUG_SERIAL.println();
     #endif
 
     // Configure Mojo power monitoring (periodic readings)
     // Mojo is automatically detected if connected before Notecard power-on
     // Note: Mojo monitoring may be disabled later if USB power is detected
-    notecardConfigureMojo(true, mode);
+    notecardConfigureMojo(true, schedule->mode);
 
     // Enable Outboard DFU and report firmware version
     // These calls enable over-the-air firmware updates via Notehub
@@ -227,8 +224,8 @@ bool notecardConfigure(OperatingMode mode) {
         // Continue anyway - voltage readings will still work, just less accurate
     }
 
-    // Configure GPS mode based on operating mode
-    if (!notecardConfigureGPS(mode)) {
+    // Configure GPS mode based on the resolved schedule
+    if (!notecardConfigureGPS(schedule)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] Warning: GPS configuration failed");
         #endif
@@ -236,7 +233,7 @@ bool notecardConfigure(OperatingMode mode) {
     }
 
     // Configure location tracking (only enabled in transit mode)
-    if (!notecardConfigureTracking(mode)) {
+    if (!notecardConfigureTracking(schedule->mode)) {
         #ifdef DEBUG_MODE
         DEBUG_SERIAL.println("[Notecard] Warning: Tracking configuration failed");
         #endif
@@ -1065,31 +1062,15 @@ bool notecardGetSerial(char* buffer, size_t bufferSize) {
 // GPS/Location
 // =============================================================================
 
-bool notecardConfigureGPS(OperatingMode mode) {
-    if (!s_initialized) {
+bool notecardConfigureGPS(const NotecardSchedule* schedule) {
+    if (!s_initialized || schedule == NULL || schedule->locationMode == NULL) {
         return false;
     }
 
     J* req = s_notecard.newRequest("card.location.mode");
-
-    switch (mode) {
-        case MODE_DEMO:
-            // GPS off in demo - rely on triangulation only
-            JAddStringToObject(req, "mode", "off");
-            break;
-        case MODE_TRANSIT:
-            // GPS enabled for tracking - 60 second interval for good track resolution
-            JAddStringToObject(req, "mode", "periodic");
-            JAddNumberToObject(req, "seconds", 60);
-            break;
-        case MODE_STORAGE:
-            // GPS off in storage - triangulation provides sufficient location
-            JAddStringToObject(req, "mode", "off");
-            break;
-        case MODE_SLEEP:
-            // GPS off when sleeping
-            JAddStringToObject(req, "mode", "off");
-            break;
+    JAddStringToObject(req, "mode", schedule->locationMode);
+    if (schedule->setGpsSeconds) {
+        JAddNumberToObject(req, "seconds", schedule->gpsPeriodSec);
     }
 
     J* rsp = notecardRequest(req);
@@ -1102,8 +1083,15 @@ bool notecardConfigureGPS(OperatingMode mode) {
     s_notecard.deleteResponse(rsp);
 
     #ifdef DEBUG_MODE
-    DEBUG_SERIAL.print("[Notecard] GPS mode configured for ");
-    DEBUG_SERIAL.println(mode == MODE_TRANSIT ? "transit (periodic 60s)" : "off");
+    DEBUG_SERIAL.print("[Notecard] GPS mode ");
+    DEBUG_SERIAL.print(schedule->locationMode);
+    if (schedule->setGpsSeconds) {
+        DEBUG_SERIAL.print(" period ");
+        DEBUG_SERIAL.print(schedule->gpsPeriodSec);
+        DEBUG_SERIAL.println("s");
+    } else {
+        DEBUG_SERIAL.println();
+    }
     #endif
 
     return true;
@@ -1257,14 +1245,21 @@ bool notecardDisableGPS(void) {
     return true;
 }
 
-bool notecardEnableTransitGPS(void) {
+bool notecardEnableTransitGPS(const NotecardSchedule* schedule) {
     if (!s_initialized) {
         return false;
     }
 
+    // The resolver puts 60 s here when gps_interval_min is unset, and
+    // minutes * 60 when it is set. A missing schedule keeps the legacy 60 s.
+    uint32_t periodSec = 60;
+    if (schedule != NULL && schedule->setGpsSeconds && schedule->gpsPeriodSec > 0) {
+        periodSec = schedule->gpsPeriodSec;
+    }
+
     J* req = s_notecard.newRequest("card.location.mode");
     JAddStringToObject(req, "mode", "periodic");
-    JAddNumberToObject(req, "seconds", 60);  // 60-second interval for transit
+    JAddNumberToObject(req, "seconds", periodSec);
 
     J* rsp = notecardRequest(req);
     if (rsp == NULL || s_notecard.responseError(rsp)) {
@@ -1279,7 +1274,9 @@ bool notecardEnableTransitGPS(void) {
     s_notecard.deleteResponse(rsp);
 
     #ifdef DEBUG_MODE
-    DEBUG_SERIAL.println("[Notecard] GPS re-enabled for transit (periodic 60s)");
+    DEBUG_SERIAL.print("[Notecard] GPS re-enabled for transit (periodic ");
+    DEBUG_SERIAL.print(periodSec);
+    DEBUG_SERIAL.println("s)");
     #endif
 
     return true;
