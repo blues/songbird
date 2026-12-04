@@ -34,6 +34,7 @@ import {
   syncDeviceMarkers,
   type DeviceMarkerMap,
 } from '@/components/maps/deviceMarkerLayer';
+import { devicePinClass } from '@/components/maps/devicePinClass';
 import {
   formatRelativeTime,
   formatTemperature,
@@ -412,13 +413,7 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
                         </div>
                         {hasLocation && (
                           <MapPin
-                            className={`h-5 w-5 flex-shrink-0 ${
-                              device.status === 'online'
-                                ? 'text-green-500'
-                                : device.status === 'offline'
-                                ? 'text-red-500'
-                                : 'text-gray-400'
-                            }`}
+                            className={`h-5 w-5 flex-shrink-0 ${devicePinClass(device.status)}`}
                           />
                         )}
                       </div>
@@ -527,13 +522,7 @@ export function Map({ mapboxToken, selectedFleet }: MapProps) {
                 }`}
               >
                 <MapPin
-                  className={`h-8 w-8 ${
-                    device.status === 'online'
-                      ? 'text-green-500'
-                      : device.status === 'offline'
-                      ? 'text-red-500'
-                      : 'text-gray-400'
-                  }`}
+                  className={`h-8 w-8 ${devicePinClass(device.status)}`}
                   fill="currentColor"
                   strokeWidth={1.5}
                   stroke="white"
