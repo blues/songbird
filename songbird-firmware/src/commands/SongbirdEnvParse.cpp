@@ -14,11 +14,11 @@
 static const long ENV_INTERVAL_MIN_LIMIT = 1;
 static const long ENV_INTERVAL_MAX_LIMIT = 1440;
 
-bool songbirdParseWholeInt(const char* text, long* valueOut) {
+bool songbirdParseWholeInt(const char* text, long long* valueOut) {
     if (text == NULL || valueOut == NULL || text[0] == '\0') {
         return false;
     }
-    // strtol skips leading spaces. A Notehub value with a leading space is
+    // strtoll skips leading spaces. A Notehub value with a leading space is
     // not a clean integer, so require a sign or a digit in the first byte.
     if (text[0] != '+' && text[0] != '-' && (text[0] < '0' || text[0] > '9')) {
         return false;
@@ -26,8 +26,13 @@ bool songbirdParseWholeInt(const char* text, long* valueOut) {
 
     errno = 0;
     char* end = NULL;
-    long value = strtol(text, &end, 10);
-    if (end == text || end == NULL || *end != '\0' || errno == ERANGE) {
+    long long value = strtoll(text, &end, 10);
+    if (end == text || end == NULL || *end != '\0') {
+        return false;
+    }
+    // A number that does not fit in int64 is still a positive integer when
+    // strtoll stops at INT64_MAX. Negative overflow stays a reject.
+    if (errno == ERANGE && value < 0) {
         return false;
     }
     *valueOut = value;
@@ -38,7 +43,7 @@ bool envParseIntervalMin(const char* text, uint16_t* minutesOut) {
     if (minutesOut == NULL) {
         return false;
     }
-    long value = 0;
+    long long value = 0;
     if (!songbirdParseWholeInt(text, &value)) {
         return false;
     }

@@ -18,18 +18,20 @@
 /**
  * @brief Parse text as one complete base-10 integer
  *
- * Rejects NULL, empty, leading space, trailing junk, and overflow.
- * "0" and negative numbers are successful parses. The caller decides
- * whether 0 is a legal value.
+ * Uses a 64-bit parse so a 32-bit ARM long and a 64-bit host agree.
+ * Rejects NULL, empty, leading space, trailing junk, and negative overflow.
+ * Positive overflow (a value that does not fit in int64) still returns true
+ * with INT64_MAX, so a huge interval can clamp the same way 2000 does.
+ * "0" and in-range negatives are successful parses.
  */
-bool songbirdParseWholeInt(const char* text, long* valueOut);
+bool songbirdParseWholeInt(const char* text, long long* valueOut);
 
 /**
  * @brief Parse a gps_interval_min or sync_interval_min value
  *
- * Accepts a complete integer from 1 up. Values above 1440 clamp to 1440.
- * 0, negative, empty, and non-numeric text (including "15x") return false
- * so the caller treats the interval as unset.
+ * Accepts a complete integer from 1 up. Values above 1440, including a
+ * number bigger than INT32_MAX or int64, clamp to 1440. 0, negative, empty,
+ * and non-numeric text (including "15x") return false.
  */
 bool envParseIntervalMin(const char* text, uint16_t* minutesOut);
 

@@ -31,11 +31,12 @@ void test_zero_negative_and_non_numeric_are_unset(void) {
     assert_unset("15x");
     assert_unset(NULL);
 
-    long whole = 1;
+    long long whole = 1;
     TEST_ASSERT_TRUE(songbirdParseWholeInt("0", &whole));
     TEST_ASSERT_EQUAL_INT(0, (int)whole);
     TEST_ASSERT_TRUE(songbirdParseWholeInt("-5", &whole));
     TEST_ASSERT_EQUAL_INT(-5, (int)whole);
+    TEST_ASSERT_FALSE(songbirdParseWholeInt("-999999999999999999999", &whole));
     TEST_ASSERT_FALSE(songbirdParseWholeInt("abc", &whole));
     TEST_ASSERT_FALSE(songbirdParseWholeInt("", &whole));
     TEST_ASSERT_FALSE(songbirdParseWholeInt("15x", &whole));
@@ -44,6 +45,14 @@ void test_zero_negative_and_non_numeric_are_unset(void) {
 void test_above_range_clamps_to_1440(void) {
     uint16_t minutes = 0;
     TEST_ASSERT_TRUE(envParseIntervalMin("2000", &minutes));
+    TEST_ASSERT_EQUAL_UINT16(1440, minutes);
+    // Bigger than INT32_MAX. A 32-bit strtol reports ERANGE; this parse
+    // still clamps, matching the host.
+    TEST_ASSERT_TRUE(envParseIntervalMin("2147483648", &minutes));
+    TEST_ASSERT_EQUAL_UINT16(1440, minutes);
+    TEST_ASSERT_TRUE(envParseIntervalMin("99999999999", &minutes));
+    TEST_ASSERT_EQUAL_UINT16(1440, minutes);
+    TEST_ASSERT_TRUE(envParseIntervalMin("999999999999999999999", &minutes));
     TEST_ASSERT_EQUAL_UINT16(1440, minutes);
 
     bool setFlag = false;

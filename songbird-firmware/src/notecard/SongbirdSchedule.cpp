@@ -226,3 +226,28 @@ NotecardRequestPlan notecardRequestPlan(const NotecardSchedule* schedule,
 
     return plan;
 }
+
+uint32_t scheduleRetryDelayMs(uint32_t failureCount) {
+    const uint32_t capMs = 5UL * 60UL * 1000UL;
+    if (failureCount == 0) {
+        return 0;
+    }
+    uint32_t delay = SYNC_CHECK_INTERVAL_MS;
+    uint32_t steps = failureCount - 1;
+    for (uint32_t i = 0; i < steps; i++) {
+        if (delay > capMs / 2u) {
+            return capMs;
+        }
+        delay *= 2u;
+    }
+    if (delay > capMs) {
+        return capMs;
+    }
+    return delay;
+}
+
+bool scheduleRetryDue(uint32_t nowMs, uint32_t notBeforeMs) {
+    // A notBefore in the future, including across millis wrap, yields a
+    // difference above half the clock range.
+    return (uint32_t)(nowMs - notBeforeMs) <= 0x7FFFFFFFu;
+}

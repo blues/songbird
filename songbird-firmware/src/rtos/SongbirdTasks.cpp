@@ -87,9 +87,23 @@ static SongbirdConfig s_currentConfig;
 
 // Last hub.set / card.location.mode that the Notecard accepted. Compared
 // with the desired schedule from s_currentConfig. Updated only after the
-// requests succeed, so a busy bus or a failed request is retried.
+// requests succeed.
 static NotecardSchedule s_appliedSchedule;
 static bool s_haveAppliedSchedule = false;
+
+// After a failed program, wait scheduleRetryDelayMs before trying again.
+// A new desired schedule clears the streak so the first try is immediate.
+static NotecardSchedule s_retryTarget;
+static bool s_retryTargetValid = false;
+static uint32_t s_retryNotBeforeMs = 0;
+static uint32_t s_retryFailures = 0;
+static bool s_retryLogged = false;
+
+// Mode a lock toggle could not write because the config mutex was busy.
+// The main loop stores it under the lock. Never write s_currentConfig
+// without holding that mutex.
+static bool s_pendingModeValid = false;
+static OperatingMode s_pendingMode = MODE_DEMO;
 
 // =============================================================================
 // Button State (for mute toggle, transit lock, and demo lock)
@@ -672,28 +686,118 @@ static bool sendScheduleOnBus(const NotecardSchedule* desired, bool full,
     return true;
 }
 
+static void applyPendingConfigMode(void) {
+    if (!s_pendingModeValid) {
+        return;
+    }
+    if (!syncAcquireConfig(100)) {
+        return;
+    }
+    s_currentConfig.mode = s_pendingMode;
+    syncReleaseConfig();
+    s_pendingModeValid = false;
+}
+
+// Store a lock toggle's mode. If the mutex is busy, keep it pending for
+// the main loop instead of writing s_currentConfig unlocked.
+static void requestConfigMode(OperatingMode mode) {
+    if (syncAcquireConfig(100)) {
+        s_currentConfig.mode = mode;
+        syncReleaseConfig();
+        s_pendingModeValid = false;
+        return;
+    }
+    s_pendingMode = mode;
+    s_pendingModeValid = true;
+}
+
+// Lock and unlock always publish a track note and persist the lock record,
+// including when the Notecard schedule was already the target mode.
+static void publishLockTransition(OperatingMode mode) {
+    if (!syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        return;
+    }
+    queueImmediateTrackNote(mode);
+    statePersistLocks();
+    syncReleaseI2C();
+}
+
+static void noteScheduleFailure(const NotecardSchedule* desired, uint32_t nowMs) {
+    bool sameTarget = s_retryTargetValid &&
+                      !notecardScheduleNeedsReconfigure(&s_retryTarget, desired);
+    if (!sameTarget) {
+        s_retryFailures = 0;
+        s_retryLogged = false;
+    }
+    // Past this the delay is already the five-minute cap.
+    if (s_retryFailures < 16u) {
+        s_retryFailures++;
+    }
+    s_retryNotBeforeMs = nowMs + scheduleRetryDelayMs(s_retryFailures);
+    s_retryTarget = *desired;
+    s_retryTargetValid = true;
+    if (!s_retryLogged) {
+        s_retryLogged = true;
+        #ifdef DEBUG_MODE
+        DEBUG_SERIAL.print("[MainTask] Notecard schedule apply failed; next try in ");
+        DEBUG_SERIAL.print(scheduleRetryDelayMs(s_retryFailures));
+        DEBUG_SERIAL.println(" ms");
+        #endif
+    }
+}
+
+static void clearScheduleRetry(void) {
+    s_retryFailures = 0;
+    s_retryNotBeforeMs = 0;
+    s_retryTargetValid = false;
+    s_retryLogged = false;
+}
+
 // Program s_currentConfig's schedule when it differs from the last success.
-// sendTrackNoteOnModeChange is false during boot, before the host is ready.
-// A mode change still persists the lock note. The applied record moves only
-// after the Notecard requests succeed.
+// sendTrackNoteOnModeChange is false during boot and on a lock toggle.
+// The toggle publishes its own track note. A failed try waits, starting at
+// SYNC_CHECK_INTERVAL_MS and doubling to five minutes, instead of every
+// main-loop pass. The applied record moves only after the requests succeed.
 static bool programDesiredSchedule(bool sendTrackNoteOnModeChange) {
+    applyPendingConfigMode();
     NotecardSchedule desired = notecardScheduleFor(s_currentConfig.mode, &s_currentConfig);
     if (s_haveAppliedSchedule &&
         !notecardScheduleNeedsReconfigure(&s_appliedSchedule, &desired)) {
+        clearScheduleRetry();
         return true;
+    }
+    bool sameTarget = s_retryTargetValid &&
+                      !notecardScheduleNeedsReconfigure(&s_retryTarget, &desired);
+    uint32_t nowMs = millis();
+    if (sameTarget && s_retryFailures > 0 && !scheduleRetryDue(nowMs, s_retryNotBeforeMs)) {
+        return false;
+    }
+    if (!sameTarget) {
+        s_retryFailures = 0;
+        s_retryLogged = false;
     }
     bool modeChanged = s_haveAppliedSchedule && s_appliedSchedule.mode != desired.mode;
     bool full = !s_haveAppliedSchedule || modeChanged;
     bool sendTrack = sendTrackNoteOnModeChange && modeChanged;
     if (!syncAcquireI2C(I2C_MUTEX_TIMEOUT_MS)) {
+        noteScheduleFailure(&desired, nowMs);
         return false;
     }
     bool ok = sendScheduleOnBus(&desired, full, sendTrack, modeChanged);
     syncReleaseI2C();
-    if (ok) {
-        rememberAppliedSchedule(&desired, full);
+    if (!ok) {
+        noteScheduleFailure(&desired, millis());
+        return false;
     }
-    return ok;
+    clearScheduleRetry();
+    rememberAppliedSchedule(&desired, full);
+    return true;
+}
+
+static void applyLockMode(OperatingMode mode) {
+    requestConfigMode(mode);
+    programDesiredSchedule(false);
+    publishLockTransition(mode);
 }
 
 // =============================================================================
@@ -985,14 +1089,10 @@ void MainTask(void* pvParameters) {
                     stateSetDemoLock(false, MODE_DEMO);
                     stateSetMode(previousMode);
 
-                    // Apply the restored mode
-                    if (syncAcquireConfig(100)) {
-                        s_currentConfig.mode = previousMode;
-                        syncReleaseConfig();
-                    } else {
-                        s_currentConfig.mode = previousMode;
-                    }
-                    programDesiredSchedule(true);
+                    // Schedule apply and the track note are separate. The note and
+                    // the lock record are written even when demo was already
+                    // the programmed schedule.
+                    applyLockMode(previousMode);
 
                     audioQueueEvent(AUDIO_EVENT_DEMO_LOCK_OFF);
                     stateUpdateLockLED();
@@ -1007,14 +1107,7 @@ void MainTask(void* pvParameters) {
                     stateSetDemoLock(true, currentMode);
                     stateSetMode(MODE_DEMO);
 
-                    // Apply demo mode
-                    if (syncAcquireConfig(100)) {
-                        s_currentConfig.mode = MODE_DEMO;
-                        syncReleaseConfig();
-                    } else {
-                        s_currentConfig.mode = MODE_DEMO;
-                    }
-                    programDesiredSchedule(true);
+                    applyLockMode(MODE_DEMO);
 
                     audioQueueEvent(AUDIO_EVENT_DEMO_LOCK_ON);
                     stateUpdateLockLED();
@@ -1047,14 +1140,7 @@ void MainTask(void* pvParameters) {
                     stateSetTransitLock(false, MODE_DEMO);
                     stateSetMode(previousMode);
 
-                    // Apply the restored mode
-                    if (syncAcquireConfig(100)) {
-                        s_currentConfig.mode = previousMode;
-                        syncReleaseConfig();
-                    } else {
-                        s_currentConfig.mode = previousMode;
-                    }
-                    programDesiredSchedule(true);
+                    applyLockMode(previousMode);
 
                     audioQueueEvent(AUDIO_EVENT_TRANSIT_LOCK_OFF);
                     stateUpdateLockLED();
@@ -1069,14 +1155,7 @@ void MainTask(void* pvParameters) {
                     stateSetTransitLock(true, currentMode);
                     stateSetMode(MODE_TRANSIT);
 
-                    // Apply transit mode
-                    if (syncAcquireConfig(100)) {
-                        s_currentConfig.mode = MODE_TRANSIT;
-                        syncReleaseConfig();
-                    } else {
-                        s_currentConfig.mode = MODE_TRANSIT;
-                    }
-                    programDesiredSchedule(true);
+                    applyLockMode(MODE_TRANSIT);
 
                     audioQueueEvent(AUDIO_EVENT_TRANSIT_LOCK_ON);
                     stateUpdateLockLED();
@@ -1164,9 +1243,8 @@ void MainTask(void* pvParameters) {
             }
         }
 
-        // Retry a schedule the Notecard has not accepted yet. An unchanged
-        // mode sends only the interval requests; a mode change does the
-        // full configure. Success is what advances s_appliedSchedule.
+        // A failed program waits, from 5 s doubling to 5 min. A new desired
+        // schedule tries immediately. Success advances s_appliedSchedule.
         programDesiredSchedule(true);
 
         vTaskDelay(pdMS_TO_TICKS(MAIN_LOOP_INTERVAL_MS));

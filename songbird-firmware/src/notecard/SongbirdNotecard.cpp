@@ -1364,11 +1364,13 @@ int32_t notecardEnvGetInt(const char* name, int32_t defaultValue) {
     }
     // "15x" and "abc" are not integers. 0 is a real zero; the interval
     // fetch does not use this helper, and it treats 0 as unset itself.
-    long value = 0;
+    // A value outside int32 stays at the caller's default. Interval text
+    // above 1440 is clamped by envParseIntervalMin, not here.
+    long long value = 0;
     if (!songbirdParseWholeInt(buffer, &value)) {
         return defaultValue;
     }
-    if (value > 2147483647L || value < (-2147483647L - 1)) {
+    if (value > 2147483647LL || value < (-2147483647LL - 1)) {
         return defaultValue;
     }
     return (int32_t)value;

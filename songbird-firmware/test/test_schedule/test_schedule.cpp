@@ -299,6 +299,25 @@ void test_interval_only_plan_leaves_tracking_setup_off(void) {
     TEST_ASSERT_FALSE(storageOnly.sendDuration);
 }
 
+void test_schedule_retry_backoff(void) {
+    TEST_ASSERT_EQUAL_UINT32(0, scheduleRetryDelayMs(0));
+    TEST_ASSERT_EQUAL_UINT32(SYNC_CHECK_INTERVAL_MS, scheduleRetryDelayMs(1));
+    TEST_ASSERT_EQUAL_UINT32(SYNC_CHECK_INTERVAL_MS * 2u, scheduleRetryDelayMs(2));
+    TEST_ASSERT_EQUAL_UINT32(160000u, scheduleRetryDelayMs(6));
+    TEST_ASSERT_EQUAL_UINT32(5u * 60u * 1000u, scheduleRetryDelayMs(7));
+    TEST_ASSERT_EQUAL_UINT32(5u * 60u * 1000u, scheduleRetryDelayMs(30));
+
+    TEST_ASSERT_TRUE(scheduleRetryDue(0, 0));
+    TEST_ASSERT_TRUE(scheduleRetryDue(1000, 0));
+    TEST_ASSERT_FALSE(scheduleRetryDue(1000, 6000));
+    TEST_ASSERT_TRUE(scheduleRetryDue(6000, 6000));
+    TEST_ASSERT_TRUE(scheduleRetryDue(7000, 6000));
+    // notBefore just after a millis wrap is still in the future.
+    TEST_ASSERT_FALSE(scheduleRetryDue(0xFFFFFFF0u, 10u));
+    // now just after the wrap is due for a notBefore from before the wrap.
+    TEST_ASSERT_TRUE(scheduleRetryDue(10u, 0xFFFFFFF0u));
+}
+
 void test_identical_config_does_not_reconfigure(void) {
     NotecardSchedule a = resolve(MODE_TRANSIT, 5, true, 15, true);
     NotecardSchedule b = resolve(MODE_TRANSIT, 5, true, 15, true);
@@ -340,6 +359,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_interval_only_change_reconfigures);
     RUN_TEST(test_request_plan_fields_for_each_mode);
     RUN_TEST(test_interval_only_plan_leaves_tracking_setup_off);
+    RUN_TEST(test_schedule_retry_backoff);
     RUN_TEST(test_identical_config_does_not_reconfigure);
     return UNITY_END();
 }

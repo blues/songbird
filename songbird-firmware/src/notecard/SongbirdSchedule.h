@@ -112,4 +112,11 @@ typedef struct {
 NotecardRequestPlan notecardRequestPlan(const NotecardSchedule* schedule,
                                         bool intervalsOnly);
 
+// Backoff for a failed Notecard schedule program. The first try is
+// immediate (failureCount 0, or notBeforeMs already reached). After a
+// failure the wait starts at SYNC_CHECK_INTERVAL_MS and doubles, capped
+// at five minutes. nowMs and notBeforeMs are millis() values and wrap.
+uint32_t scheduleRetryDelayMs(uint32_t failureCount);
+bool scheduleRetryDue(uint32_t nowMs, uint32_t notBeforeMs);
+
 #endif // SONGBIRD_SCHEDULE_H
