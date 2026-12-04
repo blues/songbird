@@ -484,8 +484,8 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
 
       <Dialog open={showConfig} onOpenChange={setShowConfig}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-xl">
-          <DialogHeader className="sr-only">
-            <DialogTitle>Device configuration</DialogTitle>
+          <DialogHeader>
+            <DialogTitle>Device Configuration</DialogTitle>
             <DialogDescription>
               Configuration for {device.name || device.serial_number}
             </DialogDescription>

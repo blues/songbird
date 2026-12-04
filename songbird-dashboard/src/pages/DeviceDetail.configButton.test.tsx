@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { DeviceDetail } from './DeviceDetail';
@@ -17,6 +17,7 @@ beforeAll(() => {
 });
 
 const mockUseDeviceConfig = vi.fn();
+const mockUpdateMutate = vi.fn();
 
 vi.mock('@/hooks/useDevices', () => ({
   useDevice: () => ({
@@ -72,7 +73,7 @@ vi.mock(import('@/hooks/useAuth'), async (importOriginal) => ({
 
 vi.mock('@/hooks/useConfig', () => ({
   useDeviceConfig: (...args: unknown[]) => mockUseDeviceConfig(...args),
-  useUpdateDeviceConfig: () => ({ mutate: vi.fn(), isPending: false }),
+  useUpdateDeviceConfig: () => ({ mutate: mockUpdateMutate, isPending: false }),
   useSetDeviceWifi: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
 }));
 
@@ -114,12 +115,31 @@ function renderDetail() {
 
 describe('DeviceDetail Config button', () => {
   beforeEach(() => {
+    mockUpdateMutate.mockReset();
     mockUseDeviceConfig.mockReset();
     mockUseDeviceConfig.mockReturnValue({
-      data: { config: { mode: 'demo' } },
+      data: {
+        config: {
+          mode: 'demo',
+          gps_interval_min: 5,
+          sync_interval_min: 15,
+          motion_sensitivity: 'medium',
+        },
+      },
       isLoading: false,
     });
   });
+
+  function openConfig() {
+    renderDetail();
+    fireEvent.click(screen.getByRole('button', { name: 'Config' }));
+    return screen.getByRole('dialog', { name: /device configuration/i });
+  }
+
+  function selectMotion(level: string) {
+    fireEvent.click(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(screen.getByRole('option', { name: level }));
+  }
 
   it('opens this device\'s configuration panel', () => {
     renderDetail();
@@ -130,7 +150,7 @@ describe('DeviceDetail Config button', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Config' }));
 
-    const dialog = screen.getByRole('dialog', { name: 'Device configuration' });
+    const dialog = screen.getByRole('dialog', { name: /device configuration/i });
     expect(dialog).toBeInTheDocument();
     expect(screen.getAllByText('Device Configuration')).toHaveLength(1);
     expect(mockUseDeviceConfig).toHaveBeenCalledWith('sb-01');
@@ -141,5 +161,38 @@ describe('DeviceDetail Config button', () => {
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByText('Device Configuration')).not.toBeInTheDocument();
+  });
+
+  it('renders one configuration heading and one close button', () => {
+    const dialog = openConfig();
+
+    expect(within(dialog).getAllByRole('heading', { name: /device configuration/i })).toHaveLength(1);
+    expect(within(dialog).getAllByRole('button', { name: /^close$/i })).toHaveLength(1);
+    expect(within(dialog).queryByRole('button', { name: '✕' })).not.toBeInTheDocument();
+  });
+
+  it('closes the dialog when Apply Changes succeeds', () => {
+    mockUpdateMutate.mockImplementation((_vars, options: { onSuccess?: () => void }) => {
+      options.onSuccess?.();
+    });
+    openConfig();
+    selectMotion('High');
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    expect(mockUpdateMutate).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('keeps the dialog open and shows the error when Apply Changes fails', () => {
+    mockUpdateMutate.mockImplementation((_vars, options: { onError?: (error: Error) => void }) => {
+      options.onError?.(new Error('Notehub rejected the update'));
+    });
+    openConfig();
+    selectMotion('High');
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const dialog = screen.getByRole('dialog', { name: /device configuration/i });
+    expect(dialog).toBeInTheDocument();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent('Notehub rejected the update');
   });
 });
