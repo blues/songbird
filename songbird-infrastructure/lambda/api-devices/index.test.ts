@@ -25,6 +25,9 @@ beforeEach(() => {
   ddbMock.reset();
   vi.mocked(resolveDevice).mockReset();
   vi.mocked(getAliasBySerial).mockReset();
+  // TableName is required. A ScanCommand mock with no table name also matches this
+  // scan, so a device fixture must not be registered that way.
+  ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({ Items: [] });
 });
 
 function withGroups(
@@ -122,7 +125,7 @@ describe('handler routing', () => {
 describe('GET /devices - list devices', () => {
   it('returns all devices via scan', async () => {
     const devices = [makeDdbDevice(), makeDdbDevice({ device_uid: 'dev:5678', serial_number: 'songbird02-bds' })];
-    ddbMock.on(ScanCommand).resolves({ Items: devices });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: devices });
 
     const event = makeEvent();
 
@@ -134,6 +137,7 @@ describe('GET /devices - list devices', () => {
     expect(body.count).toBe(2);
     expect(body.stats).toBeDefined();
     expect(body.stats.total).toBe(2);
+    expect(body.devices[0].device_uid_history).toBeUndefined();
   });
 
   it('filters by fleet using GSI', async () => {
@@ -165,7 +169,7 @@ describe('GET /devices - list devices', () => {
   });
 
   it('returns empty array when no devices', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [] });
 
     const event = makeEvent();
     const result = await handler(event);
@@ -173,6 +177,150 @@ describe('GET /devices - list devices', () => {
     const body = JSON.parse(result.body);
     expect(body.devices).toEqual([]);
     expect(body.count).toBe(0);
+  });
+
+  // songbird-20 swapped on Nov 13, 2026. The retired Notecard row stays in the
+  // devices table; the alias points at the live Notecard.
+  const RETIRED_UID = 'dev:862063070125062';
+  const CURRENT_UID = 'dev:868531061600081';
+  const SWAPPED_SERIAL = 'songbird-20';
+
+  function songbird20SwapRows(now: number) {
+    return [
+      makeDdbDevice({
+        device_uid: RETIRED_UID,
+        serial_number: SWAPPED_SERIAL,
+        last_seen: now - 20 * 24 * 60 * 60 * 1000,
+        voltage: 4.191,
+        status: 'offline',
+      }),
+      makeDdbDevice({
+        device_uid: CURRENT_UID,
+        serial_number: SWAPPED_SERIAL,
+        last_seen: now,
+        voltage: 3.846,
+        status: 'online',
+      }),
+    ];
+  }
+
+  function songbird20Alias() {
+    return {
+      serial_number: SWAPPED_SERIAL,
+      device_uid: CURRENT_UID,
+      previous_device_uids: [RETIRED_UID],
+    };
+  }
+
+  function expectOnlyCurrentSongbird20(body: any, now: number) {
+    expect(body.devices).toHaveLength(1);
+    expect(body.count).toBe(1);
+    const device = body.devices[0];
+    expect(device.device_uid).toBe(CURRENT_UID);
+    expect(device.serial_number).toBe(SWAPPED_SERIAL);
+    expect(device.voltage).toBe(3.846);
+    expect(device.last_seen).toBe(new Date(now).toISOString());
+    expect(device.device_uid_history).toEqual([RETIRED_UID]);
+    expect(body.devices.map((d: { device_uid: string }) => d.device_uid)).not.toContain(RETIRED_UID);
+    expect(body.stats.total).toBe(1);
+    expect(body.stats.online).toBe(1);
+    expect(body.stats.offline).toBe(0);
+  }
+
+  it('hides the retired songbird-20 uid left behind by a Notecard swap', async () => {
+    const now = Date.now();
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({
+      Items: songbird20SwapRows(now),
+    });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({
+      Items: [songbird20Alias()],
+    });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+    expectOnlyCurrentSongbird20(JSON.parse(result.body), now);
+  });
+
+  it('hides the retired songbird-20 uid on the fleet index', async () => {
+    const now = Date.now();
+    ddbMock.on(QueryCommand).resolves({ Items: songbird20SwapRows(now) });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({
+      Items: [songbird20Alias()],
+    });
+
+    const result = await handler(makeEvent({
+      queryStringParameters: { fleet: 'default' },
+    }));
+    expect(result.statusCode).toBe(200);
+    expect(ddbMock.commandCalls(QueryCommand)[0].args[0].input.IndexName).toBe('fleet-index');
+    expectOnlyCurrentSongbird20(JSON.parse(result.body), now);
+  });
+
+  it('hides the retired songbird-20 uid on the status index', async () => {
+    const now = Date.now();
+    ddbMock.on(QueryCommand).resolves({ Items: songbird20SwapRows(now) });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({
+      Items: [songbird20Alias()],
+    });
+
+    const result = await handler(makeEvent({
+      queryStringParameters: { status: 'online' },
+    }));
+    expect(result.statusCode).toBe(200);
+    expect(ddbMock.commandCalls(QueryCommand)[0].args[0].input.IndexName).toBe('status-index');
+    expectOnlyCurrentSongbird20(JSON.parse(result.body), now);
+  });
+
+  it('reads a later aliases-table page before deciding which uid is current', async () => {
+    const now = Date.now();
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({
+      Items: songbird20SwapRows(now),
+    });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).callsFake(
+      (input: { ExclusiveStartKey?: Record<string, unknown> }) => {
+        if (!input.ExclusiveStartKey) {
+          return {
+            Items: [{ serial_number: 'songbird-01', device_uid: 'dev:other' }],
+            LastEvaluatedKey: { serial_number: 'songbird-01' },
+          };
+        }
+        return { Items: [songbird20Alias()] };
+      },
+    );
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+
+    const aliasScans = ddbMock.commandCalls(ScanCommand, {
+      TableName: process.env.DEVICE_ALIASES_TABLE,
+    });
+    expect(aliasScans).toHaveLength(2);
+    expect(aliasScans[1].args[0].input.ExclusiveStartKey).toEqual({ serial_number: 'songbird-01' });
+    expectOnlyCurrentSongbird20(JSON.parse(result.body), now);
+  });
+
+  it('keeps the retired songbird-20 row when the current uid was not fetched', async () => {
+    const now = Date.now();
+    const [retired] = songbird20SwapRows(now);
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({
+      Items: [retired],
+    });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICE_ALIASES_TABLE }).resolves({
+      Items: [songbird20Alias()],
+    });
+
+    const result = await handler(makeEvent());
+    expect(result.statusCode).toBe(200);
+
+    const body = JSON.parse(result.body);
+    expect(body.devices).toHaveLength(1);
+    expect(body.count).toBe(1);
+    expect(body.devices[0].device_uid).toBe(RETIRED_UID);
+    expect(body.devices[0].serial_number).toBe(SWAPPED_SERIAL);
+    expect(body.devices[0].voltage).toBe(4.191);
+    expect(body.stats.total).toBe(1);
+    expect(body.stats.offline).toBe(1);
+    expect(body.stats.online).toBe(0);
   });
 });
 
@@ -470,7 +618,7 @@ describe('device transformation', () => {
 describe('device status calculation', () => {
   it('returns online when seen within 15 minutes', async () => {
     const device = makeDdbDevice({ last_seen: Date.now() - 60000 }); // 1 min ago
-    ddbMock.on(ScanCommand).resolves({ Items: [device] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [device] });
 
     const event = makeEvent();
     const result = await handler(event);
@@ -481,7 +629,7 @@ describe('device status calculation', () => {
 
   it('returns offline when seen more than 15 minutes ago', async () => {
     const device = makeDdbDevice({ last_seen: Date.now() - 20 * 60 * 1000 }); // 20 min ago
-    ddbMock.on(ScanCommand).resolves({ Items: [device] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [device] });
 
     const event = makeEvent();
     const result = await handler(event);
@@ -492,7 +640,7 @@ describe('device status calculation', () => {
 
   it('returns alert when status is explicitly alert', async () => {
     const device = makeDdbDevice({ status: 'alert', last_seen: Date.now() });
-    ddbMock.on(ScanCommand).resolves({ Items: [device] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [device] });
 
     const event = makeEvent();
     const result = await handler(event);
@@ -521,7 +669,7 @@ describe('fleet stats calculation', () => {
       makeDdbDevice({ device_uid: 'dev:3', fleet: 'demo', status: 'alert' }),
       makeDdbDevice({ device_uid: 'dev:4', fleet: 'demo', last_seen: Date.now() - 60000, voltage: 3.0 }),
     ];
-    ddbMock.on(ScanCommand).resolves({ Items: devices });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: devices });
 
     const event = makeEvent();
     const result = await handler(event);
@@ -660,7 +808,7 @@ describe('owner redaction', () => {
   }
 
   it('omits owner fields from the device list for a viewer', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [ownedDevice()] });
 
     const result = await handler(withGroups('Viewer'));
     const device = JSON.parse(result.body).devices[0];
@@ -672,7 +820,7 @@ describe('owner redaction', () => {
   });
 
   it('omits owner fields from the device list when groups are missing', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [ownedDevice()] });
 
     const result = await handler(makeEvent());
     const device = JSON.parse(result.body).devices[0];
@@ -682,7 +830,7 @@ describe('owner redaction', () => {
   });
 
   it('keeps owner fields in the device list for an admin', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [ownedDevice()] });
 
     const result = await handler(withGroups('Admin'));
     const device = JSON.parse(result.body).devices[0];
@@ -692,7 +840,7 @@ describe('owner redaction', () => {
   });
 
   it('omits owner fields for API Gateway viewer claims and keeps them when Admin is present', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [ownedDevice()] });
 
     for (const claim of ['[Viewer]', '["Viewer"]', 'viewer']) {
       const result = await handler(withGroups(claim));
@@ -710,7 +858,7 @@ describe('owner redaction', () => {
   });
 
   it('keeps owner fields for Sales and FieldEngineering', async () => {
-    ddbMock.on(ScanCommand).resolves({ Items: [ownedDevice()] });
+    ddbMock.on(ScanCommand, { TableName: process.env.DEVICES_TABLE }).resolves({ Items: [ownedDevice()] });
 
     for (const group of ['Sales', 'FieldEngineering']) {
       const result = await handler(withGroups(group));
