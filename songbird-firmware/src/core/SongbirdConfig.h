@@ -21,7 +21,7 @@
 #endif
 
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "1.7.17"
+#define FIRMWARE_VERSION "1.7.18"
 #endif
 
 // Firmware metadata for Outboard DFU (ODFU)
