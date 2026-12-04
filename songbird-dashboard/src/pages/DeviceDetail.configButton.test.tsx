@@ -169,6 +169,7 @@ describe('DeviceDetail Config button', () => {
     expect(within(dialog).getAllByRole('heading', { name: /device configuration/i })).toHaveLength(1);
     expect(within(dialog).getAllByRole('button', { name: /^close$/i })).toHaveLength(1);
     expect(within(dialog).queryByRole('button', { name: '✕' })).not.toBeInTheDocument();
+    expect(dialog).toHaveAccessibleDescription(/configuration for kit one/i);
   });
 
   it('closes the dialog when Apply Changes succeeds', () => {
@@ -180,6 +181,13 @@ describe('DeviceDetail Config button', () => {
     fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
 
     expect(mockUpdateMutate).toHaveBeenCalledTimes(1);
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent).toMatchObject({
+      mode: 'demo',
+      motion_sensitivity: 'high',
+    });
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent).not.toHaveProperty('sync_interval_min');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 

@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Lock, Satellite, Wifi, Eye, EyeOff, Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
@@ -61,6 +61,8 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
   const [localConfig, setLocalConfig] = useState<Partial<DeviceConfig>>({});
   const [hasChanges, setHasChanges] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
+  const hasChangesRef = useRef(false);
+  hasChangesRef.current = hasChanges;
 
   // Wi-Fi configuration state
   const [wifiSsid, setWifiSsid] = useState('');
@@ -70,17 +72,20 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
 
   // Initialize local config when data loads. A pending mode replaces the saved
   // mode so the select and the interval preset describe the same schedule.
+  // Skip that reset once the user has edited: a device poll can clear
+  // pending_mode while this dialog is still open.
   useEffect(() => {
-    if (configData?.config) {
-      const mode = modeShownInConfig({
-        savedMode: configData.config.mode,
-        pendingMode,
-        currentMode,
-      });
-      setLocalConfig({ ...configData.config, mode });
-      setHasChanges(false);
-      setApplyError(null);
+    if (!configData?.config || hasChangesRef.current) {
+      return;
     }
+    const mode = modeShownInConfig({
+      savedMode: configData.config.mode,
+      pendingMode,
+      currentMode,
+    });
+    setLocalConfig({ ...configData.config, mode });
+    setHasChanges(false);
+    setApplyError(null);
   }, [configData, pendingMode, currentMode]);
 
   const updateLocalConfig = <K extends keyof DeviceConfig>(
@@ -93,8 +98,14 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
 
   const handleApply = () => {
     setApplyError(null);
+    // gps_interval_min and sync_interval_min are not editable. The rows show
+    // the firmware preset, and the device ignores the stored numbers, so
+    // writing them again would reassert a stale schedule.
+    const config: Partial<DeviceConfig> = { ...localConfig };
+    delete config.gps_interval_min;
+    delete config.sync_interval_min;
     updateConfig.mutate(
-      { serialNumber, config: localConfig },
+      { serialNumber, config },
       {
         onSuccess: () => {
           setHasChanges(false);

@@ -196,8 +196,9 @@ describe('ConfigPanel', () => {
       },
       isLoading: false,
     });
-    renderPanel({ pendingMode: 'storage', currentMode: 'transit' });
+    renderPanel({ currentMode: 'transit' });
 
+    expect(screen.getAllByRole('combobox')[0]).toHaveTextContent(/Storage/);
     const syncGroup = screen.getByRole('group', { name: 'Sync Interval' });
     expect(screen.getByRole('group', { name: 'GPS Interval' })).toHaveTextContent('Off');
     expect(syncGroup).toHaveTextContent('60 min');
@@ -229,6 +230,18 @@ describe('ConfigPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
 
     expect(mockUpdateMutate).toHaveBeenCalledTimes(1);
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent).toMatchObject({
+      mode: 'demo',
+      motion_sensitivity: 'high',
+      temp_alert_high_c: 35,
+      temp_alert_low_c: 0,
+      humidity_alert_high: 80,
+      audio_enabled: true,
+      audio_volume: 50,
+    });
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent).not.toHaveProperty('sync_interval_min');
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
@@ -248,5 +261,80 @@ describe('ConfigPanel', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Notehub rejected the update');
     expect(screen.getByRole('button', { name: /apply changes/i })).toBeInTheDocument();
     expect(screen.getByText('Operating Mode')).toBeInTheDocument();
+  });
+
+  it('sends the selected mode and the other settings without stored intervals', () => {
+    renderPanel({ currentMode: 'demo' });
+
+    fireEvent.click(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(screen.getByRole('option', { name: /Storage/ }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.mode).toBe('storage');
+    expect(sent.temp_alert_high_c).toBe(35);
+    expect(sent.audio_enabled).toBe(true);
+    expect(sent.audio_volume).toBe(50);
+    expect(sent.motion_sensitivity).toBe('medium');
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent).not.toHaveProperty('sync_interval_min');
+  });
+
+  it('follows a newly pending mode when there are no unsaved edits', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: storedTransitIntervals },
+      isLoading: false,
+    });
+    const { rerender } = render(
+      <ConfigPanel serialNumber="sb01" currentMode="transit" />
+    );
+    expect(screen.getByRole('group', { name: 'GPS Interval' })).toHaveTextContent('60 sec');
+
+    rerender(<ConfigPanel serialNumber="sb01" pendingMode="sleep" currentMode="transit" />);
+
+    expect(screen.getByText(/mode change to "Sleep" is pending/i)).toBeInTheDocument();
+    expect(screen.getAllByRole('combobox')[0]).toHaveTextContent(/Sleep/);
+    expect(screen.getByRole('group', { name: 'GPS Interval' })).toHaveTextContent('Off');
+    expect(screen.getByRole('group', { name: 'Sync Interval' })).toHaveTextContent('On motion');
+    expect(screen.getByRole('button', { name: /apply changes/i })).toBeDisabled();
+  });
+
+  it('keeps unsaved edits and the apply error when the device catches up', () => {
+    const onClose = vi.fn();
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: storedTransitIntervals },
+      isLoading: false,
+    });
+    mockUpdateMutate.mockImplementation((_vars, options: { onError?: (error: Error) => void }) => {
+      options.onError?.(new Error('Notehub rejected the update'));
+    });
+    const { rerender } = render(
+      <ConfigPanel
+        serialNumber="sb01"
+        pendingMode="storage"
+        currentMode="transit"
+        onClose={onClose}
+      />
+    );
+
+    fireEvent.click(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(screen.getByRole('option', { name: 'High' }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent('Notehub rejected the update');
+
+    rerender(
+      <ConfigPanel
+        serialNumber="sb01"
+        pendingMode={null}
+        currentMode="storage"
+        onClose={onClose}
+      />
+    );
+
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Notehub rejected the update');
+    expect(screen.getAllByRole('combobox')[1]).toHaveTextContent(/High/);
+    expect(screen.getByRole('button', { name: /apply changes/i })).toBeEnabled();
+    expect(screen.getByRole('group', { name: 'Sync Interval' })).toHaveTextContent('60 min');
   });
 });
