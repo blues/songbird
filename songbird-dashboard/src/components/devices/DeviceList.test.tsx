@@ -100,6 +100,32 @@ describe('DeviceList', () => {
     expect(cards[2]).toHaveTextContent('Oldest');
   });
 
+  it('sorts an unparseable last_seen with the oldest activity', () => {
+    const devices = [
+      makeDevice({ device_uid: 'dev:invalid', name: 'Invalid', last_seen: 'not-a-date' }),
+      makeDevice({ device_uid: 'dev:older', name: 'Older', last_seen: '2024-01-01T00:00:00Z' }),
+      makeDevice({ device_uid: 'dev:newer', name: 'Newer', last_seen: '2024-06-01T00:00:00Z' }),
+    ];
+
+    render(<DeviceList devices={devices} />);
+
+    const names = () => screen.getAllByTestId(/^device-/).map((card) => card.textContent);
+    expect(names()).toEqual([
+      expect.stringContaining('Newer'),
+      expect.stringContaining('Older'),
+      expect.stringContaining('Invalid'),
+    ]);
+
+    fireEvent.click(screen.getByRole('combobox'));
+    fireEvent.click(screen.getByRole('option', { name: 'Last Activity (oldest)' }));
+
+    expect(names()).toEqual([
+      expect.stringContaining('Invalid'),
+      expect.stringContaining('Older'),
+      expect.stringContaining('Newer'),
+    ]);
+  });
+
   it('offers owner sort for an admin and hides it for a viewer', () => {
     render(<DeviceList devices={[makeDevice()]} />);
     fireEvent.click(screen.getByRole('combobox'));

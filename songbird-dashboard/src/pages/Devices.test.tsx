@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { Alert, Device } from '@/types';
 import { Devices } from './Devices';
@@ -64,6 +64,10 @@ function alert(id: string, device_uid: string): Alert {
     created_at: 1,
     acknowledged: false,
   };
+}
+
+function tableBodyRows() {
+  return within(screen.getByRole('table')).getAllByRole('row').slice(1);
 }
 
 function renderDevices(devices: Device[], alerts: Alert[]) {
@@ -132,5 +136,82 @@ describe('Devices alert summary', () => {
     renderDevices([device('dev:1')], [alert('a1', ORPHAN_UID)]);
 
     expect(screen.queryByText(/with alerts/)).not.toBeInTheDocument();
+  });
+});
+
+describe('Devices last activity sort', () => {
+  it('lists the newer device first by default and the older device first when reversed', () => {
+    const older = device('dev:older');
+    const newer = device('dev:newer');
+    older.name = 'Older Device';
+    newer.name = 'Newer Device';
+    older.last_seen = '2024-01-01T00:00:00Z';
+    newer.last_seen = '2024-06-01T00:00:00Z';
+
+    renderDevices([older, newer], []);
+
+    const rows = tableBodyRows();
+    expect(rows[0]).toHaveTextContent('Newer Device');
+    expect(rows[1]).toHaveTextContent('Older Device');
+
+    fireEvent.click(screen.getByRole('columnheader', { name: 'Last Seen' }));
+
+    const reversed = tableBodyRows();
+    expect(reversed[0]).toHaveTextContent('Older Device');
+    expect(reversed[1]).toHaveTextContent('Newer Device');
+  });
+
+  it('treats a missing last_seen as the oldest activity', () => {
+    const older = device('dev:older');
+    const newer = device('dev:newer');
+    const never = device('dev:never');
+    older.name = 'Older Device';
+    newer.name = 'Newer Device';
+    never.name = 'Never Seen';
+    older.last_seen = '2024-01-01T00:00:00Z';
+    newer.last_seen = '2024-06-01T00:00:00Z';
+    Object.assign(never, { last_seen: null });
+
+    renderDevices([never, older, newer], []);
+
+    expect(tableBodyRows().map((row) => row.textContent)).toEqual([
+      expect.stringContaining('Newer Device'),
+      expect.stringContaining('Older Device'),
+      expect.stringContaining('Never Seen'),
+    ]);
+
+    fireEvent.click(screen.getByRole('columnheader', { name: 'Last Seen' }));
+
+    expect(tableBodyRows().map((row) => row.textContent)).toEqual([
+      expect.stringContaining('Never Seen'),
+      expect.stringContaining('Older Device'),
+      expect.stringContaining('Newer Device'),
+    ]);
+  });
+
+  it('sorts an unparseable last_seen with the oldest activity', () => {
+    const older = device('dev:older');
+    const newer = device('dev:newer');
+    const invalid = device('dev:invalid');
+    older.name = 'Older';
+    newer.name = 'Newer';
+    invalid.name = 'Invalid';
+    older.last_seen = '2024-01-01T00:00:00Z';
+    newer.last_seen = '2024-06-01T00:00:00Z';
+    invalid.last_seen = 'not-a-date';
+
+    renderDevices([invalid, older, newer], []);
+
+    const rows = tableBodyRows();
+    expect(rows[0]).toHaveTextContent('Newer');
+    expect(rows[1]).toHaveTextContent('Older');
+    expect(rows[2]).toHaveTextContent('Invalid');
+
+    fireEvent.click(screen.getByRole('columnheader', { name: 'Last Seen' }));
+
+    const reversed = tableBodyRows();
+    expect(reversed[0]).toHaveTextContent('Invalid');
+    expect(reversed[1]).toHaveTextContent('Older');
+    expect(reversed[2]).toHaveTextContent('Newer');
   });
 });

@@ -48,6 +48,7 @@ import {
   formatMode,
   formatRelativeTime,
 } from '@/utils/formatters';
+import { toEpochMs } from '@/utils/epoch';
 import type { Alert, Device, LocationSource, NotehubFleet } from '@/types';
 
 type SortField = 'name' | 'serial_number' | 'owner' | 'status' | 'temperature' | 'battery' | 'last_seen';
@@ -203,9 +204,9 @@ export function Devices() {
           comparison = (a.voltage || 0) - (b.voltage || 0);
           break;
         case 'last_seen': {
-          const timeA = a.last_seen ? new Date(a.last_seen).getTime() : 0;
-          const timeB = b.last_seen ? new Date(b.last_seen).getTime() : 0;
-          comparison = timeB - timeA; // Most recent first by default
+          const timeA = toEpochMs(a.last_seen) ?? 0;
+          const timeB = toEpochMs(b.last_seen) ?? 0;
+          comparison = timeA - timeB;
           break;
         }
       }
