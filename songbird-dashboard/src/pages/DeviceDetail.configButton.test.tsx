@@ -18,21 +18,21 @@ beforeAll(() => {
 
 const mockUseDeviceConfig = vi.fn();
 const mockUpdateMutate = vi.fn();
+const mockUseDevice = vi.fn();
+
+const deviceRecord = {
+  serial_number: 'sb-01',
+  device_uid: 'dev:1',
+  name: 'Kit One',
+  status: 'online',
+  mode: 'demo',
+  assigned_to: 'owner@example.com',
+  created_at: '2026-01-01T00:00:00Z',
+  updated_at: '2026-01-01T00:00:00Z',
+};
 
 vi.mock('@/hooks/useDevices', () => ({
-  useDevice: () => ({
-    data: {
-      serial_number: 'sb-01',
-      device_uid: 'dev:1',
-      name: 'Kit One',
-      status: 'online',
-      mode: 'demo',
-      assigned_to: 'owner@example.com',
-      created_at: '2026-01-01T00:00:00Z',
-      updated_at: '2026-01-01T00:00:00Z',
-    },
-    isLoading: false,
-  }),
+  useDevice: () => mockUseDevice(),
 }));
 
 vi.mock('@/hooks/useTelemetry', () => ({
@@ -117,6 +117,11 @@ describe('DeviceDetail Config button', () => {
   beforeEach(() => {
     mockUpdateMutate.mockReset();
     mockUseDeviceConfig.mockReset();
+    mockUseDevice.mockReset();
+    mockUseDevice.mockReturnValue({
+      data: deviceRecord,
+      isLoading: false,
+    });
     mockUseDeviceConfig.mockReturnValue({
       data: {
         config: {
@@ -140,6 +145,37 @@ describe('DeviceDetail Config button', () => {
     fireEvent.click(screen.getAllByRole('combobox')[1]);
     fireEvent.click(screen.getByRole('option', { name: level }));
   }
+
+  it('keeps the legacy interval preset when the device has no host firmware', () => {
+    const dialog = openConfig();
+    expect(within(dialog).getByText('Custom intervals need firmware 1.7.18 or newer.')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('slider', { name: 'GPS Interval' })).not.toBeInTheDocument();
+  });
+
+  it('shows interval sliders when the device firmware_version is 1.7.18 or newer', () => {
+    mockUseDevice.mockReturnValue({
+      data: { ...deviceRecord, mode: 'transit', firmware_version: '1.7.18-reva' },
+      isLoading: false,
+    });
+    mockUseDeviceConfig.mockReturnValue({
+      data: {
+        config: {
+          mode: 'transit',
+          gps_interval_min: 5,
+          sync_interval_min: 15,
+          motion_sensitivity: 'medium',
+        },
+      },
+      isLoading: false,
+    });
+
+    const dialog = openConfig();
+    expect(within(dialog).queryByText('Custom intervals need firmware 1.7.18 or newer.')).not.toBeInTheDocument();
+    const gps = within(dialog).getByRole('slider', { name: 'GPS Interval' });
+    expect(gps).toHaveAttribute('aria-valuenow', '5');
+    expect(gps).not.toHaveAttribute('data-disabled');
+    expect(within(dialog).getByRole('slider', { name: 'Sync Interval' })).not.toHaveAttribute('data-disabled');
+  });
 
   it('opens this device\'s configuration panel', () => {
     renderDetail();

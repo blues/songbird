@@ -17,7 +17,17 @@ import { useUserProfile } from '@/hooks/useUserProfile';
 import { usePreferences } from '@/contexts/usePreferences';
 import { formatMode } from '@/utils/formatters';
 import type { DeviceConfig, OperatingMode, MotionSensitivity } from '@/types';
-import { intervalPresetForMode, isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from './modeIntervals';
+import { IntervalSliders } from '@/components/mode-intervals/IntervalSliders';
+import { ModeIntervalPreset } from '@/components/mode-intervals/ModeIntervalPreset';
+import {
+  CUSTOM_INTERVALS_FIRMWARE_NOTE,
+  gpsDisabledReason,
+  intervalsForSave,
+  operatingModeLabel,
+  syncDisabledReason,
+} from '@/components/mode-intervals/intervalControls';
+import { isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from '@/components/mode-intervals/modeIntervals';
+import { fwSupportsIntervals } from '@/utils/fwSupportsIntervals';
 
 // Temperature conversion helpers
 const celsiusToFahrenheit = (c: number) => Math.round((c * 9) / 5 + 32);
@@ -28,10 +38,23 @@ interface ConfigPanelProps {
   assignedTo?: string; // Email of the user the device is assigned to
   pendingMode?: string | null;
   currentMode?: string;
+  /**
+   * Host firmware from the device record. The API field is `firmware_version`:
+   * ingest parses `_session.qo` `firmware_host` and stores the version string.
+   * 1.7.18 and newer (including `1.7.18-reva`) can edit intervals.
+   */
+  firmwareHost?: unknown;
   onClose?: () => void;
 }
 
-export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode, onClose }: ConfigPanelProps) {
+export function ConfigPanel({
+  serialNumber,
+  assignedTo,
+  pendingMode,
+  currentMode,
+  firmwareHost,
+  onClose,
+}: ConfigPanelProps) {
   const { data: configData, isLoading } = useDeviceConfig(serialNumber);
   const updateConfig = useUpdateDeviceConfig();
   const setWifi = useSetDeviceWifi();
@@ -96,14 +119,35 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
     setHasChanges(true);
   };
 
+  const selectedMode: OperatingMode = isOperatingMode(localConfig.mode)
+    ? localConfig.mode
+    : modeShownInConfig({
+        savedMode: configData?.config?.mode,
+        pendingMode,
+        currentMode,
+      });
+
+  const supportsIntervals = fwSupportsIntervals(firmwareHost);
+  const editable = Boolean(canEdit);
+  const gpsReason = supportsIntervals ? gpsDisabledReason(selectedMode, editable) : null;
+  const syncReason = supportsIntervals ? syncDisabledReason(selectedMode, editable) : null;
+
   const handleApply = () => {
     setApplyError(null);
-    // gps_interval_min and sync_interval_min are not editable. The rows show
-    // the firmware preset, and the device ignores the stored numbers, so
-    // writing them again would reassert a stale schedule.
-    const config: Partial<DeviceConfig> = { ...localConfig };
-    delete config.gps_interval_min;
-    delete config.sync_interval_min;
+    // Interval keys are sent only from sliders the user can edit: firmware
+    // 1.7.18+ and a mode that applies that interval. Older firmware keeps
+    // the legacy schedule, so those keys are left out of the Notehub update.
+    const { gps_interval_min: gps, sync_interval_min: sync, ...rest } = localConfig;
+    const config: Partial<DeviceConfig> = {
+      ...rest,
+      ...intervalsForSave({
+        enabled: supportsIntervals,
+        mode: selectedMode,
+        gps,
+        sync,
+        respectMode: true,
+      }),
+    };
     updateConfig.mutate(
       { serialNumber, config },
       {
@@ -120,15 +164,6 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
       }
     );
   };
-
-  const selectedMode: OperatingMode = isOperatingMode(localConfig.mode)
-    ? localConfig.mode
-    : modeShownInConfig({
-        savedMode: configData?.config?.mode,
-        pendingMode,
-        currentMode,
-      });
-  const intervalPreset = intervalPresetForMode(selectedMode);
 
   if (isLoading) {
     return (
@@ -162,10 +197,10 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="demo">Demo (triangulation only, instant sync)</SelectItem>
-              <SelectItem value="transit">Transit (GPS tracking enabled, 15 min sync)</SelectItem>
-              <SelectItem value="storage">Storage (triangulation only, 60 min sync)</SelectItem>
-              <SelectItem value="sleep">Sleep (motion wake only)</SelectItem>
+              <SelectItem value="demo">{operatingModeLabel('demo', supportsIntervals)}</SelectItem>
+              <SelectItem value="transit">{operatingModeLabel('transit', supportsIntervals)}</SelectItem>
+              <SelectItem value="storage">{operatingModeLabel('storage', supportsIntervals)}</SelectItem>
+              <SelectItem value="sleep">{operatingModeLabel('sleep', supportsIntervals)}</SelectItem>
             </SelectContent>
           </Select>
           {pendingMode && pendingMode !== currentMode && (
@@ -176,28 +211,35 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
           )}
         </div>
 
-        {/* Intervals follow the firmware mode preset. Custom env values are ignored. */}
         <div className="space-y-4 border-t pt-4">
           <div className="space-y-1">
             <h4 className="text-sm font-medium">Intervals</h4>
-            <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
+            {supportsIntervals ? (
+              <p className="text-xs text-muted-foreground">
+                1 to 1440 minutes. GPS applies in transit only, and sync applies in transit and storage. Unset, 0, or invalid keeps the legacy schedule.
+              </p>
+            ) : (
+              <>
+                <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
+                <p className="text-xs text-muted-foreground">{CUSTOM_INTERVALS_FIRMWARE_NOTE}</p>
+              </>
+            )}
           </div>
 
-          <div role="group" aria-label="GPS Interval" aria-disabled="true" className="space-y-1">
-            <div className="flex justify-between text-sm">
-              <span>GPS Interval</span>
-              <span className="font-medium">{intervalPreset.gps}</span>
-            </div>
-            <p className="text-xs text-muted-foreground">{intervalPreset.gpsDetail}</p>
-          </div>
-
-          <div role="group" aria-label="Sync Interval" aria-disabled="true" className="space-y-1">
-            <div className="flex justify-between text-sm">
-              <span>Sync Interval</span>
-              <span className="font-medium">{intervalPreset.sync}</span>
-            </div>
-            <p className="text-xs text-muted-foreground">{intervalPreset.syncDetail}</p>
-          </div>
+          {supportsIntervals ? (
+            <IntervalSliders
+              gps={localConfig.gps_interval_min}
+              sync={localConfig.sync_interval_min}
+              gpsDisabled={gpsReason !== null}
+              syncDisabled={syncReason !== null}
+              gpsDisabledReason={gpsReason}
+              syncDisabledReason={syncReason}
+              onGpsChange={(minutes) => updateLocalConfig('gps_interval_min', minutes)}
+              onSyncChange={(minutes) => updateLocalConfig('sync_interval_min', minutes)}
+            />
+          ) : (
+            <ModeIntervalPreset mode={selectedMode} />
+          )}
         </div>
 
         {/* Alert Thresholds */}

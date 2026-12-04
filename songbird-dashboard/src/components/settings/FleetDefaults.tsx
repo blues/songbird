@@ -20,6 +20,11 @@ import {
 } from '@/components/ui/select';
 import { useNotehubFleets, useFleetDefaults, useUpdateFleetDefaults } from '@/hooks/useSettings';
 import { usePreferences } from '@/contexts/usePreferences';
+import { IntervalSliders } from '@/components/mode-intervals/IntervalSliders';
+import {
+  FLEET_INTERVALS_FIRMWARE_NOTE,
+  intervalsForSave,
+} from '@/components/mode-intervals/intervalControls';
 import { celsiusToFahrenheit, fahrenheitToCelsius } from '@/utils/formatters';
 import type { FleetDefaults as FleetDefaultsType, OperatingMode, MotionSensitivity } from '@/types';
 
@@ -71,8 +76,22 @@ export function FleetDefaults() {
 
   const handleSave = () => {
     if (!selectedFleet) return;
+    // The settings API replaces the stored config with this body, and Notehub
+    // merges the keys that are present. Valid slider values are written.
+    // Unset, 0, and non-numeric values are omitted so devices keep the legacy schedule.
+    const { gps_interval_min: gps, sync_interval_min: sync, ...rest } = localConfig;
+    const config: Partial<FleetDefaultsType> = {
+      ...rest,
+      ...intervalsForSave({
+        enabled: true,
+        mode: localConfig.mode,
+        gps,
+        sync,
+        respectMode: false,
+      }),
+    };
     updateDefaults.mutate(
-      { fleetUid: selectedFleet, config: localConfig },
+      { fleetUid: selectedFleet, config },
       { onSuccess: () => setHasChanges(false) }
     );
   };
@@ -169,46 +188,21 @@ export function FleetDefaults() {
                   </Select>
                 </div>
 
-                {/* Intervals Section */}
                 <div className="border-t pt-6 space-y-4">
-                  <h4 className="text-sm font-medium flex items-center gap-2">
-                    <Timer className="h-4 w-4" />
-                    Default Intervals
-                  </h4>
-
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <div className="space-y-2">
-                      <div className="flex justify-between">
-                        <Label>GPS Interval</Label>
-                        <span className="text-sm text-muted-foreground">
-                          {localConfig.gps_interval_min || 5} min
-                        </span>
-                      </div>
-                      <Slider
-                        value={[localConfig.gps_interval_min || 5]}
-                        onValueChange={([v]) => updateLocalConfig('gps_interval_min', v)}
-                        min={1}
-                        max={60}
-                        step={1}
-                      />
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex justify-between">
-                        <Label>Sync Interval</Label>
-                        <span className="text-sm text-muted-foreground">
-                          {localConfig.sync_interval_min || 15} min
-                        </span>
-                      </div>
-                      <Slider
-                        value={[localConfig.sync_interval_min || 15]}
-                        onValueChange={([v]) => updateLocalConfig('sync_interval_min', v)}
-                        min={1}
-                        max={60}
-                        step={1}
-                      />
-                    </div>
+                  <div className="space-y-1">
+                    <h4 className="text-sm font-medium flex items-center gap-2">
+                      <Timer className="h-4 w-4" />
+                      Default Intervals
+                    </h4>
+                    <p className="text-xs text-muted-foreground">{FLEET_INTERVALS_FIRMWARE_NOTE}</p>
                   </div>
+
+                  <IntervalSliders
+                    gps={localConfig.gps_interval_min}
+                    sync={localConfig.sync_interval_min}
+                    onGpsChange={(minutes) => updateLocalConfig('gps_interval_min', minutes)}
+                    onSyncChange={(minutes) => updateLocalConfig('sync_interval_min', minutes)}
+                  />
                 </div>
 
                 {/* Alert Thresholds Section */}

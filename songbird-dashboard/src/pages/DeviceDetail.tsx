@@ -495,6 +495,7 @@ export function DeviceDetail({ mapboxToken, notehubProjectUID }: DeviceDetailPro
             assignedTo={device.assigned_to}
             pendingMode={device.pending_mode}
             currentMode={device.mode}
+            firmwareHost={device.firmware_version}
             onClose={() => setShowConfig(false)}
           />
         </DialogContent>

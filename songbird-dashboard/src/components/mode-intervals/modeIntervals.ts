@@ -1,12 +1,12 @@
 import type { OperatingMode } from '@/types';
 
 /**
- * GPS and hub-sync schedule the firmware actually programs.
+ * Legacy GPS and hub-sync schedule.
  *
- * `notecardConfigure()` and `notecardConfigureGPS()` hardcode this per mode.
- * Notehub env vars `gps_interval_min` and `sync_interval_min` are stored on
- * the config struct and are not passed into those calls. `envApplyModePreset()`
- * is never called. The dialog must show this schedule, not the stored numbers.
+ * Firmware before 1.7.18 ignores `gps_interval_min` and `sync_interval_min`
+ * and always programs this per-mode schedule. 1.7.18 and newer use the same
+ * schedule when those env vars are unset, 0, or not a whole number of minutes.
+ * Screens for older firmware show these rows instead of interval sliders.
  */
 const OPERATING_MODES: readonly OperatingMode[] = ['demo', 'transit', 'storage', 'sleep'];
 
