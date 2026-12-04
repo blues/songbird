@@ -1,7 +1,6 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Lock, Satellite, Wifi, Eye, EyeOff, Info } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import { Slider } from '@/components/ui/slider';
 import { Input } from '@/components/ui/input';
@@ -18,6 +17,7 @@ import { useUserProfile } from '@/hooks/useUserProfile';
 import { usePreferences } from '@/contexts/usePreferences';
 import { formatMode } from '@/utils/formatters';
 import type { DeviceConfig, OperatingMode, MotionSensitivity } from '@/types';
+import { intervalPresetForMode, isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from './modeIntervals';
 
 // Temperature conversion helpers
 const celsiusToFahrenheit = (c: number) => Math.round((c * 9) / 5 + 32);
@@ -60,6 +60,9 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
 
   const [localConfig, setLocalConfig] = useState<Partial<DeviceConfig>>({});
   const [hasChanges, setHasChanges] = useState(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const hasChangesRef = useRef(false);
+  hasChangesRef.current = hasChanges;
 
   // Wi-Fi configuration state
   const [wifiSsid, setWifiSsid] = useState('');
@@ -67,13 +70,23 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
   const [showWifiPassword, setShowWifiPassword] = useState(false);
   const [wifiSuccess, setWifiSuccess] = useState(false);
 
-  // Initialize local config when data loads
+  // Initialize local config when data loads. A pending mode replaces the saved
+  // mode so the select and the interval preset describe the same schedule.
+  // Skip that reset once the user has edited: a device poll can clear
+  // pending_mode while this dialog is still open.
   useEffect(() => {
-    if (configData?.config) {
-      setLocalConfig(configData.config);
-      setHasChanges(false);
+    if (!configData?.config || hasChangesRef.current) {
+      return;
     }
-  }, [configData]);
+    const mode = modeShownInConfig({
+      savedMode: configData.config.mode,
+      pendingMode,
+      currentMode,
+    });
+    setLocalConfig({ ...configData.config, mode });
+    setHasChanges(false);
+    setApplyError(null);
+  }, [configData, pendingMode, currentMode]);
 
   const updateLocalConfig = <K extends keyof DeviceConfig>(
     key: K,
@@ -84,42 +97,49 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
   };
 
   const handleApply = () => {
+    setApplyError(null);
+    // gps_interval_min and sync_interval_min are not editable. The rows show
+    // the firmware preset, and the device ignores the stored numbers, so
+    // writing them again would reassert a stale schedule.
+    const config: Partial<DeviceConfig> = { ...localConfig };
+    delete config.gps_interval_min;
+    delete config.sync_interval_min;
     updateConfig.mutate(
-      { serialNumber, config: localConfig },
+      { serialNumber, config },
       {
         onSuccess: () => {
           setHasChanges(false);
+          onClose?.();
+        },
+        onError: (error) => {
+          const message = error instanceof Error
+            ? error.message
+            : 'Failed to apply changes. Please try again.';
+          setApplyError(message);
         },
       }
     );
   };
 
+  const selectedMode: OperatingMode = isOperatingMode(localConfig.mode)
+    ? localConfig.mode
+    : modeShownInConfig({
+        savedMode: configData?.config?.mode,
+        pendingMode,
+        currentMode,
+      });
+  const intervalPreset = intervalPresetForMode(selectedMode);
+
   if (isLoading) {
     return (
-      <Card>
-        <CardContent className="py-8">
-          <div className="text-center text-muted-foreground">
-            Loading configuration...
-          </div>
-        </CardContent>
-      </Card>
+      <div className="py-8 text-center text-muted-foreground">
+        Loading configuration...
+      </div>
     );
   }
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row items-center justify-between">
-        <CardTitle className="flex items-center gap-2">
-          <span>⚙️</span>
-          Device Configuration
-        </CardTitle>
-        {onClose && (
-          <Button variant="ghost" size="sm" onClick={onClose}>
-            ✕
-          </Button>
-        )}
-      </CardHeader>
-      <CardContent className="space-y-6">
+    <div className="space-y-6">
         {/* Read-only notice */}
         {!canEdit && (
           <div className="flex items-center gap-2 p-3 bg-muted rounded-lg text-sm text-muted-foreground">
@@ -132,7 +152,7 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
         <div className="space-y-2">
           <label className="text-sm font-medium">Operating Mode</label>
           <Select
-            value={localConfig.mode || 'demo'}
+            value={selectedMode}
             onValueChange={(value) =>
               updateLocalConfig('mode', value as OperatingMode)
             }
@@ -156,42 +176,27 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
           )}
         </div>
 
-        {/* Custom Intervals */}
+        {/* Intervals follow the firmware mode preset. Custom env values are ignored. */}
         <div className="space-y-4 border-t pt-4">
-          <h4 className="text-sm font-medium">Custom Intervals</h4>
-
-          <div className="space-y-2">
-            <div className="flex justify-between text-sm">
-              <span>GPS Interval</span>
-              <span>{localConfig.gps_interval_min || 5} min</span>
-            </div>
-            <Slider
-              value={[localConfig.gps_interval_min || 5]}
-              onValueChange={([value]) =>
-                updateLocalConfig('gps_interval_min', value)
-              }
-              min={1}
-              max={60}
-              step={1}
-              disabled={!canEdit}
-            />
+          <div className="space-y-1">
+            <h4 className="text-sm font-medium">Intervals</h4>
+            <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
           </div>
 
-          <div className="space-y-2">
+          <div role="group" aria-label="GPS Interval" aria-disabled="true" className="space-y-1">
+            <div className="flex justify-between text-sm">
+              <span>GPS Interval</span>
+              <span className="font-medium">{intervalPreset.gps}</span>
+            </div>
+            <p className="text-xs text-muted-foreground">{intervalPreset.gpsDetail}</p>
+          </div>
+
+          <div role="group" aria-label="Sync Interval" aria-disabled="true" className="space-y-1">
             <div className="flex justify-between text-sm">
               <span>Sync Interval</span>
-              <span>{localConfig.sync_interval_min || 15} min</span>
+              <span className="font-medium">{intervalPreset.sync}</span>
             </div>
-            <Slider
-              value={[localConfig.sync_interval_min || 15]}
-              onValueChange={([value]) =>
-                updateLocalConfig('sync_interval_min', value)
-              }
-              min={1}
-              max={60}
-              step={1}
-              disabled={!canEdit}
-            />
+            <p className="text-xs text-muted-foreground">{intervalPreset.syncDetail}</p>
           </div>
         </div>
 
@@ -450,6 +455,11 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
                 Changes will take effect on next device sync
               </p>
             )}
+            {applyError && (
+              <p role="alert" className="text-xs text-red-600 text-center mt-2">
+                {applyError}
+              </p>
+            )}
           </div>
         )}
 
@@ -538,7 +548,6 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
             </div>
           </div>
         )}
-      </CardContent>
-    </Card>
+    </div>
   );
 }
