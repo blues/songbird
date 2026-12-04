@@ -17,7 +17,8 @@ import { useUserProfile } from '@/hooks/useUserProfile';
 import { usePreferences } from '@/contexts/usePreferences';
 import { formatMode } from '@/utils/formatters';
 import type { DeviceConfig, OperatingMode, MotionSensitivity } from '@/types';
-import { intervalPresetForMode, isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from './modeIntervals';
+import { ModeIntervalPreset } from '@/components/mode-intervals/ModeIntervalPreset';
+import { isOperatingMode, modeShownInConfig, INTERVAL_PRESET_SUMMARY } from '@/components/mode-intervals/modeIntervals';
 
 // Temperature conversion helpers
 const celsiusToFahrenheit = (c: number) => Math.round((c * 9) / 5 + 32);
@@ -128,7 +129,6 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
         pendingMode,
         currentMode,
       });
-  const intervalPreset = intervalPresetForMode(selectedMode);
 
   if (isLoading) {
     return (
@@ -183,21 +183,7 @@ export function ConfigPanel({ serialNumber, assignedTo, pendingMode, currentMode
             <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
           </div>
 
-          <div role="group" aria-label="GPS Interval" aria-disabled="true" className="space-y-1">
-            <div className="flex justify-between text-sm">
-              <span>GPS Interval</span>
-              <span className="font-medium">{intervalPreset.gps}</span>
-            </div>
-            <p className="text-xs text-muted-foreground">{intervalPreset.gpsDetail}</p>
-          </div>
-
-          <div role="group" aria-label="Sync Interval" aria-disabled="true" className="space-y-1">
-            <div className="flex justify-between text-sm">
-              <span>Sync Interval</span>
-              <span className="font-medium">{intervalPreset.sync}</span>
-            </div>
-            <p className="text-xs text-muted-foreground">{intervalPreset.syncDetail}</p>
-          </div>
+          <ModeIntervalPreset mode={selectedMode} />
         </div>
 
         {/* Alert Thresholds */}

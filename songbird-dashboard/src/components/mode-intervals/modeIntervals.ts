@@ -6,7 +6,8 @@ import type { OperatingMode } from '@/types';
  * `notecardConfigure()` and `notecardConfigureGPS()` hardcode this per mode.
  * Notehub env vars `gps_interval_min` and `sync_interval_min` are stored on
  * the config struct and are not passed into those calls. `envApplyModePreset()`
- * is never called. The dialog must show this schedule, not the stored numbers.
+ * is never called. Screens that edit a mode must show this schedule, not the
+ * stored numbers.
  */
 const OPERATING_MODES: readonly OperatingMode[] = ['demo', 'transit', 'storage', 'sleep'];
 

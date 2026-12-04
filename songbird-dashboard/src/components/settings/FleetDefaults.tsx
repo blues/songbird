@@ -20,6 +20,8 @@ import {
 } from '@/components/ui/select';
 import { useNotehubFleets, useFleetDefaults, useUpdateFleetDefaults } from '@/hooks/useSettings';
 import { usePreferences } from '@/contexts/usePreferences';
+import { ModeIntervalPreset } from '@/components/mode-intervals/ModeIntervalPreset';
+import { INTERVAL_PRESET_SUMMARY } from '@/components/mode-intervals/modeIntervals';
 import { celsiusToFahrenheit, fahrenheitToCelsius } from '@/utils/formatters';
 import type { FleetDefaults as FleetDefaultsType, OperatingMode, MotionSensitivity } from '@/types';
 
@@ -71,8 +73,15 @@ export function FleetDefaults() {
 
   const handleSave = () => {
     if (!selectedFleet) return;
+    // gps_interval_min and sync_interval_min are not editable. The rows show
+    // the firmware preset for the selected mode, and the device ignores the
+    // stored numbers. The settings API stores this body as the fleet config,
+    // so the other loaded settings are written back and these two keys are left out.
+    const config: Partial<FleetDefaultsType> = { ...localConfig };
+    delete config.gps_interval_min;
+    delete config.sync_interval_min;
     updateDefaults.mutate(
-      { fleetUid: selectedFleet, config: localConfig },
+      { fleetUid: selectedFleet, config },
       { onSuccess: () => setHasChanges(false) }
     );
   };
@@ -169,46 +178,17 @@ export function FleetDefaults() {
                   </Select>
                 </div>
 
-                {/* Intervals Section */}
+                {/* Intervals follow the firmware mode preset. Custom env values are ignored. */}
                 <div className="border-t pt-6 space-y-4">
-                  <h4 className="text-sm font-medium flex items-center gap-2">
-                    <Timer className="h-4 w-4" />
-                    Default Intervals
-                  </h4>
-
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <div className="space-y-2">
-                      <div className="flex justify-between">
-                        <Label>GPS Interval</Label>
-                        <span className="text-sm text-muted-foreground">
-                          {localConfig.gps_interval_min || 5} min
-                        </span>
-                      </div>
-                      <Slider
-                        value={[localConfig.gps_interval_min || 5]}
-                        onValueChange={([v]) => updateLocalConfig('gps_interval_min', v)}
-                        min={1}
-                        max={60}
-                        step={1}
-                      />
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="flex justify-between">
-                        <Label>Sync Interval</Label>
-                        <span className="text-sm text-muted-foreground">
-                          {localConfig.sync_interval_min || 15} min
-                        </span>
-                      </div>
-                      <Slider
-                        value={[localConfig.sync_interval_min || 15]}
-                        onValueChange={([v]) => updateLocalConfig('sync_interval_min', v)}
-                        min={1}
-                        max={60}
-                        step={1}
-                      />
-                    </div>
+                  <div className="space-y-1">
+                    <h4 className="text-sm font-medium flex items-center gap-2">
+                      <Timer className="h-4 w-4" />
+                      Default Intervals
+                    </h4>
+                    <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
                   </div>
+
+                  <ModeIntervalPreset mode={localConfig.mode || 'demo'} />
                 </div>
 
                 {/* Alert Thresholds Section */}
