@@ -337,4 +337,160 @@ describe('ConfigPanel', () => {
     expect(screen.getByRole('button', { name: /apply changes/i })).toBeEnabled();
     expect(screen.getByRole('group', { name: 'Sync Interval' })).toHaveTextContent('60 min');
   });
+
+  it('tells the operator that custom intervals need firmware 1.7.18 when the host is missing or older', () => {
+    renderPanel({ firmwareHost: '1.7.17-reva' });
+    expect(screen.getByText('Custom intervals need firmware 1.7.18 or newer.')).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'GPS Interval' })).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.queryByRole('slider', { name: 'GPS Interval' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('slider', { name: 'Sync Interval' })).not.toBeInTheDocument();
+  });
+
+  it.each(['1.7.18', '1.7.18-reva'] as const)(
+    'shows editable interval sliders for host %s',
+    (firmwareHost) => {
+      mockUseDeviceConfig.mockReturnValue({
+        data: { config: storedTransitIntervals },
+        isLoading: false,
+      });
+      renderPanel({ firmwareHost, currentMode: 'transit' });
+
+      expect(screen.queryByText('Custom intervals need firmware 1.7.18 or newer.')).not.toBeInTheDocument();
+      expect(screen.queryByRole('group', { name: 'GPS Interval' })).not.toBeInTheDocument();
+
+      const gps = screen.getByRole('slider', { name: 'GPS Interval' });
+      const sync = screen.getByRole('slider', { name: 'Sync Interval' });
+      expect(gps).toHaveAttribute('aria-valuemin', '1');
+      expect(gps).toHaveAttribute('aria-valuemax', '1440');
+      expect(gps).toHaveAttribute('aria-valuenow', '5');
+      expect(gps).toHaveAttribute('aria-valuetext', '5 min');
+      expect(gps).not.toHaveAttribute('data-disabled');
+      expect(sync).toHaveAttribute('aria-valuenow', '15');
+      expect(sync).not.toHaveAttribute('data-disabled');
+      expect(screen.getByText('Applies in transit mode only.')).toBeInTheDocument();
+      expect(screen.getByText('Applies in transit and storage.')).toBeInTheDocument();
+    },
+  );
+
+  it('enables GPS only in transit and sync only in transit and storage', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: { ...storedTransitIntervals, mode: 'demo' } },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '1.7.18', currentMode: 'demo' });
+
+    expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByRole('slider', { name: 'Sync Interval' })).toHaveAttribute('data-disabled', '');
+
+    fireEvent.click(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(screen.getByRole('option', { name: /Transit/ }));
+    expect(screen.getByRole('slider', { name: 'GPS Interval' })).not.toHaveAttribute('data-disabled');
+    expect(screen.getByRole('slider', { name: 'Sync Interval' })).not.toHaveAttribute('data-disabled');
+
+    fireEvent.click(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(screen.getByRole('option', { name: /Storage/ }));
+    expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByRole('slider', { name: 'Sync Interval' })).not.toHaveAttribute('data-disabled');
+
+    fireEvent.click(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(screen.getByRole('option', { name: /Sleep/ }));
+    expect(screen.getByRole('slider', { name: 'GPS Interval' })).toHaveAttribute('data-disabled', '');
+    expect(screen.getByRole('slider', { name: 'Sync Interval' })).toHaveAttribute('data-disabled', '');
+  });
+
+  it('sends slider values for a supported device in transit and caps values above 1440', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: {
+        config: { ...storedTransitIntervals, gps_interval_min: 2000, sync_interval_min: 12 },
+      },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '1.7.18-reva', currentMode: 'transit' });
+
+    fireEvent.click(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(screen.getByRole('option', { name: 'High' }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.gps_interval_min).toBe(1440);
+    expect(sent.sync_interval_min).toBe(12);
+    expect(sent.mode).toBe('transit');
+    expect(sent.motion_sensitivity).toBe('high');
+  });
+
+  it('omits interval keys for a supported device when the sliders are inactive or the values are legacy', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: {
+        config: { ...storedTransitIntervals, mode: 'demo', gps_interval_min: 0, sync_interval_min: '15x' },
+      },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '1.7.18', currentMode: 'demo' });
+
+    expect(screen.getByText('GPS Interval').parentElement).toHaveTextContent('Legacy');
+    expect(screen.getByText('Sync Interval').parentElement).toHaveTextContent('Legacy');
+
+    fireEvent.click(screen.getAllByRole('combobox')[0]);
+    fireEvent.click(screen.getByRole('option', { name: /Transit/ }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.mode).toBe('transit');
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent).not.toHaveProperty('sync_interval_min');
+  });
+
+  it('sends sync but not GPS when a supported device is in storage', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: {
+        config: { ...storedTransitIntervals, mode: 'storage', gps_interval_min: 5, sync_interval_min: 60 },
+      },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '1.7.18', currentMode: 'storage' });
+
+    fireEvent.click(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(screen.getByRole('option', { name: 'High' }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.mode).toBe('storage');
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent.sync_interval_min).toBe(60);
+  });
+
+  it('sends the minute the operator sets on an interval slider', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: { ...storedTransitIntervals, gps_interval_min: undefined, sync_interval_min: undefined } },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '1.7.18', currentMode: 'transit' });
+
+    const gps = screen.getByRole('slider', { name: 'GPS Interval' });
+    expect(gps).toHaveAttribute('aria-valuetext', 'Legacy');
+    fireEvent.keyDown(gps, { key: 'ArrowRight' });
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.gps_interval_min).toBe(2);
+    expect(sent).not.toHaveProperty('sync_interval_min');
+  });
+
+  it('does not send interval keys for a gated device even when the stored config has them', () => {
+    mockUseDeviceConfig.mockReturnValue({
+      data: { config: storedTransitIntervals },
+      isLoading: false,
+    });
+    renderPanel({ firmwareHost: '', currentMode: 'transit' });
+
+    fireEvent.click(screen.getAllByRole('combobox')[1]);
+    fireEvent.click(screen.getByRole('option', { name: 'High' }));
+    fireEvent.click(screen.getByRole('button', { name: /apply changes/i }));
+
+    const sent = mockUpdateMutate.mock.calls[0][0].config;
+    expect(sent.mode).toBe('transit');
+    expect(sent.motion_sensitivity).toBe('high');
+    expect(sent).not.toHaveProperty('gps_interval_min');
+    expect(sent).not.toHaveProperty('sync_interval_min');
+  });
 });

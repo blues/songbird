@@ -20,8 +20,11 @@ import {
 } from '@/components/ui/select';
 import { useNotehubFleets, useFleetDefaults, useUpdateFleetDefaults } from '@/hooks/useSettings';
 import { usePreferences } from '@/contexts/usePreferences';
-import { ModeIntervalPreset } from '@/components/mode-intervals/ModeIntervalPreset';
-import { INTERVAL_PRESET_SUMMARY } from '@/components/mode-intervals/modeIntervals';
+import { IntervalSliders } from '@/components/mode-intervals/IntervalSliders';
+import {
+  FLEET_INTERVALS_FIRMWARE_NOTE,
+  intervalsForSave,
+} from '@/components/mode-intervals/intervalControls';
 import { celsiusToFahrenheit, fahrenheitToCelsius } from '@/utils/formatters';
 import type { FleetDefaults as FleetDefaultsType, OperatingMode, MotionSensitivity } from '@/types';
 
@@ -73,13 +76,20 @@ export function FleetDefaults() {
 
   const handleSave = () => {
     if (!selectedFleet) return;
-    // gps_interval_min and sync_interval_min are not editable. The rows show
-    // the firmware preset for the selected mode, and the device ignores the
-    // stored numbers. The settings API stores this body as the fleet config,
-    // so the other loaded settings are written back and these two keys are left out.
-    const config: Partial<FleetDefaultsType> = { ...localConfig };
-    delete config.gps_interval_min;
-    delete config.sync_interval_min;
+    // The settings API replaces the stored config with this body, and Notehub
+    // merges the keys that are present. Valid slider values are written.
+    // Unset, 0, and non-numeric values are omitted so devices keep the legacy schedule.
+    const { gps_interval_min: gps, sync_interval_min: sync, ...rest } = localConfig;
+    const config: Partial<FleetDefaultsType> = {
+      ...rest,
+      ...intervalsForSave({
+        enabled: true,
+        mode: localConfig.mode,
+        gps,
+        sync,
+        respectMode: false,
+      }),
+    };
     updateDefaults.mutate(
       { fleetUid: selectedFleet, config },
       { onSuccess: () => setHasChanges(false) }
@@ -178,17 +188,21 @@ export function FleetDefaults() {
                   </Select>
                 </div>
 
-                {/* Intervals follow the firmware mode preset. Custom env values are ignored. */}
                 <div className="border-t pt-6 space-y-4">
                   <div className="space-y-1">
                     <h4 className="text-sm font-medium flex items-center gap-2">
                       <Timer className="h-4 w-4" />
                       Default Intervals
                     </h4>
-                    <p className="text-xs text-muted-foreground">{INTERVAL_PRESET_SUMMARY}</p>
+                    <p className="text-xs text-muted-foreground">{FLEET_INTERVALS_FIRMWARE_NOTE}</p>
                   </div>
 
-                  <ModeIntervalPreset mode={localConfig.mode || 'demo'} />
+                  <IntervalSliders
+                    gps={localConfig.gps_interval_min}
+                    sync={localConfig.sync_interval_min}
+                    onGpsChange={(minutes) => updateLocalConfig('gps_interval_min', minutes)}
+                    onSyncChange={(minutes) => updateLocalConfig('sync_interval_min', minutes)}
+                  />
                 </div>
 
                 {/* Alert Thresholds Section */}
