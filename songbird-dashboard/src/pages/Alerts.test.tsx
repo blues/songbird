@@ -166,6 +166,32 @@ describe('Alerts device link and units', () => {
     expect(screen.getByText('Temperature 22.0°C exceeds 20.0°C threshold')).toBeInTheDocument();
   });
 
+  it('shows hPa on a pressure-change reading and marks the threshold as a change', () => {
+    mockUseDevices.mockReturnValue({
+      data: {
+        devices: [
+          { device_uid: 'dev:1', name: 'Lobby Kit', serial_number: 'sb-01' },
+        ],
+      },
+      isLoading: false,
+    });
+    renderAlerts([
+      {
+        ...makeAlert('alert-pressure'),
+        type: 'pressure_change',
+        value: 892.89,
+        threshold: 10,
+        message: 'Pressure changed significantly to 892.9 hPa',
+      },
+    ]);
+
+    expect(screen.getByText('Pressure changed significantly to 892.9 hPa')).toBeInTheDocument();
+    expect(screen.getByText('Value: 892.89 hPa')).toBeInTheDocument();
+    expect(screen.getByText('Threshold: 10 hPa change')).toBeInTheDocument();
+    expect(screen.queryByText('Value: 892.89')).not.toBeInTheDocument();
+    expect(screen.queryByText('Threshold: 10')).not.toBeInTheDocument();
+  });
+
   it('renders the alert in Fahrenheit from the structured fields', () => {
     mockUsePreferences.mockReturnValue({
       preferences: { ...DEFAULT_PREFERENCES, temp_unit: 'fahrenheit' },
